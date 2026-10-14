@@ -101,6 +101,34 @@ impl ReviewRepository for PostgresReviewRepository {
 
         Ok(rows.into_iter().map(|r| r.into()).collect())
     }
+
+    /// Phase 42 — Privacy Shield : dernière review notée **du dépôt** uniquement.
+    #[instrument(skip(self))]
+    async fn find_latest_scored_for_repository(
+        &self,
+        repository_id: &Uuid,
+    ) -> Result<Option<OperationReview>, DomainError> {
+        let row = sqlx::query_as::<_, ReviewRow>(
+            r#"
+            SELECT r.id, r.operation_id, r.reviewer, r.model, r.summary, r.content,
+                   r.score, r.duration_ms, r.created_at
+            FROM operation_reviews r
+            JOIN operations o ON o.id = r.operation_id
+            WHERE o.repository_id = $1
+              AND r.score IS NOT NULL
+            ORDER BY r.created_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(repository_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| {
+            DomainError::Persistence(format!("find_latest_scored_for_repository failed: {e}"))
+        })?;
+
+        Ok(row.map(|r| r.into()))
+    }
 }
 
 // ── Row mapping (sqlx) ───────────────────────────────────────────────

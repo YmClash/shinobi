@@ -113,7 +113,8 @@ pub struct Repository {
     // ── Phase 42-pre-Fix — Confidentialité IA (Privacy by Design) ─
 
     /// Autorise l'envoi du code/logs à un fournisseur LLM externe
-    /// (Gemini, Claude…) pour le Kage Bunshin. `false` = LLM local uniquement.
+    /// (Gemini, Claude…). `false` = LLM local uniquement.
+    /// Phase 42 — appliqué à tous les agents : Kage Bunshin, Oracle, Sensei.
     #[serde(default)]
     pub allow_external_llm: bool,
 }

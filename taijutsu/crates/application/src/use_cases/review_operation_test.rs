@@ -10,14 +10,17 @@ use uuid::Uuid;
 
 use domain::entities::content_id::ContentId;
 use domain::entities::operation::Operation;
+use domain::entities::repository::Repository;
 use domain::errors::DomainError;
 use domain::ports::content_store::ContentStore;
 use domain::ports::llm_service::{LlmResponse, LlmService};
+use domain::ports::repo_repository::RepoRepository;
 use domain::ports::repository::OperationRepository;
 use domain::ports::review_repository::{OperationReview, ReviewRepository};
 use domain::ports::vcs_engine::VcsEngine;
 
-use super::{ReviewOperationUseCase, ReviewOutcome};
+use super::{ReviewOperationUseCase, ReviewOutcome, PRIVACY_SKIP_REASON};
+use crate::use_cases::llm_privacy::test_support::{as_dyn, SpyLlm};
 
 // ── Mocks ─────────────────────────────────────────────────────────────
 
@@ -140,6 +143,51 @@ impl LlmService for MockLlmService {
     fn model_name(&self) -> &str {
         "mock-model"
     }
+    /// Les tests historiques utilisent un LLM local (toujours autorisé).
+    fn provider(&self) -> &str {
+        "ollama"
+    }
+}
+
+/// Mock RepoRepository (Phase 42) : seul `find_by_id` est utilisé par l'Oracle.
+struct MockRepoRepo {
+    repo: Option<Repository>,
+}
+
+impl MockRepoRepo {
+    /// Dépôt existant avec la politique donnée.
+    fn with_policy(allow_external_llm: bool) -> Arc<Self> {
+        let mut repo = Repository::new(Uuid::new_v4(), "kunai-calc", "Kunai Calc");
+        repo.allow_external_llm = allow_external_llm;
+        Arc::new(Self { repo: Some(repo) })
+    }
+
+    /// Dépôt introuvable.
+    fn missing() -> Arc<Self> {
+        Arc::new(Self { repo: None })
+    }
+}
+
+#[async_trait]
+impl RepoRepository for MockRepoRepo {
+    async fn save(&self, _: &Repository) -> Result<(), DomainError> { unimplemented!() }
+    async fn find_by_id(&self, _: &Uuid) -> Result<Option<Repository>, DomainError> {
+        Ok(self.repo.clone())
+    }
+    async fn find_by_owner_and_name(&self, _: &Uuid, _: &str) -> Result<Option<Repository>, DomainError> { unimplemented!() }
+    async fn list_by_owner(&self, _: &Uuid) -> Result<Vec<Repository>, DomainError> { unimplemented!() }
+    async fn list_public(&self, _: usize) -> Result<Vec<Repository>, DomainError> { unimplemented!() }
+    async fn add_collaborator(&self, _: &Uuid, _: &Uuid, _: &str) -> Result<(), DomainError> { unimplemented!() }
+    async fn is_collaborator(&self, _: &Uuid, _: &Uuid) -> Result<bool, DomainError> { unimplemented!() }
+    async fn get_role(&self, _: &Uuid, _: &Uuid) -> Result<Option<String>, DomainError> { unimplemented!() }
+    async fn update_mirror_synced_at(&self, _: &Uuid) -> Result<(), DomainError> { unimplemented!() }
+    async fn soft_delete(&self, _: &Uuid) -> Result<bool, DomainError> { unimplemented!() }
+    async fn restore(&self, _: &Uuid) -> Result<bool, DomainError> { unimplemented!() }
+    async fn hard_delete(&self, _: &Uuid) -> Result<bool, DomainError> { unimplemented!() }
+    async fn list_deleted_by_owner(&self, _: &Uuid) -> Result<Vec<Repository>, DomainError> { unimplemented!() }
+    async fn list_expired_trash(&self, _: i64) -> Result<Vec<Repository>, DomainError> { unimplemented!() }
+    async fn count_forks(&self, _: &Uuid) -> Result<u64, DomainError> { unimplemented!() }
+    async fn find_fork_by_owner(&self, _: &Uuid, _: &Uuid) -> Result<Option<Repository>, DomainError> { unimplemented!() }
 }
 
 struct MockReviewRepo {
@@ -264,6 +312,8 @@ async fn test_review_nominal() {
         Arc::new(MockContentStore {
             blob: Some(make_ipfs_blob()),
         }),
+        MockRepoRepo::with_policy(false),
+        None,
     );
 
     let result = uc.execute(op_id).await.unwrap();
@@ -307,6 +357,8 @@ async fn test_review_root_operation_proceeds() {
         Arc::new(MockContentStore {
             blob: Some(make_ipfs_blob()),
         }),
+        MockRepoRepo::with_policy(false),
+        None,
     );
 
     let result = uc.execute(op_id).await.unwrap();
@@ -329,6 +381,8 @@ async fn test_review_skip_not_found() {
             deleted_count: 0,
         }),
         Arc::new(MockContentStore { blob: None }),
+        MockRepoRepo::missing(),
+        None,
     );
 
     let result = uc.execute(Uuid::new_v4()).await.unwrap();
@@ -359,6 +413,8 @@ async fn test_review_idempotent_deletes_previous() {
         Arc::new(MockContentStore {
             blob: Some(make_ipfs_blob()),
         }),
+        MockRepoRepo::with_policy(false),
+        None,
     );
 
     let result = uc.execute(op_id).await.unwrap();
@@ -368,6 +424,109 @@ async fn test_review_idempotent_deletes_previous() {
     let saved = review_repo.saved.lock().await;
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].operation_id, op_id);
+}
+
+// ── Phase 42 — Privacy Shield ─────────────────────────────────────────────────
+
+/// Construit un Oracle avec un LLM routé + local optionnel et une politique de dépôt.
+fn privacy_uc(
+    op: Operation,
+    routed: &Arc<SpyLlm>,
+    local: Option<&Arc<SpyLlm>>,
+    repo_repo: Arc<MockRepoRepo>,
+    review_repo: Arc<MockReviewRepo>,
+) -> ReviewOperationUseCase {
+    ReviewOperationUseCase::new(
+        Arc::new(MockOperationRepo { operation: Some(op) }),
+        Arc::new(MockVcsEngine { changed_files: vec!["src/main.rs".to_string()] }),
+        as_dyn(routed),
+        review_repo,
+        Arc::new(MockContentStore { blob: Some(make_ipfs_blob()) }),
+        repo_repo,
+        local.map(as_dyn),
+    )
+}
+
+fn empty_review_repo() -> Arc<MockReviewRepo> {
+    Arc::new(MockReviewRepo { saved: Mutex::new(vec![]), deleted_count: 0 })
+}
+
+#[tokio::test]
+async fn privacy_external_denied_falls_back_to_local() {
+    let op = make_operation(true, true);
+    let op_id = op.id;
+    let gemini = SpyLlm::arc("gemini", "gemini-flash");
+    let ollama = SpyLlm::arc("ollama", "granite3-dense:2b");
+    let reviews = empty_review_repo();
+
+    let uc = privacy_uc(op, &gemini, Some(&ollama), MockRepoRepo::with_policy(false), reviews.clone());
+    let result = uc.execute(op_id).await.unwrap();
+
+    assert!(matches!(result, ReviewOutcome::Reviewed { .. }));
+    assert_eq!(gemini.calls(), 0, "le code ne doit jamais atteindre le LLM externe");
+    assert_eq!(ollama.calls(), 1);
+    assert_eq!(reviews.saved.lock().await[0].model, "granite3-dense:2b");
+}
+
+#[tokio::test]
+async fn privacy_external_allowed_uses_routed_llm() {
+    let op = make_operation(true, true);
+    let op_id = op.id;
+    let gemini = SpyLlm::arc("gemini", "gemini-flash");
+    let ollama = SpyLlm::arc("ollama", "granite3-dense:2b");
+
+    let uc = privacy_uc(op, &gemini, Some(&ollama), MockRepoRepo::with_policy(true), empty_review_repo());
+    let result = uc.execute(op_id).await.unwrap();
+
+    assert!(matches!(result, ReviewOutcome::Reviewed { .. }));
+    assert_eq!(gemini.calls(), 1);
+    assert_eq!(ollama.calls(), 0);
+}
+
+#[tokio::test]
+async fn privacy_denied_without_local_skips_without_leak() {
+    let op = make_operation(true, true);
+    let op_id = op.id;
+    let gemini = SpyLlm::arc("gemini", "gemini-flash");
+    let reviews = empty_review_repo();
+
+    let uc = privacy_uc(op, &gemini, None, MockRepoRepo::with_policy(false), reviews.clone());
+    let result = uc.execute(op_id).await.unwrap();
+
+    match result {
+        ReviewOutcome::Skipped { reason, .. } => assert_eq!(reason, PRIVACY_SKIP_REASON),
+        other => panic!("Expected privacy Skipped, got {other:?}"),
+    }
+    assert_eq!(gemini.calls(), 0);
+    assert!(reviews.saved.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn privacy_missing_repository_is_fail_closed() {
+    let op = make_operation(true, true);
+    let op_id = op.id;
+    let gemini = SpyLlm::arc("gemini", "gemini-flash");
+    let ollama = SpyLlm::arc("ollama", "granite3-dense:2b");
+
+    let uc = privacy_uc(op, &gemini, Some(&ollama), MockRepoRepo::missing(), empty_review_repo());
+    uc.execute(op_id).await.unwrap();
+
+    // Dépôt inconnu ⇒ traité comme « Top Secret » : repli local.
+    assert_eq!(gemini.calls(), 0);
+    assert_eq!(ollama.calls(), 1);
+}
+
+#[tokio::test]
+async fn privacy_local_route_always_allowed() {
+    let op = make_operation(true, true);
+    let op_id = op.id;
+    let routed_local = SpyLlm::arc("ollama", "granite3-dense:2b");
+
+    let uc = privacy_uc(op, &routed_local, None, MockRepoRepo::with_policy(false), empty_review_repo());
+    let result = uc.execute(op_id).await.unwrap();
+
+    assert!(matches!(result, ReviewOutcome::Reviewed { .. }));
+    assert_eq!(routed_local.calls(), 1);
 }
 
 #[tokio::test]

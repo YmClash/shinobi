@@ -26,10 +26,12 @@ use domain::entities::content_id::ContentId;
 use domain::errors::DomainError;
 use domain::ports::content_store::ContentStore;
 use domain::ports::llm_service::LlmService;
+use domain::ports::repo_repository::RepoRepository;
 use domain::ports::repository::OperationRepository;
 use domain::ports::review_repository::{OperationReview, ReviewRepository};
 use domain::ports::vcs_engine::VcsEngine;
 
+use super::llm_privacy::{select_llm, LlmChoice};
 use super::resolve_ipfs::resolve_ipfs_files;
 
 /// Use case: produire une code review IA pour une opération VCS.
@@ -39,10 +41,19 @@ use super::resolve_ipfs::resolve_ipfs_files;
 pub struct ReviewOperationUseCase {
     repository: Arc<dyn OperationRepository>,
     vcs: Arc<dyn VcsEngine>,
+    /// LLM routé par le Hub d'Agents (peut être externe : Gemini…).
     llm: Arc<dyn LlmService>,
     review_repo: Arc<dyn ReviewRepository>,
     content_store: Arc<dyn ContentStore>,
+    /// Phase 42 — lecture de la politique `allow_external_llm` du dépôt.
+    repo_repo: Arc<dyn RepoRepository>,
+    /// Phase 42 — LLM local (Ollama) de repli confidentialité.
+    local_llm: Option<Arc<dyn LlmService>>,
 }
+
+/// Motif de skip quand aucun LLM n'est autorisé à voir le code (Phase 42).
+pub const PRIVACY_SKIP_REASON: &str =
+    "🔒 LLM externe non autorisé pour ce dépôt et aucun LLM local disponible";
 
 /// Résultat de la review : soit une review complète, soit un skip motivé.
 #[derive(Debug)]
@@ -68,6 +79,8 @@ impl ReviewOperationUseCase {
         llm: Arc<dyn LlmService>,
         review_repo: Arc<dyn ReviewRepository>,
         content_store: Arc<dyn ContentStore>,
+        repo_repo: Arc<dyn RepoRepository>,
+        local_llm: Option<Arc<dyn LlmService>>,
     ) -> Self {
         Self {
             repository,
@@ -75,6 +88,8 @@ impl ReviewOperationUseCase {
             llm,
             review_repo,
             content_store,
+            repo_repo,
+            local_llm,
         }
     }
 
@@ -100,6 +115,43 @@ impl ReviewOperationUseCase {
                 return Ok(ReviewOutcome::Skipped {
                     operation_id,
                     reason: "Opération introuvable".to_string(),
+                });
+            }
+        };
+
+        // 1b. Privacy Shield (Phase 42) — quel LLM a le droit de voir ce code ?
+        // Décidé AVANT de lire le diff / IPFS : aucun contenu n'est chargé
+        // s'il ne peut être envoyé nulle part.
+        let allow_external_llm = match self.repo_repo.find_by_id(&operation.repository_id).await {
+            Ok(Some(repo)) => repo.allow_external_llm,
+            Ok(None) => {
+                warn!(
+                    operation_id = %operation_id,
+                    repository_id = %operation.repository_id,
+                    "🔒 Oracle — Dépôt introuvable : LLM externe refusé (Fail-Closed)"
+                );
+                false
+            }
+            Err(e) => {
+                warn!(
+                    operation_id = %operation_id,
+                    error = %e,
+                    "🔒 Oracle — Politique du dépôt illisible : LLM externe refusé (Fail-Closed)"
+                );
+                false
+            }
+        };
+
+        let llm = match select_llm("Oracle", &self.llm, self.local_llm.as_ref(), allow_external_llm) {
+            LlmChoice::Use { llm, .. } => llm,
+            LlmChoice::Denied => {
+                warn!(
+                    operation_id = %operation_id,
+                    "🔒 Oracle — Review ignorée : LLM externe non autorisé et aucun LLM local"
+                );
+                return Ok(ReviewOutcome::Skipped {
+                    operation_id,
+                    reason: PRIVACY_SKIP_REASON.to_string(),
                 });
             }
         };
@@ -171,16 +223,17 @@ impl ReviewOperationUseCase {
 
         let system = SYSTEM_PROMPT;
 
-        // 5. Appeler le LLM.
+        // 5. Appeler le LLM (sélectionné par le Privacy Shield).
         info!(
             operation_id = %operation_id,
-            model = %self.llm.model_name(),
+            model = %llm.model_name(),
+            provider = %llm.provider(),
             prompt_len = prompt.len(),
             changed_files = changed_files.len(),
             "🔮 Oracle — Envoi au LLM pour code review..."
         );
 
-        let llm_response = self.llm.generate(&prompt, system).await?;
+        let llm_response = llm.generate(&prompt, system).await?;
 
         // 6. Extraire le score et nettoyer le contenu.
         let raw_content = &llm_response.content;

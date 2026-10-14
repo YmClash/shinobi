@@ -224,7 +224,7 @@ async fn main() -> anyhow::Result<()> {
     let llm_service = llm_registry.resolve(
         LlmTask::Oracle,
         route_for(LlmTask::Oracle, &config.llm_route_oracle),
-        oracle_local_llm,
+        oracle_local_llm.clone(), // Phase 42 : conservé pour le repli confidentialité
     );
 
     // ── Use Cases (couche application) ───────────
@@ -375,6 +375,7 @@ async fn main() -> anyhow::Result<()> {
             review_repo.clone(),
             llm.clone(),
             repo.clone(),
+            sensei_local_llm.clone(), // Phase 42 : repli local (confidentialité)
         ))
     });
 
@@ -1263,6 +1264,9 @@ async fn main() -> anyhow::Result<()> {
                     llm.clone(),
                     review_repo.clone(),
                     cs.clone(),
+                    // Phase 42 — Privacy Shield : politique du dépôt + repli local
+                    repo_repo.clone() as Arc<dyn domain::ports::repo_repository::RepoRepository>,
+                    oracle_local_llm.clone(),
                 ));
 
                 info!(

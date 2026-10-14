@@ -39,6 +39,8 @@ use domain::ports::container_runner::ContainerRunner;
 use domain::ports::llm_service::LlmService;
 use domain::ports::pipeline_repository::PipelineRepository;
 
+use super::llm_privacy::{select_llm, LlmChoice};
+
 // ── Constants ────────────────────────────────────────────────────────
 
 /// Nombre maximum de fichiers à envoyer comme contexte au LLM.
@@ -69,45 +71,8 @@ pub struct KageBunshinUseCase {
     confidence_threshold: f32,
 }
 
-/// Provider considéré comme local : le code ne quitte jamais l'infrastructure.
-const LOCAL_PROVIDER: &str = "ollama";
-
-/// Résultat de la sélection du LLM (Phase 42-pre-Fix — Privacy by Design).
-#[derive(Clone)]
-pub(crate) enum LlmChoice {
-    /// LLM autorisé à traiter le code (routé ou local).
-    Use(Arc<dyn LlmService>),
-    /// Aucun LLM autorisé : l'envoi externe est interdit et le local est absent.
-    Denied,
-}
-
-/// Règle de sélection du LLM :
-///
-/// ```text
-/// provider routé == "ollama"  → LLM routé (local, toujours autorisé)
-/// allow_external_llm == true  → LLM routé (Gemini…)
-/// sinon, local disponible     → LLM local (repli confidentialité)
-/// sinon                       → Denied (Fail-Safe : heal sauté)
-/// ```
-pub(crate) fn select_llm(
-    routed: &Arc<dyn LlmService>,
-    local: Option<&Arc<dyn LlmService>>,
-    allow_external_llm: bool,
-) -> LlmChoice {
-    if routed.provider() == LOCAL_PROVIDER || allow_external_llm {
-        return LlmChoice::Use(routed.clone());
-    }
-    match local {
-        Some(l) => {
-            info!(
-                routed_provider = %routed.provider(),
-                "🔒 Kage Bunshin — repli local (confidentialité : LLM externe non autorisé pour ce dépôt)"
-            );
-            LlmChoice::Use(l.clone())
-        }
-        None => LlmChoice::Denied,
-    }
-}
+// Phase 42 — la règle de sélection du LLM (Privacy by Design) est désormais
+// partagée par tous les agents : voir `llm_privacy::select_llm`.
 
 impl KageBunshinUseCase {
     /// Construit le use case.
@@ -165,8 +130,8 @@ impl KageBunshinUseCase {
         );
 
         // ── 0. Confidentialité : quel LLM a le droit de voir ce code ? ──
-        let llm = match select_llm(&self.llm, self.local_llm.as_ref(), allow_external_llm) {
-            LlmChoice::Use(llm) => llm,
+        let llm = match select_llm("Kage Bunshin", &self.llm, self.local_llm.as_ref(), allow_external_llm) {
+            LlmChoice::Use { llm, .. } => llm,
             LlmChoice::Denied => {
                 warn!(
                     pipeline_id = %pipeline_id,
@@ -947,42 +912,7 @@ mod privacy_tests {
         l.clone()
     }
 
-    fn chosen_provider(c: LlmChoice) -> Option<String> {
-        match c {
-            LlmChoice::Use(l) => Some(l.provider().to_string()),
-            LlmChoice::Denied => None,
-        }
-    }
-
-    #[test]
-    fn local_provider_is_always_allowed() {
-        let routed = FakeLlm::arc("ollama");
-        let c = select_llm(&as_dyn(&routed), None, false);
-        assert_eq!(chosen_provider(c).as_deref(), Some("ollama"));
-    }
-
-    #[test]
-    fn external_allowed_uses_routed_llm() {
-        let routed = FakeLlm::arc("gemini");
-        let local = FakeLlm::arc("ollama");
-        let c = select_llm(&as_dyn(&routed), Some(&as_dyn(&local)), true);
-        assert_eq!(chosen_provider(c).as_deref(), Some("gemini"));
-    }
-
-    #[test]
-    fn external_denied_falls_back_to_local() {
-        let routed = FakeLlm::arc("gemini");
-        let local = FakeLlm::arc("ollama");
-        let c = select_llm(&as_dyn(&routed), Some(&as_dyn(&local)), false);
-        assert_eq!(chosen_provider(c).as_deref(), Some("ollama"));
-    }
-
-    #[test]
-    fn external_denied_without_local_is_denied() {
-        let routed = FakeLlm::arc("gemini");
-        let c = select_llm(&as_dyn(&routed), None, false);
-        assert!(chosen_provider(c).is_none());
-    }
+    // Les tests unitaires de `select_llm` vivent dans `llm_privacy.rs` (Phase 42).
 
     #[tokio::test]
     async fn attempt_heal_skips_without_calling_external_llm() {

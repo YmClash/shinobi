@@ -1532,7 +1532,7 @@ struct SenseiHistoryMessage {
 ///
 /// ## Événements SSE émis
 ///
-/// 1. `data: {"type":"context","sources":[...],"oracle_score":85,"oracle_summary":"..."}`
+/// 1. `data: {"type":"context","sources":[...],"oracle_score":85,"oracle_summary":"...","llm_provider":"ollama","llm_model":"smollm2:1.7b","privacy_mode":"local_fallback"}`
 /// 2. `data: {"type":"token","content":"Cette"}`
 /// 3. `data: {"type":"token","content":" fonction"}`
 /// 4. ... (un événement par token)
@@ -1571,6 +1571,10 @@ async fn sensei_chat_handler(
         })
         .collect();
 
+    // Phase 42 — Privacy Shield : résoudre le dépôt (périmètre RAG/Oracle + politique LLM).
+    // Dépôt inconnu → 404 (plus de RAG global).
+    let repository = state.resolve_repo.execute(&body.owner, &body.repo).await?;
+
     // Construire la requête Sensei.
     let request = SenseiChatRequest {
         query: body.query,
@@ -1580,6 +1584,8 @@ async fn sensei_chat_handler(
         owner: body.owner,
         repo: body.repo,
         history,
+        repository_id: repository.id,
+        allow_external_llm: repository.allow_external_llm,
     };
 
     // Exécuter le pipeline Sensei (RAG + Oracle + LLM streaming).
@@ -1592,6 +1598,9 @@ async fn sensei_chat_handler(
             "sources": context.sources,
             "oracle_score": context.oracle_score,
             "oracle_summary": context.oracle_summary,
+            "llm_provider": context.llm_provider,
+            "llm_model": context.llm_model,
+            "privacy_mode": context.privacy_mode,
         }))
         .unwrap_or_default(),
     );

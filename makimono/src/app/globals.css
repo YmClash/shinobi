@@ -3709,6 +3709,43 @@ html * {
   animation: sensei-blink 1s step-end infinite;
 }
 
+/* ── Privacy Badge (Phase 42 — Privacy Shield) ─────────── */
+.sensei-privacy-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  margin-bottom: 0.4rem;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.6rem;
+  font-family: var(--font-mono);
+  cursor: help;
+  animation: sensei-privacy-in 0.25s ease-out;
+}
+
+.sensei-privacy-local {
+  color: oklch(0.72 0.22 150);
+  background: oklch(0.72 0.22 150 / 8%);
+  border: 1px solid oklch(0.72 0.22 150 / 25%);
+}
+
+.sensei-privacy-external {
+  color: oklch(0.75 0.18 80);
+  background: oklch(0.75 0.18 80 / 8%);
+  border: 1px solid oklch(0.75 0.18 80 / 25%);
+}
+
+@keyframes sensei-privacy-in {
+  from {
+    opacity: 0;
+    transform: translateY(-2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 /* ── Oracle Badge ───────────────────────────────────────── */
 .sensei-oracle-badge {
   display: inline-flex;

@@ -577,19 +577,54 @@ export interface SenseiSource {
   end_line: number;
 }
 
+/** Mode de confidentialité effectif d'une réponse Sensei (Phase 42 — Privacy Shield). */
+export type SenseiPrivacyMode = "local" | "external_allowed" | "local_fallback";
+
+/** LLM réellement utilisé pour une réponse (Phase 42). */
+export interface SenseiLlmInfo {
+  provider: string;
+  model: string;
+  privacyMode: SenseiPrivacyMode;
+}
+
 /** Événement SSE reçu du stream Sensei. */
 export type SenseiStreamEvent =
-  | { type: "context"; sources: SenseiSource[]; oracle_score: number | null; oracle_summary: string | null }
+  | {
+      type: "context";
+      sources: SenseiSource[];
+      oracle_score: number | null;
+      oracle_summary: string | null;
+      llm_provider?: string;
+      llm_model?: string;
+      privacy_mode?: SenseiPrivacyMode;
+    }
   | { type: "token"; content: string }
   | { type: "done"; model: string; duration_ms: number }
   | { type: "error"; message: string };
 
 /** Callbacks pour le stream SSE Sensei. */
 export interface SenseiStreamCallbacks {
-  onContext: (sources: SenseiSource[], oracleScore: number | null, oracleSummary: string | null) => void;
+  onContext: (
+    sources: SenseiSource[],
+    oracleScore: number | null,
+    oracleSummary: string | null,
+    llm: SenseiLlmInfo | null,
+  ) => void;
   onToken: (token: string) => void;
   onDone: (model: string, durationMs: number) => void;
   onError: (error: string) => void;
+}
+
+/** Extrait le message lisible d'un corps d'erreur `{ error: { message } }` (AppError). */
+function extractErrorMessage(status: number, text: string): string {
+  try {
+    const parsed = JSON.parse(text) as { error?: { message?: string } };
+    const message = parsed.error?.message;
+    if (message) return message.replace(/^Accès refusé:\s*/, "");
+  } catch {
+    // Corps non-JSON : on garde le texte brut.
+  }
+  return `HTTP ${status}: ${text}`;
 }
 
 /** Erreur non récupérable : stoppe `fetchEventSource` (aucune reconnexion). */
@@ -647,7 +682,7 @@ export function senseiChatStream(
       const contentType = response.headers.get("content-type") ?? "";
       if (response.ok && contentType.includes(EventStreamContentType)) return;
       const text = await response.text().catch(() => "Unknown error");
-      throw new SenseiStreamFatalError(`HTTP ${response.status}: ${text}`);
+      throw new SenseiStreamFatalError(extractErrorMessage(response.status, text));
     },
 
     onmessage(message) {
@@ -660,7 +695,18 @@ export function senseiChatStream(
       }
       switch (event.type) {
         case "context":
-          callbacks.onContext(event.sources, event.oracle_score, event.oracle_summary);
+          callbacks.onContext(
+            event.sources,
+            event.oracle_score,
+            event.oracle_summary,
+            event.llm_provider && event.llm_model && event.privacy_mode
+              ? {
+                  provider: event.llm_provider,
+                  model: event.llm_model,
+                  privacyMode: event.privacy_mode,
+                }
+              : null,
+          );
           break;
         case "token":
           callbacks.onToken(event.content);

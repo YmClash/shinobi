@@ -270,6 +270,59 @@ impl ChunkRepository for PostgresChunkRepository {
         Ok(results)
     }
 
+    /// Phase 42 — Privacy Shield : recherche sémantique limitée à un dépôt.
+    ///
+    /// Le `ORDER BY embedding <=> $1` conserve l'index HNSW ; le filtre
+    /// `o.repository_id` s'appuie sur `idx_operations_repo`.
+    /// ⚠️ Avec un filtre très sélectif, HNSW peut renvoyer moins de `limit`
+    /// résultats (post-filtrage) — à surveiller via `EXPLAIN ANALYZE`.
+    #[instrument(skip(self, embedding), fields(embedding_dim = embedding.len(), %repository_id, limit, threshold))]
+    async fn search_similar_in_repository(
+        &self,
+        repository_id: &Uuid,
+        embedding: &[f32],
+        limit: usize,
+        threshold: f32,
+    ) -> Result<Vec<SimilarChunk>, DomainError> {
+        let query_vector = Vector::from(embedding.to_vec());
+
+        let rows = sqlx::query(
+            r#"
+            SELECT sc.kind, sc.name, sc.content, sc.start_line, sc.end_line, sc.file_path,
+                   sc.language, sc.embedding,
+                   1 - (sc.embedding <=> $1::vector) AS similarity
+            FROM semantic_chunks sc
+            JOIN operations o ON o.id = sc.operation_id
+            WHERE sc.embedding IS NOT NULL
+              AND o.repository_id = $3
+            ORDER BY sc.embedding <=> $1::vector
+            LIMIT $2
+            "#,
+        )
+        .bind(&query_vector)
+        .bind(limit as i64)
+        .bind(repository_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::Persistence(format!("Scoped semantic search failed: {e}")))?;
+
+        let mut results = Vec::new();
+        for row in rows {
+            let similarity: f64 = row
+                .try_get("similarity")
+                .map_err(|e| DomainError::Persistence(e.to_string()))?;
+            if similarity as f32 >= threshold {
+                let chunk = row_to_chunk(row)?;
+                results.push(SimilarChunk {
+                    chunk,
+                    similarity: similarity as f32,
+                });
+            }
+        }
+
+        Ok(results)
+    }
+
     #[instrument(skip(self))]
     async fn delete_by_operation(
         &self,

@@ -133,6 +133,23 @@ pub trait ChunkRepository: Send + Sync {
         threshold: f32,
     ) -> Result<Vec<SimilarChunk>, DomainError>;
 
+    /// Recherche par similarité **limitée à un dépôt** (Phase 42 — Privacy Shield).
+    ///
+    /// Utilisée par Sensei : seuls les fragments du dépôt courant peuvent
+    /// être injectés dans un prompt (aucune fuite inter-dépôts vers un LLM).
+    ///
+    /// Implémentation par défaut **Fail-Closed** : aucun fragment plutôt
+    /// qu'un repli silencieux sur la recherche globale.
+    async fn search_similar_in_repository(
+        &self,
+        _repository_id: &Uuid,
+        _embedding: &[f32],
+        _limit: usize,
+        _threshold: f32,
+    ) -> Result<Vec<SimilarChunk>, DomainError> {
+        Ok(Vec::new())
+    }
+
     /// Supprime tous les chunks d'une opération.
     ///
     /// Utilisé pour garantir l'idempotence : avant de ré-analyser une opération

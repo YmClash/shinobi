@@ -29,6 +29,8 @@ import {
   StopCircle,
   Clock,
   Shield,
+  Lock,
+  Globe,
 } from "lucide-react";
 import {
   senseiChatStream,
@@ -37,6 +39,7 @@ import {
   type SenseiMessage,
   type SenseiSource,
   type SenseiModelInfo,
+  type SenseiLlmInfo,
 } from "@/lib/api";
 import { getToken } from "@/lib/auth";
 
@@ -59,8 +62,34 @@ interface ChatMessage {
   oracleSummary?: string | null;
   model?: string;
   durationMs?: number;
+  /** Phase 42 — LLM réellement utilisé + mode de confidentialité. */
+  llm?: SenseiLlmInfo | null;
   timestamp: Date;
   isStreaming?: boolean;
+}
+
+/** Libellé + tooltip du badge de confidentialité (Phase 42 — Privacy Shield). */
+function privacyBadge(llm: SenseiLlmInfo): { label: string; title: string; local: boolean } {
+  switch (llm.privacyMode) {
+    case "external_allowed":
+      return {
+        label: `${llm.provider} · ${llm.model}`,
+        title: "Ce dépôt autorise l'envoi de code à un LLM externe",
+        local: false,
+      };
+    case "local_fallback":
+      return {
+        label: `Repli local · ${llm.model}`,
+        title: "LLM externe non autorisé pour ce dépôt — réponse générée localement, le code n'a pas quitté le serveur",
+        local: true,
+      };
+    default:
+      return {
+        label: `Local · ${llm.model}`,
+        title: "LLM local — le code n'a pas quitté le serveur",
+        local: true,
+      };
+  }
 }
 
 export default function SenseiPanel({
@@ -218,12 +247,12 @@ export default function SenseiPanel({
           history,
         },
         {
-          onContext: (sources, oracleScore, oracleSummary) => {
+          onContext: (sources, oracleScore, oracleSummary, llm) => {
             // Update the assistant message with context metadata
             setMessages((prev) =>
               prev.map((msg) =>
                 msg.id === assistantMsgId
-                  ? { ...msg, sources, oracleScore, oracleSummary }
+                  ? { ...msg, sources, oracleScore, oracleSummary, llm }
                   : msg,
               ),
             );
@@ -260,7 +289,10 @@ export default function SenseiPanel({
                   ? {
                       ...msg,
                       role: "system" as const,
-                      content: `⚠️ Erreur Sensei : ${error}`,
+                      // Refus Privacy Shield (🔒) : message explicite, pas un « bug ».
+                      content: error.startsWith("🔒")
+                        ? error
+                        : `⚠️ Erreur Sensei : ${error}`,
                       isStreaming: false,
                     }
                   : msg,
@@ -379,6 +411,21 @@ export default function SenseiPanel({
                   <p className="sensei-msg-error">{msg.content}</p>
                 ) : (
                   <>
+                    {/* Phase 42 — Badge de confidentialité : qui lit ce code ? */}
+                    {msg.llm && (() => {
+                      const badge = privacyBadge(msg.llm);
+                      return (
+                        <div
+                          className={`sensei-privacy-badge ${
+                            badge.local ? "sensei-privacy-local" : "sensei-privacy-external"
+                          }`}
+                          title={badge.title}
+                        >
+                          {badge.local ? <Lock size={11} /> : <Globe size={11} />}
+                          <span>{badge.label}</span>
+                        </div>
+                      );
+                    })()}
                     <div
                       className="sensei-msg-md"
                       dangerouslySetInnerHTML={{

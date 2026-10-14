@@ -150,20 +150,7 @@ impl SearchChunksUseCase {
         limit: usize,
         threshold: f32,
     ) -> Result<SemanticSearchResult, DomainError> {
-        let embed_svc = self.embedding_service.as_ref().ok_or_else(|| {
-            DomainError::Internal(
-                "Recherche sémantique désactivée — EmbeddingService non disponible".to_string(),
-            )
-        })?;
-
-        // 1. Préfixer avec search_query: pour Nomic.
-        let prefixed_query = format!("search_query: {query}");
-
-        // 2. Transformer la requête en embedding.
-        let query_embedding = embed_svc.embed(&prefixed_query).await.map_err(|e| {
-            warn!(error = %e, "⚠️ Embedding de la requête échoué");
-            e
-        })?;
+        let query_embedding = self.embed_query(query).await?;
 
         // 3. Recherche par similarité cosinus via pgvector.
         let chunks = self
@@ -174,6 +161,48 @@ impl SearchChunksUseCase {
         let count = chunks.len();
 
         Ok(SemanticSearchResult { chunks, count })
+    }
+
+    /// Recherche sémantique **limitée à un dépôt** (Phase 42 — Privacy Shield).
+    ///
+    /// Utilisée par Sensei : seuls les fragments du dépôt courant peuvent
+    /// atteindre un prompt LLM.
+    #[instrument(skip(self))]
+    pub async fn execute_semantic_in_repository(
+        &self,
+        repository_id: &Uuid,
+        query: &str,
+        limit: usize,
+        threshold: f32,
+    ) -> Result<SemanticSearchResult, DomainError> {
+        let query_embedding = self.embed_query(query).await?;
+
+        let chunks = self
+            .chunk_repository
+            .search_similar_in_repository(repository_id, &query_embedding, limit, threshold)
+            .await?;
+
+        let count = chunks.len();
+
+        Ok(SemanticSearchResult { chunks, count })
+    }
+
+    /// Étapes 1-2 : préfixe Nomic `search_query:` puis embedding de la requête.
+    async fn embed_query(&self, query: &str) -> Result<Vec<f32>, DomainError> {
+        let embed_svc = self.embedding_service.as_ref().ok_or_else(|| {
+            DomainError::Internal(
+                "Recherche sémantique désactivée — EmbeddingService non disponible".to_string(),
+            )
+        })?;
+
+        // 1. Préfixer avec search_query: pour Nomic.
+        let prefixed_query = format!("search_query: {query}");
+
+        // 2. Transformer la requête en embedding.
+        embed_svc.embed(&prefixed_query).await.map_err(|e| {
+            warn!(error = %e, "⚠️ Embedding de la requête échoué");
+            e
+        })
     }
 
     /// Compte le nombre de chunks pour une opération (sans charger les données).
