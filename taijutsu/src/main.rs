@@ -87,7 +87,13 @@ use config::Config;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // ── Charger .env (silencieux si absent) ───────
-    dotenvy::dotenv().ok();
+    // ⚠️ dotenvy s'arrête à la première ligne invalide : les variables suivantes
+    // sont ignorées. On signale l'erreur (le tracing n'est pas encore initialisé).
+    if let Err(e) = dotenvy::dotenv() {
+        if !e.not_found() {
+            eprintln!("⚠️  .env partiellement chargé — ligne invalide, variables suivantes ignorées : {e}");
+        }
+    }
 
     // ── Observabilité ──────────────────────────────
     tracing_subscriber::registry()
