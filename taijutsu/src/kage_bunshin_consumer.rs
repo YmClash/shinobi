@@ -55,6 +55,7 @@ use domain::entities::notification::{Notification, NotificationType, TargetType}
 use domain::ports::pipeline_repository::PipelineRepository;
 use domain::ports::vcs_engine::VcsEngine;
 use domain::ports::repo_repository::RepoRepository;
+use domain::ports::event_publisher::EventPublisher;
 use domain::entities::pipeline::PipelineStageStatus;
 
 /// Message reçu depuis Kafka pour déclencher un Kage Bunshin.
@@ -76,6 +77,8 @@ struct KageBunshinRequest {
 pub struct KageBunshinConsumer {
     consumer: StreamConsumer,
     cancel_token: CancellationToken,
+    /// Phase 43 — publication de la demande de jugement Swarm (MR auto-fix).
+    swarm_publisher: Option<Arc<dyn EventPublisher>>,
 }
 
 impl KageBunshinConsumer {
@@ -120,7 +123,16 @@ impl KageBunshinConsumer {
         Ok(Self {
             consumer,
             cancel_token,
+            swarm_publisher: None,
         })
+    }
+
+    /// Phase 43 (Q4) — « Les clones passent devant le Tribunal » : chaque MR
+    /// auto-fix convoque le Swarm. Sens unique : le Swarm ne déclenche jamais
+    /// le Kage Bunshin (Tweak 2).
+    pub fn with_swarm_publisher(mut self, publisher: Option<Arc<dyn EventPublisher>>) -> Self {
+        self.swarm_publisher = publisher;
+        self
     }
 
     /// Lance la boucle de consommation avec un pool de workers.
@@ -153,6 +165,7 @@ impl KageBunshinConsumer {
             let actor_repo = actor_repo.clone();
             let notification_repo = notification_repo.clone();
             let workspace_root = workspace_root.clone();
+            let swarm_publisher = self.swarm_publisher.clone();
 
             tokio::spawn(async move {
                 loop {
@@ -181,6 +194,7 @@ impl KageBunshinConsumer {
                         &*actor_repo,
                         &*notification_repo,
                         &workspace_root,
+                        &swarm_publisher,
                     )
                     .await;
                 }
@@ -293,6 +307,7 @@ impl KageBunshinConsumer {
         actor_repo: &dyn ActorRepository,
         notification_repo: &dyn NotificationRepository,
         workspace_root: &PathBuf,
+        swarm_publisher: &Option<Arc<dyn EventPublisher>>,
     ) {
         info!(
             worker_id,
@@ -471,6 +486,15 @@ impl KageBunshinConsumer {
                                         notification_repo,
                                     )
                                     .await;
+                                    // Phase 43 (Q4) — la MR auto-fix passe devant le Tribunal.
+                                    application::use_cases::swarm_review::request_swarm_fire_and_forget(
+                                        swarm_publisher,
+                                        domain::entities::swarm::SwarmRequest::for_mr(
+                                            mr.repository_id,
+                                            mr.id,
+                                            domain::entities::swarm::SwarmTrigger::MrOpened,
+                                        ),
+                                    );
                                     format!(
                                         "[kage-bunshin] ✅ Correctif proposé par Sensei : MR #{} (branche {})",
                                         mr.number, shadow_branch

@@ -8,6 +8,7 @@
 //! - `shinobi.tensai.analysis-complete` : analyse sémantique terminée
 //! - `shinobi.events.webhooks` : événements webhook (Phase 34-V2 — pont Nen→Chakra)
 //! - `shinobi.jutsu.pipeline` : événements pipeline CI/CD (Phase 40 — Jutsu Runner)
+//! - `shinobi.jutsu.swarm` : demandes de jugement du Tribunal (Phase 43 — Swarm)
 //!
 //! ## Architecture
 //! - `FutureProducer` : producteur async natif rdkafka (compatible tokio).
@@ -34,6 +35,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use domain::entities::operation::Operation;
+use domain::entities::swarm::SwarmRequest;
 use domain::entities::webhook::WebhookEvent;
 use domain::errors::DomainError;
 use domain::ports::event_publisher::{AnalysisCompleteSummary, EventPublisher};
@@ -63,6 +65,8 @@ pub struct KafkaEventPublisher {
     /// Ex: `"shinobi.jutsu.kage-bunshin"`
     /// Vegapunk Tweak #10 : ne pas bloquer les workers pipeline.
     kage_bunshin_topic: String,
+    /// Topic du Swarm (Phase 43). `None` → publication ignorée (Swarm désactivé).
+    swarm_topic: Option<String>,
 }
 
 impl KafkaEventPublisher {
@@ -112,7 +116,14 @@ impl KafkaEventPublisher {
             chakra_producer,
             jutsu_topic: jutsu_topic.to_string(),
             kage_bunshin_topic: kage_bunshin_topic.to_string(),
+            swarm_topic: None,
         })
+    }
+
+    /// Phase 43 — Active la publication des demandes du Swarm sur `topic`.
+    pub fn with_swarm_topic(mut self, topic: &str) -> Self {
+        self.swarm_topic = Some(topic.to_string());
+        self
     }
 }
 
@@ -367,6 +378,50 @@ impl EventPublisher for KafkaEventPublisher {
                 );
                 Err(DomainError::Internal(format!(
                     "Kafka publish kage_bunshin failed: {kafka_error}"
+                )))
+            }
+        }
+    }
+
+    /// Phase 43 — Publie une demande de jugement du Swarm.
+    ///
+    /// Clé = `repository_id` : les demandes d'un même dépôt restent ordonnées.
+    async fn publish_swarm_requested(&self, request: &SwarmRequest) -> Result<(), DomainError> {
+        let Some(topic) = &self.swarm_topic else {
+            debug!(repository_id = %request.repository_id, "Swarm désactivé — demande ignorée");
+            return Ok(());
+        };
+        let payload = serde_json::to_string(request).map_err(|e| {
+            DomainError::Internal(format!("JSON serialization failed: {e}"))
+        })?;
+        let key = request.repository_id.to_string();
+
+        match self
+            .producer
+            .send(FutureRecord::to(topic).key(&key).payload(&payload), Duration::from_secs(5))
+            .await
+        {
+            Ok(delivery) => {
+                info!(
+                    topic = %topic,
+                    partition = delivery.partition,
+                    offset = delivery.offset,
+                    repository_id = %request.repository_id,
+                    mr_id = ?request.mr_id,
+                    trigger = request.trigger.as_str(),
+                    "🐝 Demande de jugement publiée (Swarm)"
+                );
+                Ok(())
+            }
+            Err((kafka_error, _)) => {
+                warn!(
+                    topic = %topic,
+                    repository_id = %request.repository_id,
+                    error = %kafka_error,
+                    "⚠️ Échec publication swarm_requested — non-fatal"
+                );
+                Err(DomainError::Internal(format!(
+                    "Kafka publish swarm_requested failed: {kafka_error}"
                 )))
             }
         }

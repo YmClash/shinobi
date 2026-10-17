@@ -372,6 +372,16 @@ impl CreateCrossRepoMrUseCase {
             }),
         );
 
+        // Phase 43 — Convoquer le Tribunal (jutsu.yml du dépôt PARENT fait loi).
+        super::swarm_review::request_swarm_fire_and_forget(
+            &self.event_publisher,
+            domain::entities::swarm::SwarmRequest::for_mr(
+                mr.repository_id,
+                mr.id,
+                domain::entities::swarm::SwarmTrigger::MrOpened,
+            ),
+        );
+
         Ok(mr)
     }
 }

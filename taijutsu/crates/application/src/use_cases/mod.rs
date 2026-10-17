@@ -57,7 +57,10 @@ pub mod run_pipeline;
 pub mod kage_bunshin;
 pub mod finalize_pipeline; // Phase 42-pre-Fix — Kage Bunshin V2
 pub mod llm_privacy; // Phase 42 — Privacy Shield Global
+pub mod llm_json; // Phase 43 — Parseur JSON LLM (Swarm + Kage Bunshin)
 pub mod text_budget; // Phase 42 — troncature UTF-8 sûre + budget par provider
+pub mod swarm_prompts; // Phase 43 — Prompts, contexte et Markdown du Tribunal
+pub mod swarm_review; // Phase 43 — Swarm : Tribunal de Revue Multi-Agents
 
 
 #[cfg(test)]

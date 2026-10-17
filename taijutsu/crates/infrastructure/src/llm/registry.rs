@@ -40,6 +40,10 @@ pub enum LlmTask {
     Sensei,
     /// Auto-healing CI (Phase 41) — gros contexte.
     KageBunshin,
+    /// Juge Architecture & Clean Code du Swarm (Phase 43).
+    Sannin,
+    /// Juge Tests, Chaos & Edge-Cases du Swarm (Phase 43).
+    Ronin,
 }
 
 impl fmt::Display for LlmTask {
@@ -48,6 +52,8 @@ impl fmt::Display for LlmTask {
             Self::Oracle => "oracle",
             Self::Sensei => "sensei",
             Self::KageBunshin => "kage_bunshin",
+            Self::Sannin => "sannin",
+            Self::Ronin => "ronin",
         })
     }
 }

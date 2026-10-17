@@ -188,6 +188,8 @@ pub struct MrReview {
     pub verdict: MrVerdict,
     /// Corps de la review (Markdown).
     pub body: Option<String>,
+    /// Phase 43 — Run du Swarm ayant produit la review (`None` = review humaine).
+    pub swarm_run_id: Option<Uuid>,
     /// Date de création.
     pub created_at: DateTime<Utc>,
 }
@@ -206,8 +208,15 @@ impl MrReview {
             reviewer_id,
             verdict,
             body,
+            swarm_run_id: None,
             created_at: Utc::now(),
         }
+    }
+
+    /// Phase 43 — Rattache la review à un run du Swarm.
+    pub fn with_swarm_run(mut self, run_id: Uuid) -> Self {
+        self.swarm_run_id = Some(run_id);
+        self
     }
 }
 
@@ -221,6 +230,8 @@ pub enum MrVerdict {
     Approve,
     /// Changements demandés — l'auteur doit corriger avant fusion.
     ChangesRequested,
+    /// Phase 43 — Commentaire consultatif (sans approbation ni blocage).
+    Comment,
 }
 
 impl MrVerdict {
@@ -229,6 +240,7 @@ impl MrVerdict {
         match self {
             Self::Approve => "approve",
             Self::ChangesRequested => "changes_requested",
+            Self::Comment => "comment",
         }
     }
 
@@ -237,6 +249,7 @@ impl MrVerdict {
         match s {
             "approve" => Some(Self::Approve),
             "changes_requested" => Some(Self::ChangesRequested),
+            "comment" => Some(Self::Comment),
             _ => None,
         }
     }
@@ -409,7 +422,7 @@ mod tests {
 
     #[test]
     fn test_mr_verdict_roundtrip() {
-        for verdict in [MrVerdict::Approve, MrVerdict::ChangesRequested] {
+        for verdict in [MrVerdict::Approve, MrVerdict::ChangesRequested, MrVerdict::Comment] {
             let sql = verdict.as_sql_str();
             let parsed = MrVerdict::from_sql_str(sql).unwrap();
             assert_eq!(verdict, parsed);

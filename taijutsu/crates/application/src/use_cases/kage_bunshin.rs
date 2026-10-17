@@ -580,28 +580,12 @@ RÈGLES :
 /// Vegapunk Tweak #3 : les petits LLM ajoutent souvent du texte
 /// avant/après le JSON ("Voici le JSON demandé :"). On tente :
 /// 1. JSON direct
-/// 2. Extraction du bloc JSON via regex `\{.*\}`
+/// 2. Bloc Markdown ```json (Phase 43)
+/// 3. Extraction de la tranche `{ … }` la plus large
+///
+/// Phase 43 — délègue au parseur partagé [`super::llm_json::parse_llm_json`].
 pub fn parse_sensei_response(raw: &str) -> Result<KageBunshinPatch, DomainError> {
-    // Tentative 1 : JSON direct
-    if let Ok(patch) = serde_json::from_str::<KageBunshinPatch>(raw) {
-        return Ok(patch);
-    }
-
-    // Tentative 2 : Extraire le premier bloc JSON complet
-    // On cherche le pattern le plus greedy possible entre { et }
-    let json_re = Regex::new(r"(?s)\{.*\}")
-        .map_err(|e| DomainError::Internal(format!("regex error: {e}")))?;
-
-    if let Some(m) = json_re.find(raw) {
-        if let Ok(patch) = serde_json::from_str::<KageBunshinPatch>(m.as_str()) {
-            return Ok(patch);
-        }
-    }
-
-    Err(DomainError::Internal(format!(
-        "Sensei: réponse JSON invalide (raw length: {} bytes)",
-        raw.len()
-    )))
+    super::llm_json::parse_llm_json::<KageBunshinPatch>(raw, "Sensei")
 }
 
 /// Applique les hunks de remplacement sur les fichiers du workspace.

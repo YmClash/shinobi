@@ -691,7 +691,7 @@ mod orchestration_tests {
         stages.insert("Futon_Check".to_string(), stage("check-img", &[], true));
         let req: &[&str] = if build_requires_check { &["Futon_Check"] } else { &[] };
         stages.insert("Suiton_Build".to_string(), stage("build-img", req, true));
-        JutsuConfig { name: "E2E".into(), on: vec!["push".into()], stages }
+        JutsuConfig { name: "E2E".into(), on: vec!["push".into()], stages, swarm: Default::default() }
     }
 
     async fn run(h: &Harness, config: JutsuConfig) -> Pipeline {

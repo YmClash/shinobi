@@ -217,6 +217,13 @@ pub struct SharedState {
     /// Publication Kafka pour trigger manuel (Phase 40-E).
     /// Nécessaire pour que `POST /trigger` publie l'événement vers le JutsuConsumer.
     pub event_publisher: Option<Arc<dyn domain::ports::event_publisher::EventPublisher>>,
+
+    // ── Phase 43 — Swarm (Tribunal de Revue Multi-Agents) 🐝 ────────
+    /// Persistance des runs du Tribunal (lecture du verdict par l'UI).
+    pub swarm_repo: Arc<dyn domain::ports::swarm_repository::SwarmRepository>,
+    /// `true` si le Swarm est actif (SWARM_ENABLED + consumer démarré).
+    /// Sinon `POST …/swarm` répond 503.
+    pub swarm_enabled: bool,
 }
 
 // ── Phase 12A — Git Bridge HTTP ──────────────────────────────────────

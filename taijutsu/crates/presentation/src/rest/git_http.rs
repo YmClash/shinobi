@@ -1282,11 +1282,28 @@ async fn sync_hook_process_single_ref(
         });
     }
 
+    // 10. Phase 43 — Swarm : un push sur la branche source d'une MR ouverte
+    // convoque le Tribunal. Le consumer résout les MR et lit jutsu.yml sur
+    // leur branche CIBLE (Q2) — rien n'est jugé si le Swarm n'y est pas activé.
+    if branch_name != "unknown" {
+        application::use_cases::swarm_review::request_swarm_fire_and_forget(
+            &state.event_publisher,
+            domain::entities::swarm::SwarmRequest {
+                repository_id: repo_id,
+                mr_id: None,
+                commit_sha: Some(content_id.as_str().to_string()),
+                source_branch: Some(branch_name.to_string()),
+                trigger: domain::entities::swarm::SwarmTrigger::Push,
+                force: false,
+            },
+        );
+    }
+
     info!(
         repo_id = %repo_id,
         branch = %branch_name,
         operation_id = %operation.id,
-        "Sync Hook: ref complete (PG + IPFS + Kafka + Federation + Webhook + Jutsu)"
+        "Sync Hook: ref complete (PG + IPFS + Kafka + Federation + Webhook + Jutsu + Swarm)"
     );
 
     Ok(())

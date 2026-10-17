@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::entities::operation::Operation;
+use crate::entities::swarm::SwarmRequest;
 use crate::entities::webhook::WebhookEvent;
 use crate::errors::DomainError;
 
@@ -132,4 +133,14 @@ pub trait EventPublisher: Send + Sync {
         repository_id: Uuid,
         commit_id: &str,
     ) -> Result<(), DomainError>;
+
+    /// Phase 43 — Publie une demande de jugement du Swarm (Tribunal multi-agents).
+    ///
+    /// Topic: `shinobi.jutsu.swarm` — clé = `repository_id`.
+    ///
+    /// Défaut : no-op (`Ok(())`) — graceful degradation pour les adaptateurs
+    /// et mocks qui n'implémentent pas le Swarm.
+    async fn publish_swarm_requested(&self, _request: &SwarmRequest) -> Result<(), DomainError> {
+        Ok(())
+    }
 }

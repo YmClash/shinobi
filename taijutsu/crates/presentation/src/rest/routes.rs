@@ -368,6 +368,16 @@ pub fn create_router(state: SharedState) -> Router {
             "/api/v1/repos/{owner}/{repo}/mrs/{number}/diff",
             get(mr_diff_handler),
         )
+        // ── Phase 43 — Swarm (GET=MaybeAuth, POST=AuthUser) 🐝⚖️ ──
+        .route(
+            "/api/v1/repos/{owner}/{repo}/mrs/{number}/swarm",
+            get(crate::rest::swarm_routes::get_swarm_handler)
+                .post(crate::rest::swarm_routes::invoke_swarm_handler.layer(auth_layer())),
+        )
+        .route(
+            "/api/v1/repos/{owner}/{repo}/mrs/{number}/swarm/runs",
+            get(crate::rest::swarm_routes::list_swarm_runs_handler),
+        )
         // Pré-diff entre branches (formulaire New MR)
         .route(
             "/api/v1/repos/{owner}/{repo}/diff-between",
@@ -2352,6 +2362,8 @@ async fn get_mr_handler(
                 "reviewer_handle": handle,
                 "verdict": r.verdict,
                 "body": r.body,
+                // Phase 43 — review signée par un juge du Swarm (badge bot)
+                "swarm_run_id": r.swarm_run_id,
                 "created_at": r.created_at,
             })
         })
@@ -2427,12 +2439,15 @@ async fn review_mr_handler(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
 
-    let verdict = domain::MrVerdict::from_sql_str(&body.verdict).ok_or_else(|| {
-        DomainError::BusinessRule(format!(
-            "Verdict invalide: '{}'. Attendu: 'approve' ou 'changes_requested'",
-            body.verdict
-        ))
-    })?;
+    // Phase 43 — `comment` est réservé aux juges du Swarm.
+    let verdict = domain::MrVerdict::from_sql_str(&body.verdict)
+        .filter(|v| *v != domain::MrVerdict::Comment)
+        .ok_or_else(|| {
+            DomainError::BusinessRule(format!(
+                "Verdict invalide: '{}'. Attendu: 'approve' ou 'changes_requested'",
+                body.verdict
+            ))
+        })?;
 
     let cmd = application::use_cases::review_mr::ReviewMrCommand {
         reviewer_id: auth.0.actor_id(),

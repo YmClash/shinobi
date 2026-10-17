@@ -164,6 +164,18 @@ pub struct Config {
     /// watchdog (stage → failure, pipeline finalisé). Défaut: 600 (10 min).
     pub kage_bunshin_heal_timeout_secs: u64,
 
+    // ── Phase 43 — Swarm : Tribunal Multi-Agents 🐝⚖️ ──────────────
+    /// Active le consumer du Swarm. Défaut: true.
+    pub swarm_enabled: bool,
+    /// Topic Kafka des demandes de jugement. Défaut: "shinobi.jutsu.swarm".
+    pub swarm_topic: String,
+    /// Consumer group du Swarm. Défaut: "shinobi-swarm".
+    pub swarm_consumer_group: String,
+    /// Nombre de workers du Swarm. Défaut: 1.
+    pub swarm_worker_count: usize,
+    /// Délai max d'une délibération avant expiration par le watchdog. Défaut: 600.
+    pub swarm_run_timeout_secs: u64,
+
     // ── Phase 42-pre — Hub d'Agents (Mercenary Switch) 🧠🔌 ─────────
     /// Clé API Gemini (optionnelle). Si présente, `GEMINI_MODEL` est obligatoire.
     pub gemini_api_key: Option<Secret>,
@@ -199,6 +211,10 @@ pub struct Config {
     pub llm_route_sensei: String,
     /// Route LLM du Kage Bunshin. Défaut: "auto".
     pub llm_route_kage_bunshin: String,
+    /// Route LLM du juge Sannin (Phase 43). Défaut: valeur de `LLM_ROUTE_ORACLE`.
+    pub llm_route_sannin: String,
+    /// Route LLM du juge Ronin (Phase 43). Défaut: valeur de `LLM_ROUTE_ORACLE`.
+    pub llm_route_ronin: String,
     /// Repli automatique distant → Ollama. Défaut: true.
     pub llm_fallback_enabled: bool,
     /// Timeout des API LLM distantes (secondes). Défaut: 120.
@@ -300,6 +316,12 @@ impl Config {
             kage_bunshin_shadow_timeout_secs: env_parse("KAGE_BUNSHIN_SHADOW_TIMEOUT_SECS", 120),
             kage_bunshin_confidence_threshold: env_parse("KAGE_BUNSHIN_CONFIDENCE_THRESHOLD", 0.5),
             kage_bunshin_heal_timeout_secs: env_parse("KAGE_BUNSHIN_TIMEOUT_SECS", 600),
+            // ── Phase 43 — Swarm 🐝⚖️ ───────────────────────────────
+            swarm_enabled: env_bool("SWARM_ENABLED", true),
+            swarm_topic: env_or("SWARM_TOPIC", "shinobi.jutsu.swarm"),
+            swarm_consumer_group: env_or("SWARM_CONSUMER_GROUP", "shinobi-swarm"),
+            swarm_worker_count: env_parse("SWARM_WORKER_COUNT", 1),
+            swarm_run_timeout_secs: env_parse("SWARM_RUN_TIMEOUT_SECS", 600),
             // ── Phase 42-pre — Hub d'Agents 🧠🔌 ────────────────────
             gemini_api_key: env_opt("GEMINI_API_KEY").map(Secret),
             gemini_model: env_opt("GEMINI_MODEL"),
@@ -316,6 +338,8 @@ impl Config {
             llm_route_oracle: env_or("LLM_ROUTE_ORACLE", "ollama"),
             llm_route_sensei: env_or("LLM_ROUTE_SENSEI", "ollama"),
             llm_route_kage_bunshin: env_or("LLM_ROUTE_KAGE_BUNSHIN", "auto"),
+            llm_route_sannin: env_or("LLM_ROUTE_SANNIN", &env_or("LLM_ROUTE_ORACLE", "ollama")),
+            llm_route_ronin: env_or("LLM_ROUTE_RONIN", &env_or("LLM_ROUTE_ORACLE", "ollama")),
             llm_fallback_enabled: env_bool("LLM_FALLBACK_ENABLED", true),
             llm_external_timeout_secs: env_parse("LLM_EXTERNAL_TIMEOUT_SECS", 120),
         };
@@ -422,10 +446,12 @@ impl Config {
             configured(self.vllm_base_url.is_some()),
         );
         eprintln!(
-            "│ LLM routes      : oracle={} sensei={} kage_bunshin={} (fallback: {}, timeout: {}s)",
+            "│ LLM routes      : oracle={} sensei={} kage_bunshin={} sannin={} ronin={} (fallback: {}, timeout: {}s)",
             self.llm_route_oracle, self.llm_route_sensei, self.llm_route_kage_bunshin,
+            self.llm_route_sannin, self.llm_route_ronin,
             if self.llm_fallback_enabled { "on" } else { "off" }, self.llm_external_timeout_secs,
         );
+        eprintln!("│ Swarm           : {} ({}w, timeout:{}s)", if self.swarm_enabled { "enabled" } else { "disabled" }, self.swarm_worker_count, self.swarm_run_timeout_secs);
         eprintln!("└───────────────────────────────────────────────────────────────────────────────");
     }
 }

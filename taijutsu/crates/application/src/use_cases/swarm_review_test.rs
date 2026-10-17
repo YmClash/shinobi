@@ -1,0 +1,590 @@
+//! Tests du Tribunal (Phase 43) — SwarmReviewUseCase 🐝⚖️
+//!
+//! Mocks manuels en mémoire : MR, dépôt, VCS (refs + blobs par révision +
+//! diff), SwarmRepository (claim CAS fidèle) et reporter de commit status.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use uuid::Uuid;
+
+use domain::entities::content_id::ContentId;
+use domain::entities::merge_request::{
+    MergeRequest, MrEvent, MrEventType, MrReview, MrStatus, MrVerdict,
+};
+use domain::entities::repository::Repository;
+use domain::entities::swarm::{
+    AgentResult, AgentStatus, FinalVerdict, SwarmAgent, SwarmRequest, SwarmRun, SwarmRunStatus,
+    SwarmTrigger,
+};
+use domain::errors::DomainError;
+use domain::ports::llm_service::LlmService;
+use domain::ports::mr_repository::MrRepository;
+use domain::ports::repo_repository::RepoRepository;
+use domain::ports::swarm_repository::{ClaimOutcome, SwarmRepository};
+use domain::ports::vcs_engine::{
+    DiffHunk, DiffLine, DiffLineKind, DiffStatus, FileDiff, RefInfo, RefKind, TreeEntry, VcsEngine,
+};
+
+use super::{SwarmJudge, SwarmOutcome, SwarmReviewUseCase};
+use crate::use_cases::llm_privacy::test_support::{as_dyn, SpyLlm};
+use crate::use_cases::pipeline_test_support::RecordingReporter;
+
+const HEAD: &str = "1111111111111111111111111111111111111111";
+
+const APPROVE: &str = r#"{"verdict":"approve","score":8,"summary":"Propre.","findings":[]}"#;
+const VETO: &str = r#"Voici mon verdict :
+```json
+{"verdict":"request_changes","score":3,"summary":"Division par zéro.",
+ "findings":[{"severity":"critical","file_path":"src/calc.rs","line":2,"message":"b peut valoir 0"}]}
+```"#;
+const COMMENT: &str = r#"{"verdict":"comment","score":7,"summary":"Ajouter un test.","findings":[{"severity":"suggestion","file_path":"tests/other.rs","line":null,"message":"tester b = 0"}]}"#;
+
+const YAML_STRICT: &str = "name: CI\nswarm:\n  consensus: strict\nstages:\n  test:\n    image: rust:1\n    jutsus: [\"cargo test\"]\n";
+const YAML_ADVISORY: &str = "name: CI\nswarm:\n  consensus: advisory\nstages:\n  test:\n    image: rust:1\n    jutsus: [\"cargo test\"]\n";
+const YAML_OFF: &str = "name: CI\nswarm: false\nstages:\n  test:\n    image: rust:1\n    jutsus: [\"cargo test\"]\n";
+const YAML_AFTER_STAGES: &str = "name: CI\nswarm:\n  auto_trigger: after_stages\nstages:\n  test:\n    image: rust:1\n    jutsus: [\"cargo test\"]\n";
+
+// ── Mocks ─────────────────────────────────────────────────────────────
+
+struct MockMrRepo {
+    mr: MergeRequest,
+    reviews: Mutex<Vec<MrReview>>,
+    events: Mutex<Vec<MrEvent>>,
+    purged: Mutex<Vec<Uuid>>,
+}
+
+#[async_trait]
+impl MrRepository for MockMrRepo {
+    async fn save(&self, _: &MergeRequest) -> Result<(), DomainError> { Ok(()) }
+    async fn find_by_id(&self, id: &Uuid) -> Result<Option<MergeRequest>, DomainError> {
+        Ok((self.mr.id == *id).then(|| self.mr.clone()))
+    }
+    async fn find_by_repo_and_number(&self, _: &Uuid, _: i32) -> Result<Option<MergeRequest>, DomainError> {
+        Ok(Some(self.mr.clone()))
+    }
+    async fn list_by_repo(&self, _: &Uuid, _: Option<MrStatus>, _: usize, _: usize) -> Result<Vec<MergeRequest>, DomainError> {
+        Ok(vec![])
+    }
+    async fn update_status(&self, _: &Uuid, _: MrStatus, _: Option<Uuid>, _: Option<DateTime<Utc>>, _: Option<DateTime<Utc>>) -> Result<bool, DomainError> {
+        Ok(true)
+    }
+    async fn next_number(&self, _: &Uuid) -> Result<i32, DomainError> { Ok(1) }
+    async fn find_open_by_branches(&self, _: &Uuid, _: &str, _: &str) -> Result<Option<MergeRequest>, DomainError> {
+        Ok(None)
+    }
+    async fn count_by_repo(&self, _: &Uuid, _: Option<MrStatus>) -> Result<i64, DomainError> { Ok(0) }
+    async fn list_open_by_source(&self, repo_id: &Uuid, branch: &str) -> Result<Vec<MergeRequest>, DomainError> {
+        let m = &self.mr;
+        let hit = m.is_open() && m.source_branch == branch && m.repository_id == *repo_id;
+        Ok(if hit { vec![m.clone()] } else { vec![] })
+    }
+    async fn save_review(&self, review: &MrReview) -> Result<(), DomainError> {
+        self.reviews.lock().unwrap().push(review.clone());
+        Ok(())
+    }
+    async fn list_reviews(&self, _: &Uuid) -> Result<Vec<MrReview>, DomainError> {
+        Ok(self.reviews.lock().unwrap().clone())
+    }
+    async fn delete_reviews_by_swarm_run(&self, run_id: &Uuid) -> Result<u64, DomainError> {
+        self.purged.lock().unwrap().push(*run_id);
+        let mut reviews = self.reviews.lock().unwrap();
+        let before = reviews.len();
+        reviews.retain(|r| r.swarm_run_id != Some(*run_id));
+        Ok((before - reviews.len()) as u64)
+    }
+    async fn save_event(&self, event: &MrEvent) -> Result<(), DomainError> {
+        self.events.lock().unwrap().push(event.clone());
+        Ok(())
+    }
+    async fn list_events(&self, _: &Uuid) -> Result<Vec<MrEvent>, DomainError> {
+        Ok(self.events.lock().unwrap().clone())
+    }
+}
+
+struct MockRepoRepo {
+    repo: Repository,
+}
+
+#[async_trait]
+impl RepoRepository for MockRepoRepo {
+    async fn save(&self, _: &Repository) -> Result<(), DomainError> { unimplemented!() }
+    async fn find_by_id(&self, _: &Uuid) -> Result<Option<Repository>, DomainError> {
+        Ok(Some(self.repo.clone()))
+    }
+    async fn find_by_owner_and_name(&self, _: &Uuid, _: &str) -> Result<Option<Repository>, DomainError> { unimplemented!() }
+    async fn list_by_owner(&self, _: &Uuid) -> Result<Vec<Repository>, DomainError> { unimplemented!() }
+    async fn list_public(&self, _: usize) -> Result<Vec<Repository>, DomainError> { unimplemented!() }
+    async fn add_collaborator(&self, _: &Uuid, _: &Uuid, _: &str) -> Result<(), DomainError> { unimplemented!() }
+    async fn is_collaborator(&self, _: &Uuid, _: &Uuid) -> Result<bool, DomainError> { unimplemented!() }
+    async fn get_role(&self, _: &Uuid, _: &Uuid) -> Result<Option<String>, DomainError> { unimplemented!() }
+    async fn update_mirror_synced_at(&self, _: &Uuid) -> Result<(), DomainError> { unimplemented!() }
+    async fn soft_delete(&self, _: &Uuid) -> Result<bool, DomainError> { unimplemented!() }
+    async fn restore(&self, _: &Uuid) -> Result<bool, DomainError> { unimplemented!() }
+    async fn hard_delete(&self, _: &Uuid) -> Result<bool, DomainError> { unimplemented!() }
+    async fn list_deleted_by_owner(&self, _: &Uuid) -> Result<Vec<Repository>, DomainError> { unimplemented!() }
+    async fn list_expired_trash(&self, _: i64) -> Result<Vec<Repository>, DomainError> { unimplemented!() }
+    async fn count_forks(&self, _: &Uuid) -> Result<u64, DomainError> { unimplemented!() }
+    async fn find_fork_by_owner(&self, _: &Uuid, _: &Uuid) -> Result<Option<Repository>, DomainError> { unimplemented!() }
+}
+
+struct MockVcs {
+    head: String,
+    /// (révision, chemin) → contenu.
+    blobs: HashMap<(String, String), Vec<u8>>,
+    diffs: Vec<FileDiff>,
+}
+
+#[async_trait]
+impl VcsEngine for MockVcs {
+    async fn init_workspace(&self, _: &Uuid, _: &Uuid) -> Result<(), DomainError> { Ok(()) }
+    async fn create_operation(&self, _: &Uuid, _: &str, _: &[String], _: &[(String, Vec<u8>)]) -> Result<ContentId, DomainError> {
+        Ok(ContentId::new("x"))
+    }
+    async fn resolve_head(&self, _: &Uuid) -> Result<Option<ContentId>, DomainError> { Ok(None) }
+    async fn diff_since(&self, _: &Uuid, _: &ContentId) -> Result<Vec<String>, DomainError> { Ok(vec![]) }
+    async fn list_tree(&self, _: &Uuid, _: &str, _: &str) -> Result<Vec<TreeEntry>, DomainError> { Ok(vec![]) }
+    async fn read_blob(&self, _: &Uuid, revision: &str, path: &str) -> Result<Vec<u8>, DomainError> {
+        self.blobs
+            .get(&(revision.to_string(), path.to_string()))
+            .cloned()
+            .ok_or_else(|| DomainError::VcsError(format!("{revision}:{path} absent")))
+    }
+    async fn list_refs(&self, _: &Uuid) -> Result<Vec<RefInfo>, DomainError> {
+        Ok(vec![
+            RefInfo { name: "main".into(), target: "0".repeat(40), kind: RefKind::Branch },
+            RefInfo { name: "feat/div".into(), target: self.head.clone(), kind: RefKind::Branch },
+        ])
+    }
+    async fn diff_content(&self, _: &Uuid, _: &ContentId) -> Result<Vec<FileDiff>, DomainError> { Ok(vec![]) }
+    async fn can_fast_forward(&self, _: &Uuid, _: &str, _: &str) -> Result<bool, DomainError> { Ok(true) }
+    async fn merge_fast_forward(&self, _: &Uuid, _: &str, _: &str) -> Result<ContentId, DomainError> { Ok(ContentId::new("x")) }
+    async fn squash_merge(&self, _: &Uuid, _: &str, _: &str, _: &str) -> Result<ContentId, DomainError> { Ok(ContentId::new("x")) }
+    async fn clone_workspace(&self, _: &Uuid, _: &Uuid, _: &Uuid, _: &Uuid) -> Result<(), DomainError> { Ok(()) }
+    async fn diff_merge_base(&self, _: &Uuid, _: &str, _: &str) -> Result<Vec<FileDiff>, DomainError> {
+        Ok(self.diffs.clone())
+    }
+    async fn fetch_fork_refs(&self, _: &Uuid, _: &Uuid) -> Result<(), DomainError> { Ok(()) }
+    async fn cleanup_fork_remote(&self, _: &Uuid, _: &Uuid) -> Result<(), DomainError> { Ok(()) }
+}
+
+/// SwarmRepository en mémoire, fidèle au claim CAS de Postgres.
+#[derive(Default)]
+struct MemSwarmRepo {
+    runs: Mutex<HashMap<(Uuid, String), SwarmRun>>,
+}
+
+impl MemSwarmRepo {
+    fn only(&self) -> SwarmRun {
+        let runs = self.runs.lock().unwrap();
+        assert_eq!(runs.len(), 1, "un seul run attendu");
+        runs.values().next().unwrap().clone()
+    }
+
+    fn update(&self, id: &Uuid, from: &[SwarmRunStatus], f: impl FnOnce(&mut SwarmRun)) -> bool {
+        let mut runs = self.runs.lock().unwrap();
+        match runs.values_mut().find(|r| r.id == *id && from.contains(&r.status)) {
+            Some(r) => {
+                f(r);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+#[async_trait]
+impl SwarmRepository for MemSwarmRepo {
+    async fn claim(&self, run: &SwarmRun, force: bool) -> Result<ClaimOutcome, DomainError> {
+        let mut runs = self.runs.lock().unwrap();
+        let key = (run.mr_id, run.commit_sha.clone());
+        match runs.get_mut(&key) {
+            None => {
+                runs.insert(key, run.clone());
+                Ok(ClaimOutcome::Claimed { run: run.clone(), reset: false })
+            }
+            Some(existing) if force && existing.status.is_terminal() => {
+                let id = existing.id;
+                *existing = SwarmRun { id, ..run.clone() };
+                Ok(ClaimOutcome::Claimed { run: existing.clone(), reset: true })
+            }
+            Some(existing) if existing.status.is_terminal() => Ok(ClaimOutcome::AlreadyDone(existing.clone())),
+            Some(existing) => Ok(ClaimOutcome::AlreadyActive(existing.clone())),
+        }
+    }
+    async fn mark_running(&self, id: &Uuid) -> Result<bool, DomainError> {
+        Ok(self.update(id, &[SwarmRunStatus::Queued], |r| r.status = SwarmRunStatus::Running))
+    }
+    async fn complete(&self, id: &Uuid, verdict: Option<FinalVerdict>, score: Option<i16>, results: &[AgentResult]) -> Result<bool, DomainError> {
+        Ok(self.update(id, &[SwarmRunStatus::Running], |r| {
+            r.status = SwarmRunStatus::Completed;
+            r.final_verdict = verdict;
+            r.combined_score = score;
+            r.agent_results = results.to_vec();
+        }))
+    }
+    async fn fail(&self, id: &Uuid, error: &str, results: &[AgentResult]) -> Result<bool, DomainError> {
+        Ok(self.update(id, &[SwarmRunStatus::Queued, SwarmRunStatus::Running], |r| {
+            r.status = SwarmRunStatus::Failed;
+            r.error = Some(error.into());
+            r.agent_results = results.to_vec();
+        }))
+    }
+    async fn skip(&self, id: &Uuid, reason: &str, results: &[AgentResult]) -> Result<bool, DomainError> {
+        Ok(self.update(id, &[SwarmRunStatus::Queued, SwarmRunStatus::Running], |r| {
+            r.status = SwarmRunStatus::Skipped;
+            r.error = Some(reason.into());
+            r.agent_results = results.to_vec();
+        }))
+    }
+    async fn find_by_id(&self, id: &Uuid) -> Result<Option<SwarmRun>, DomainError> {
+        Ok(self.runs.lock().unwrap().values().find(|r| r.id == *id).cloned())
+    }
+    async fn latest_for_mr(&self, _: &Uuid) -> Result<Option<SwarmRun>, DomainError> { Ok(None) }
+    async fn list_for_mr(&self, _: &Uuid, _: i64) -> Result<Vec<SwarmRun>, DomainError> { Ok(vec![]) }
+    /// Expire tous les runs non terminaux (l'ancienneté est ignorée en test).
+    async fn expire_stale(&self, _: std::time::Duration) -> Result<Vec<SwarmRun>, DomainError> {
+        let mut runs = self.runs.lock().unwrap();
+        let mut expired = Vec::new();
+        for r in runs.values_mut().filter(|r| !r.status.is_terminal()) {
+            r.status = SwarmRunStatus::Failed;
+            r.error = Some("expired".into());
+            expired.push(r.clone());
+        }
+        Ok(expired)
+    }
+}
+
+// ── Harnais ───────────────────────────────────────────────────────────
+
+struct Harness {
+    uc: SwarmReviewUseCase,
+    mr: MergeRequest,
+    mr_repo: Arc<MockMrRepo>,
+    swarm: Arc<MemSwarmRepo>,
+    reporter: Arc<RecordingReporter>,
+    llms: Vec<Arc<SpyLlm>>,
+}
+
+impl Harness {
+    fn calls(&self) -> usize {
+        self.llms.iter().map(|l| l.calls()).sum()
+    }
+}
+
+fn calc_diff() -> FileDiff {
+    FileDiff {
+        path: "src/calc.rs".into(),
+        status: DiffStatus::Modified,
+        hunks: vec![DiffHunk {
+            header: "@@ -1,1 +1,2 @@".into(),
+            lines: vec![
+                DiffLine { kind: DiffLineKind::Context, content: "pub mod calc;".into(), old_line: Some(1), new_line: Some(1) },
+                DiffLine { kind: DiffLineKind::Add, content: "pub fn div(a: i32, b: i32) -> i32 { a / b }".into(), old_line: None, new_line: Some(2) },
+            ],
+        }],
+        additions: 1,
+        deletions: 0,
+        too_large: false,
+    }
+}
+
+/// Construit le harnais. `responses` = (Sannin, Oracle, Ronin) ; `provider`
+/// des juges ; `target_yaml` = jutsu.yml de `main` ; `source_yaml` = celui de la MR.
+fn harness(
+    responses: [&str; 3],
+    provider: &'static str,
+    allow_external: bool,
+    target_yaml: Option<&str>,
+    source_yaml: Option<&str>,
+) -> Harness {
+    let repo_id = Uuid::new_v4();
+    let mut repo = Repository::new(Uuid::new_v4(), "kunai-calc", "Kunai Calc");
+    repo.id = repo_id;
+    repo.allow_external_llm = allow_external;
+
+    let mr = MergeRequest::new(repo_id, Uuid::new_v4(), 7, "Ajout de div".into(), None, "feat/div".into(), "main".into());
+    let mr_repo = Arc::new(MockMrRepo {
+        mr: mr.clone(),
+        reviews: Mutex::new(vec![]),
+        events: Mutex::new(vec![]),
+        purged: Mutex::new(vec![]),
+    });
+
+    let mut blobs = HashMap::new();
+    if let Some(y) = target_yaml {
+        blobs.insert(("main".to_string(), "jutsu.yml".to_string()), y.as_bytes().to_vec());
+    }
+    if let Some(y) = source_yaml {
+        blobs.insert((HEAD.to_string(), "jutsu.yml".to_string()), y.as_bytes().to_vec());
+        blobs.insert(("feat/div".to_string(), "jutsu.yml".to_string()), y.as_bytes().to_vec());
+    }
+    blobs.insert((HEAD.to_string(), "src/calc.rs".to_string()), b"pub mod calc;\npub fn div(a: i32, b: i32) -> i32 { a / b }\n".to_vec());
+    let vcs = Arc::new(MockVcs { head: HEAD.into(), blobs, diffs: vec![calc_diff()] });
+
+    let llms: Vec<Arc<SpyLlm>> = responses
+        .iter()
+        .map(|r| SpyLlm::with_response(provider, "judge-model", r))
+        .collect();
+    let judges = SwarmAgent::ALL
+        .iter()
+        .zip(&llms)
+        .map(|(agent, llm)| SwarmJudge { agent: *agent, llm: as_dyn(llm) })
+        .collect();
+
+    let swarm = Arc::new(MemSwarmRepo::default());
+    let reporter = Arc::new(RecordingReporter::default());
+    let uc = SwarmReviewUseCase::new(
+        mr_repo.clone(),
+        Arc::new(MockRepoRepo { repo }),
+        vcs,
+        swarm.clone(),
+        reporter.clone(),
+        judges,
+        None::<Arc<dyn LlmService>>,
+    );
+    Harness { uc, mr, mr_repo, swarm, reporter, llms }
+}
+
+fn local(responses: [&str; 3], yaml: &str) -> Harness {
+    harness(responses, "ollama", false, Some(yaml), None)
+}
+
+fn mr_request(h: &Harness, trigger: SwarmTrigger) -> SwarmRequest {
+    SwarmRequest::for_mr(h.mr.repository_id, h.mr.id, trigger)
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn strict_veto_produces_three_signed_reviews_and_failure_status() {
+    let h = local([APPROVE, VETO, APPROVE], YAML_STRICT);
+    let out = h.uc.execute(&mr_request(&h, SwarmTrigger::MrOpened)).await.unwrap();
+
+    let run = h.swarm.only();
+    assert!(matches!(&out[0], SwarmOutcome::Judged { verdict, .. } if verdict == "changes_requested"));
+    assert_eq!(run.status, SwarmRunStatus::Completed);
+    assert_eq!(run.final_verdict, Some(FinalVerdict::ChangesRequested));
+    assert_eq!(run.combined_score, Some(6)); // (8 + 3 + 8) / 3 = 6.33
+    assert_eq!(run.agent_results.len(), 3);
+
+    let reviews = h.mr_repo.reviews.lock().unwrap().clone();
+    assert_eq!(reviews.len(), 3);
+    assert!(reviews.iter().all(|r| r.swarm_run_id == Some(run.id)));
+    let oracle = reviews.iter().find(|r| r.reviewer_id == SwarmAgent::Oracle.actor_id()).unwrap();
+    assert_eq!(oracle.verdict, MrVerdict::ChangesRequested);
+    let body = oracle.body.as_deref().unwrap();
+    assert!(body.contains("### 🔍 Oracle"));
+    assert!(body.contains("`src/calc.rs:2`"));
+
+    let events = h.mr_repo.events.lock().unwrap().clone();
+    assert_eq!(events.iter().filter(|e| e.event_type == MrEventType::ChangesRequested).count(), 1);
+    assert_eq!(events.iter().filter(|e| e.event_type == MrEventType::Approved).count(), 2);
+
+    assert_eq!(h.reporter.states(), vec!["pending", "failure"]);
+    let reports = h.reporter.reports.lock().unwrap().clone();
+    assert!(reports.iter().all(|r| r.1 == "jutsu/swarm"));
+    assert!(reports[1].2.contains("veto : Oracle"));
+}
+
+#[tokio::test]
+async fn unanimous_approval_is_success() {
+    let h = local([APPROVE, APPROVE, APPROVE], YAML_STRICT);
+    h.uc.execute(&mr_request(&h, SwarmTrigger::MrOpened)).await.unwrap();
+    assert_eq!(h.swarm.only().final_verdict, Some(FinalVerdict::Approved));
+    assert_eq!(h.reporter.states(), vec!["pending", "success"]);
+}
+
+#[tokio::test]
+async fn disabled_swarm_creates_no_run_and_calls_no_llm() {
+    let h = local([APPROVE, APPROVE, APPROVE], YAML_OFF);
+    let out = h.uc.execute(&mr_request(&h, SwarmTrigger::MrOpened)).await.unwrap();
+    assert!(matches!(out[0], SwarmOutcome::Disabled { .. }));
+    assert!(h.swarm.runs.lock().unwrap().is_empty());
+    assert_eq!(h.calls(), 0);
+    assert!(h.reporter.states().is_empty());
+}
+
+#[tokio::test]
+async fn jutsu_yml_is_read_on_target_branch_not_source() {
+    // Q2 — la MR active `swarm: advisory` sur sa branche, mais `main` dit non.
+    let h = harness([APPROVE, APPROVE, APPROVE], "ollama", false, Some(YAML_OFF), Some(YAML_ADVISORY));
+    let out = h.uc.execute(&mr_request(&h, SwarmTrigger::MrOpened)).await.unwrap();
+    assert!(matches!(out[0], SwarmOutcome::Disabled { .. }));
+    assert_eq!(h.calls(), 0);
+}
+
+#[tokio::test]
+async fn missing_jutsu_yml_on_target_disables_swarm() {
+    let h = harness([APPROVE, APPROVE, APPROVE], "ollama", false, None, Some(YAML_STRICT));
+    let out = h.uc.execute(&mr_request(&h, SwarmTrigger::MrOpened)).await.unwrap();
+    assert!(matches!(out[0], SwarmOutcome::Disabled { .. }));
+}
+
+#[tokio::test]
+async fn same_commit_is_judged_once() {
+    let h = local([APPROVE, VETO, APPROVE], YAML_STRICT);
+    h.uc.execute(&mr_request(&h, SwarmTrigger::MrOpened)).await.unwrap();
+    let push = SwarmRequest {
+        repository_id: h.mr.repository_id,
+        mr_id: None,
+        commit_sha: Some(HEAD.into()),
+        source_branch: Some("feat/div".into()),
+        trigger: SwarmTrigger::Push,
+        force: false,
+    };
+    let out = h.uc.execute(&push).await.unwrap();
+    assert!(matches!(out[0], SwarmOutcome::Duplicate { .. }));
+    assert_eq!(h.calls(), 3);
+    assert_eq!(h.mr_repo.reviews.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn manual_rerun_resets_run_and_purges_its_reviews() {
+    // Q3 — même commit, clic « 🐝 Invoquer » : même run, reviews remplacées.
+    let h = local([APPROVE, VETO, APPROVE], YAML_STRICT);
+    h.uc.execute(&mr_request(&h, SwarmTrigger::MrOpened)).await.unwrap();
+    let first = h.swarm.only();
+
+    let out = h.uc.execute(&mr_request(&h, SwarmTrigger::Manual)).await.unwrap();
+    assert!(matches!(out[0], SwarmOutcome::Judged { .. }));
+    let second = h.swarm.only();
+    assert_eq!(second.id, first.id);
+    assert_eq!(second.trigger_event, SwarmTrigger::Manual);
+    assert_eq!(*h.mr_repo.purged.lock().unwrap(), vec![first.id]);
+    assert_eq!(h.mr_repo.reviews.lock().unwrap().len(), 3);
+    assert_eq!(h.calls(), 6);
+}
+
+#[tokio::test]
+async fn privacy_shield_skips_when_no_judge_is_allowed() {
+    let h = harness([APPROVE, APPROVE, APPROVE], "gemini", false, Some(YAML_STRICT), None);
+    let out = h.uc.execute(&mr_request(&h, SwarmTrigger::MrOpened)).await.unwrap();
+    assert!(matches!(out[0], SwarmOutcome::Skipped { .. }));
+    let run = h.swarm.only();
+    assert_eq!(run.status, SwarmRunStatus::Skipped);
+    assert!(run.agent_results.iter().all(|r| r.status == AgentStatus::Skipped));
+    assert_eq!(h.calls(), 0, "aucun octet de code ne doit partir");
+    assert_eq!(h.reporter.states(), vec!["pending", "error"]);
+}
+
+#[tokio::test]
+async fn external_judges_run_when_repository_opts_in() {
+    let h = harness([APPROVE, APPROVE, APPROVE], "gemini", true, Some(YAML_STRICT), None);
+    h.uc.execute(&mr_request(&h, SwarmTrigger::MrOpened)).await.unwrap();
+    let run = h.swarm.only();
+    assert_eq!(run.final_verdict, Some(FinalVerdict::Approved));
+    assert!(run.agent_results.iter().all(|r| r.privacy_mode.as_deref() == Some("external_allowed")));
+}
+
+#[tokio::test]
+async fn invalid_json_from_one_judge_is_isolated() {
+    let h = local([APPROVE, "je refuse de répondre en JSON", APPROVE], YAML_STRICT);
+    h.uc.execute(&mr_request(&h, SwarmTrigger::MrOpened)).await.unwrap();
+    let run = h.swarm.only();
+    assert_eq!(run.status, SwarmRunStatus::Completed);
+    assert_eq!(run.final_verdict, Some(FinalVerdict::Approved));
+    let oracle = run.agent_results.iter().find(|r| r.agent == SwarmAgent::Oracle).unwrap();
+    assert_eq!(oracle.status, AgentStatus::Failed);
+    assert_eq!(h.mr_repo.reviews.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn all_judges_failing_fails_the_run() {
+    let h = local(["nope", "nope", "nope"], YAML_STRICT);
+    let out = h.uc.execute(&mr_request(&h, SwarmTrigger::MrOpened)).await.unwrap();
+    assert!(matches!(out[0], SwarmOutcome::Failed { .. }));
+    assert_eq!(h.swarm.only().status, SwarmRunStatus::Failed);
+    assert_eq!(h.reporter.states(), vec!["pending", "error"]);
+    assert!(h.mr_repo.reviews.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn advisory_reviews_are_comments_and_status_stays_green() {
+    let h = local([APPROVE, VETO, COMMENT], YAML_ADVISORY);
+    h.uc.execute(&mr_request(&h, SwarmTrigger::MrOpened)).await.unwrap();
+    let reviews = h.mr_repo.reviews.lock().unwrap().clone();
+    assert!(reviews.iter().all(|r| r.verdict == MrVerdict::Comment));
+    assert_eq!(h.swarm.only().final_verdict, Some(FinalVerdict::Commented));
+    assert_eq!(h.reporter.states(), vec!["pending", "success"]);
+    let ronin = reviews.iter().find(|r| r.reviewer_id == SwarmAgent::Ronin.actor_id()).unwrap();
+    assert!(ronin.body.as_deref().unwrap().contains("hors périmètre"));
+}
+
+#[tokio::test]
+async fn after_stages_config_ignores_mr_events_but_accepts_pipeline() {
+    let h = local([APPROVE, APPROVE, APPROVE], YAML_AFTER_STAGES);
+    let out = h.uc.execute(&mr_request(&h, SwarmTrigger::MrOpened)).await.unwrap();
+    assert!(matches!(out[0], SwarmOutcome::NotTriggered { .. }));
+
+    let after = SwarmRequest {
+        repository_id: h.mr.repository_id,
+        mr_id: None,
+        commit_sha: Some(HEAD.into()),
+        source_branch: None, // comme FinalizePipelineUseCase : le commit seul
+        trigger: SwarmTrigger::AfterStages,
+        force: false,
+    };
+    let out = h.uc.execute(&after).await.unwrap();
+    assert!(matches!(out[0], SwarmOutcome::Judged { .. }));
+}
+
+#[tokio::test]
+async fn stale_commit_is_ignored() {
+    let h = local([APPROVE, APPROVE, APPROVE], YAML_STRICT);
+    let old = SwarmRequest {
+        repository_id: h.mr.repository_id,
+        mr_id: None,
+        commit_sha: Some("2".repeat(40)),
+        source_branch: Some("feat/div".into()),
+        trigger: SwarmTrigger::Push,
+        force: false,
+    };
+    let out = h.uc.execute(&old).await.unwrap();
+    assert!(matches!(out[0], SwarmOutcome::Stale { .. }));
+    assert_eq!(h.calls(), 0);
+}
+
+#[tokio::test]
+async fn unknown_branch_has_no_merge_request() {
+    let h = local([APPROVE, APPROVE, APPROVE], YAML_STRICT);
+    let req = SwarmRequest {
+        repository_id: h.mr.repository_id,
+        mr_id: None,
+        commit_sha: None,
+        source_branch: Some("autre".into()),
+        trigger: SwarmTrigger::Push,
+        force: false,
+    };
+    assert_eq!(h.uc.execute(&req).await.unwrap(), vec![SwarmOutcome::NoMergeRequest]);
+}
+
+#[tokio::test]
+async fn watchdog_expires_active_runs_and_reports_error() {
+    let repo = MemSwarmRepo::default();
+    let reporter = RecordingReporter::default();
+    let stuck = SwarmRun::new(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "a".repeat(40),
+        SwarmTrigger::Push,
+        domain::entities::swarm::ConsensusRule::Strict,
+    );
+    repo.claim(&stuck, false).await.unwrap();
+
+    let n = super::expire_stale_swarm_runs(&repo, &reporter, std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+
+    assert_eq!(n, 1);
+    assert_eq!(repo.only().status, SwarmRunStatus::Failed);
+    assert_eq!(reporter.states(), vec!["error".to_string()]);
+    // Second passage : plus rien à expirer, aucun status supplémentaire.
+    let n = super::expire_stale_swarm_runs(&repo, &reporter, std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    assert_eq!(reporter.states().len(), 1);
+}

@@ -80,6 +80,16 @@ pub trait MrRepository: Send + Sync {
         status: Option<MrStatus>,
     ) -> Result<i64, DomainError>;
 
+    /// Phase 43 — MR **ouvertes** dont la branche source `source_branch` vit
+    /// dans `repo_id` (intra-repo, ou cross-repo depuis ce fork).
+    ///
+    /// Utilisé par le Swarm pour juger une MR après un push.
+    async fn list_open_by_source(
+        &self,
+        repo_id: &Uuid,
+        source_branch: &str,
+    ) -> Result<Vec<MergeRequest>, DomainError>;
+
     // ── Reviews ─────────────────────────────────────────────────────────
 
     /// Persiste une review.
@@ -87,6 +97,10 @@ pub trait MrRepository: Send + Sync {
 
     /// Liste les reviews d'une MR.
     async fn list_reviews(&self, mr_id: &Uuid) -> Result<Vec<MrReview>, DomainError>;
+
+    /// Phase 43 — Supprime les reviews produites par un run du Swarm
+    /// (relance manuelle sur le même commit). Retourne le nombre supprimé.
+    async fn delete_reviews_by_swarm_run(&self, run_id: &Uuid) -> Result<u64, DomainError>;
 
     // ── Events (Timeline) ───────────────────────────────────────────────
 

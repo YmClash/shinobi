@@ -76,6 +76,7 @@ impl ReviewMrUseCase {
         let event_type = match cmd.verdict {
             MrVerdict::Approve => MrEventType::Approved,
             MrVerdict::ChangesRequested => MrEventType::ChangesRequested,
+            MrVerdict::Comment => MrEventType::Reviewed,
         };
         let event = MrEvent::new(
             mr.id,

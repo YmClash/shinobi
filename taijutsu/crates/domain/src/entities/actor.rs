@@ -40,6 +40,8 @@ pub const RESERVED_HANDLES: &[&str] = &[
     // Phase 27-pre — Élargissement du bouclier
     "noreply", "security", "administrator",
     "abuse", "postmaster", "webmaster",
+    // Phase 43 — Les juges du Tribunal (Swarm)
+    "sannin", "ronin",
 ];
 
 /// Vérifie si un handle est réservé par le système.
@@ -65,6 +67,22 @@ pub const SYSTEM_ACTOR_ID: Uuid = Uuid::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 ///
 /// Vegapunk Tweak #11 : identité du clone.
 pub const SENSEI_ACTOR_HANDLE: &str = "shinobi-sensei-bot";
+
+// ── Phase 43 — Les 3 Juges du Swarm (synchronisés avec migration 035) ──
+
+/// 📜 Sannin — Architecture & Clean Code. `00000000-0000-0000-0000-00000000a001`
+pub const SANNIN_BOT_ID: Uuid =
+    Uuid::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xa0, 0x01]);
+/// 🔍 Oracle — Sécurité & Robustesse. `00000000-0000-0000-0000-00000000a002`
+pub const ORACLE_BOT_ID: Uuid =
+    Uuid::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xa0, 0x02]);
+/// 😈 Ronin — Tests, Chaos & Edge-Cases. `00000000-0000-0000-0000-00000000a003`
+pub const RONIN_BOT_ID: Uuid =
+    Uuid::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xa0, 0x03]);
+
+pub const SANNIN_BOT_HANDLE: &str = "shinobi-sannin-bot";
+pub const ORACLE_BOT_HANDLE: &str = "shinobi-oracle-bot";
+pub const RONIN_BOT_HANDLE: &str = "shinobi-ronin-bot";
 
 /// UUID déterministe du dépôt par défaut.
 /// Les opérations MVP existantes y sont rattachées lors de la migration.

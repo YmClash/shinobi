@@ -201,6 +201,24 @@ impl FinalizePipelineUseCase {
         finalized.duration_ms = duration_ms.or(finalized.duration_ms);
 
         self.announce(&finalized, &stages, by).await;
+
+        // Phase 43 — `auto_trigger: after_stages` : pipeline vert → Tribunal.
+        // Le consumer retrouve les MR dont la tête est ce commit et vérifie
+        // jutsu.yml de leur branche cible (sinon : rien ne se passe).
+        // Frontière hermétique (Tweak 2) : le Swarm ne relance jamais de pipeline.
+        if status == PipelineStatus::Success {
+            super::swarm_review::request_swarm_fire_and_forget(
+                &self.event_publisher,
+                domain::entities::swarm::SwarmRequest {
+                    repository_id: finalized.repository_id,
+                    mr_id: None,
+                    commit_sha: Some(finalized.commit_id.clone()),
+                    source_branch: None,
+                    trigger: domain::entities::swarm::SwarmTrigger::AfterStages,
+                    force: false,
+                },
+            );
+        }
         Ok(true)
     }
 

@@ -12,6 +12,7 @@ mod config;
 mod jutsu_consumer;
 mod kage_bunshin_consumer;
 mod kage_bunshin_watchdog; // Phase 42-pre-Fix
+mod swarm_consumer; // Phase 43 — Tribunal de Revue Multi-Agents
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -232,6 +233,38 @@ async fn main() -> anyhow::Result<()> {
         route_for(LlmTask::Oracle, &config.llm_route_oracle),
         oracle_local_llm.clone(), // Phase 42 : conservé pour le repli confidentialité
     );
+
+    // ── Phase 43 : juges du Swarm (un LLM routé par juge) 🐝 ──────────
+    // Sannin et Ronin ont leur propre route (défaut : celle de l'Oracle) ;
+    // l'Oracle juge réutilise le LLM de l'Oracle. Repli local = Ollama Oracle.
+    let swarm_judges: Vec<application::use_cases::swarm_review::SwarmJudge> = if config.swarm_enabled {
+        use domain::entities::swarm::SwarmAgent;
+        let sannin = llm_registry.resolve(
+            LlmTask::Sannin,
+            route_for(LlmTask::Sannin, &config.llm_route_sannin),
+            oracle_local_llm.clone(),
+        );
+        let ronin = llm_registry.resolve(
+            LlmTask::Ronin,
+            route_for(LlmTask::Ronin, &config.llm_route_ronin),
+            oracle_local_llm.clone(),
+        );
+        [
+            (SwarmAgent::Sannin, sannin),
+            (SwarmAgent::Oracle, llm_service.clone()),
+            (SwarmAgent::Ronin, ronin),
+        ]
+        .into_iter()
+        .filter_map(|(agent, llm)| {
+            if llm.is_none() {
+                warn!(agent = agent.as_str(), "⚠️ Juge Swarm sans LLM — il siégera absent");
+            }
+            llm.map(|llm| application::use_cases::swarm_review::SwarmJudge { agent, llm })
+        })
+        .collect()
+    } else {
+        Vec::new()
+    };
 
     // ── Use Cases (couche application) ───────────
     let create_operation = Arc::new(CreateOperationUseCase::new(
@@ -585,6 +618,12 @@ async fn main() -> anyhow::Result<()> {
         &config.kage_bunshin_topic, // Phase 41 : topic auto-healing dédié
     ) {
         Ok(publisher) => {
+            // Phase 43 : topic du Swarm (sinon les demandes sont ignorées).
+            let publisher = if config.swarm_enabled && !swarm_judges.is_empty() {
+                publisher.with_swarm_topic(&config.swarm_topic)
+            } else {
+                publisher
+            };
             info!(
                 brokers = %config.kafka_brokers,
                 topic = %config.kafka_topic,
@@ -689,6 +728,38 @@ async fn main() -> anyhow::Result<()> {
         ),
     );
     info!("🕳️⚡ Cross-Repo MR initialisé (Phase 37E — Le Trou de Ver Git)");
+
+    // ── Phase 43 — Swarm (Tribunal de Revue Multi-Agents) 🐝⚖️ ──────────
+    let swarm_repo: Arc<dyn domain::ports::swarm_repository::SwarmRepository> = Arc::new(
+        infrastructure::persistence::postgres_swarm_repo::PostgresSwarmRepo::new(pg_pool.clone()),
+    );
+    let swarm_status_reporter =
+        manage_commit_statuses.clone() as Arc<dyn application::use_cases::finalize_pipeline::CommitStatusReporter>;
+    // Actif seulement si au moins un juge a un LLM et que Kafka est joignable.
+    let swarm_active =
+        config.swarm_enabled && !swarm_judges.is_empty() && event_publisher.is_some();
+    let swarm_review = Arc::new(
+        application::use_cases::swarm_review::SwarmReviewUseCase::new(
+            mr_repo.clone(),
+            repo_repo.clone(),
+            vcs.clone(),
+            swarm_repo.clone(),
+            swarm_status_reporter.clone(),
+            swarm_judges.clone(),
+            oracle_local_llm.clone(),
+        ),
+    );
+    if swarm_active {
+        info!(
+            judges = swarm_judges.len(),
+            topic = %config.swarm_topic,
+            "🐝⚖️ Swarm initialisé (Phase 43 — Tribunal de Revue Multi-Agents)"
+        );
+    } else if config.swarm_enabled {
+        warn!("⚠️ Swarm inactif — aucun juge n'a de LLM ou Kafka indisponible");
+    } else {
+        info!("ℹ️ Swarm désactivé par configuration (SWARM_ENABLED=false)");
+    }
 
     // ── Phase 28B — ANBU Checkpoints ──────────────────
     let anbu_repo: Arc<dyn domain::ports::anbu_repository::AnbuRepository> = Arc::new(
@@ -930,6 +1001,9 @@ async fn main() -> anyhow::Result<()> {
         run_pipeline: run_pipeline.clone(),
         pipeline_repo: pipeline_repo.clone(),
         event_publisher: event_publisher.clone(),
+        // Phase 43 — Swarm (Tribunal de Revue Multi-Agents) 🐝
+        swarm_repo: swarm_repo.clone(),
+        swarm_enabled: swarm_active,
     };
 
     // ── Git Bridge HTTP (Phase 12A) ────────────────────
@@ -1124,6 +1198,9 @@ async fn main() -> anyhow::Result<()> {
                 cancel_token.clone(),
             ) {
                 Ok(consumer) => {
+                    // Phase 43 (Q4) — les MR auto-fix passent devant le Tribunal.
+                    let consumer = consumer
+                        .with_swarm_publisher(if swarm_active { event_publisher.clone() } else { None });
                     let workspace_root = std::path::PathBuf::from(&config.vcs_workspace_root);
                     let worker_count = config.kage_bunshin_worker_count;
                     let vcs_for_kb: Arc<dyn domain::ports::vcs_engine::VcsEngine> = vcs.clone();
@@ -1163,6 +1240,32 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(kage_bunshin_watchdog::run(
         finalize_pipeline.clone(),
         std::time::Duration::from_secs(config.kage_bunshin_heal_timeout_secs),
+        cancel_token.clone(),
+    ));
+
+    // ── Phase 43 : Swarm Consumer + Watchdog (Kafka → Tribunal) 🐝 ───────
+    if swarm_active {
+        match swarm_consumer::SwarmConsumer::new(
+            &config.kafka_brokers,
+            &config.swarm_topic,
+            &config.swarm_consumer_group,
+            cancel_token.clone(),
+        ) {
+            Ok(consumer) => {
+                tokio::spawn(consumer.run(swarm_review.clone(), config.swarm_worker_count));
+                info!(
+                    "🐝 Swarm Consumer démarré (Phase 43 — {} workers, topic: {})",
+                    config.swarm_worker_count, config.swarm_topic
+                );
+            }
+            Err(e) => warn!("⚠️ Swarm Consumer non disponible: {e}"),
+        }
+    }
+    // Toujours actif : expire aussi les runs orphelins hérités d'un redémarrage.
+    tokio::spawn(swarm_consumer::run_watchdog(
+        swarm_repo.clone(),
+        swarm_status_reporter.clone(),
+        std::time::Duration::from_secs(config.swarm_run_timeout_secs),
         cancel_token.clone(),
     ));
 

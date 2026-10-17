@@ -27,3 +27,4 @@ pub mod webhook_repository;
 pub mod commit_status_repository;
 pub mod pipeline_repository;
 pub mod container_runner;
+pub mod swarm_repository;
