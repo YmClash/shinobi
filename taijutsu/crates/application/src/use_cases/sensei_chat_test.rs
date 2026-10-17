@@ -267,7 +267,39 @@ async fn missing_oracle_review_degrades_gracefully() {
 
 #[test]
 fn prompt_omits_oracle_section_when_no_review() {
-    let prompt = super::build_sensei_prompt("Q ?", "src/lib.rs", None, Some("rust"), &[], None, None, &[]);
+    let prompt = super::build_sensei_prompt("Q ?", "src/lib.rs", None, Some("rust"), &[], None, None, &[], 12_000);
     assert!(!prompt.contains("Évaluation de l'Oracle"));
     assert!(prompt.contains("Question du développeur"));
+}
+
+/// Phase 42 — régression : emoji à cheval sur la limite (fichier ouvert) → pas de panic.
+#[test]
+fn prompt_truncates_file_on_char_boundary() {
+    let content = format!("{}🥷{}", "a".repeat(11_998), "b".repeat(100));
+    let prompt = super::build_sensei_prompt(
+        "Q ?", "src/lib.rs", Some(&content), Some("rust"), &[], None, None, &[], 12_000,
+    );
+    assert!(prompt.contains("[tronqué"));
+}
+
+/// Phase 42 — régression : fragment RAG coupé à 500 octets au milieu d'un `é` → pas de panic.
+#[test]
+fn prompt_truncates_rag_chunk_on_char_boundary() {
+    let similar = SimilarChunk {
+        chunk: StoredChunk {
+            kind: "function".into(),
+            name: Some("long".into()),
+            content: format!("{}é{}", "a".repeat(499), "z".repeat(50)),
+            start_line: 1,
+            end_line: 2,
+            file_path: "src/lib.rs".into(),
+            language: "rust".into(),
+            embedding: None,
+        },
+        similarity: 0.8,
+    };
+    let prompt = super::build_sensei_prompt(
+        "Q ?", "src/lib.rs", None, Some("rust"), &[similar], None, None, &[], 12_000,
+    );
+    assert!(prompt.contains(&format!("{}...", "a".repeat(499))));
 }

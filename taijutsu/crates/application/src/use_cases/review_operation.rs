@@ -32,6 +32,7 @@ use domain::ports::review_repository::{OperationReview, ReviewRepository};
 use domain::ports::vcs_engine::VcsEngine;
 
 use super::llm_privacy::{select_llm, LlmChoice};
+use super::text_budget::{budget_file_content, max_file_bytes_for};
 use super::resolve_ipfs::resolve_ipfs_files;
 
 /// Use case: produire une code review IA pour une opération VCS.
@@ -215,10 +216,12 @@ impl ReviewOperationUseCase {
         };
 
         // 4. Construire le prompt.
+        //    Budget par fichier selon le provider choisi (local 12k / distant 64k).
         let prompt = build_prompt(
             &operation.description,
             &changed_files,
             &source_files,
+            max_file_bytes_for(llm.provider()),
         );
 
         let system = SYSTEM_PROMPT;
@@ -344,11 +347,17 @@ où X.XX est un nombre entre 0.00 et 1.00 représentant la qualité globale du c
   - 0.30-0.49 : Code problématique nécessitant des corrections
   - 0.00-0.29 : Code dangereux, refactoring urgent requis"#;
 
+/// Phase 42 — rappel de périmètre ajouté au prompt Oracle.
+pub(crate) const ORACLE_SCOPE_NOTICE: &str = "Seuls les fichiers modifiés par ce commit sont fournis. \
+Ne conclus pas à l'absence de tests, de gestion d'erreurs ou de modules qui pourraient se trouver \
+dans des fichiers non fournis ; limite ta critique au code visible.\n";
+
 /// Construit le prompt utilisateur à partir du contexte de l'opération.
 fn build_prompt(
     description: &str,
     changed_files: &[String],
     source_files: &[ResolvedSourceFile],
+    max_file_bytes: usize,
 ) -> String {
     let mut prompt = String::with_capacity(4096);
 
@@ -373,11 +382,8 @@ fn build_prompt(
             let lang = detect_language(&file.path).unwrap_or("text");
 
             // Limiter la taille du code pour rester dans les limites du contexte LLM.
-            let truncated = if file.content.len() > 3000 {
-                format!("{}...\n[tronqué — {} octets au total]", &file.content[..3000], file.content.len())
-            } else {
-                file.content.clone()
-            };
+            // Troncature UTF-8 sûre (l'ancien `&content[..3000]` pouvait paniquer).
+            let truncated = budget_file_content(&file.content, max_file_bytes);
 
             prompt.push_str(&format!("### `{}`\n", file.path));
             prompt.push_str(&format!("```{}\n{}\n```\n\n", lang, truncated));
@@ -386,6 +392,9 @@ fn build_prompt(
 
     prompt.push_str("## Instructions\n\n");
     prompt.push_str("Fais une code review concise et bienveillante du code ci-dessus.\n");
+    // Phase 42 — Oracle ne reçoit que les fichiers modifiés par le commit :
+    // évite les faux constats (« absence de tests ») sur des fichiers non fournis.
+    prompt.push_str(ORACLE_SCOPE_NOTICE);
 
     prompt
 }

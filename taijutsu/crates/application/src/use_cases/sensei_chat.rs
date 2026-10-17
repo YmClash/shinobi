@@ -37,6 +37,10 @@ use domain::ports::review_repository::ReviewRepository;
 
 use super::llm_privacy::{select_llm, LlmChoice, PrivacyMode};
 use super::search_chunks::SearchChunksUseCase;
+use super::text_budget::{budget_file_content, max_file_bytes_for, truncate_utf8};
+
+/// Taille max d'un fragment RAG dans le prompt (octets, coupe UTF-8 sûre).
+const MAX_RAG_CHUNK_BYTES: usize = 500;
 
 /// Message renvoyé (HTTP 403) quand aucun LLM n'est autorisé à voir le code.
 pub const SENSEI_PRIVACY_DENIED: &str = "🔒 Ce dépôt n'autorise pas l'envoi de code à un LLM externe et aucun LLM local n'est disponible.";
@@ -72,7 +76,8 @@ pub struct SenseiChatRequest {
     pub query: String,
     /// Chemin du fichier ouvert dans l'explorateur.
     pub file_path: String,
-    /// Contenu du fichier (tronqué à ~3000 chars côté frontend).
+    /// Contenu du fichier (plafonné à 64k côté frontend, budget final appliqué ici
+    /// selon le provider : voir `text_budget::max_file_bytes_for`).
     pub file_content: Option<String>,
     /// Langage du fichier (ex: "rust", "typescript").
     pub language: Option<String>,
@@ -244,6 +249,7 @@ impl SenseiChatUseCase {
             oracle_score,
             oracle_summary.as_deref(),
             &request.history,
+            max_file_bytes_for(llm.provider()),
         );
 
         info!(
@@ -330,6 +336,7 @@ fn build_sensei_prompt(
     oracle_score: Option<f32>,
     oracle_summary: Option<&str>,
     history: &[ChatMessage],
+    max_file_bytes: usize,
 ) -> String {
     let mut prompt = String::with_capacity(8192);
 
@@ -338,16 +345,8 @@ fn build_sensei_prompt(
     prompt.push_str(&format!("## Fichier ouvert : `{file_path}` ({lang})\n\n"));
 
     if let Some(content) = file_content {
-        // Tronquer à ~3000 caractères pour rester dans la fenêtre de contexte.
-        let truncated = if content.len() > 3000 {
-            format!(
-                "{}...\n[tronqué — {} octets au total]",
-                &content[..3000],
-                content.len()
-            )
-        } else {
-            content.to_string()
-        };
+        // Tronquer selon le budget du provider (coupe UTF-8 sûre).
+        let truncated = budget_file_content(content, max_file_bytes);
         prompt.push_str(&format!("```{lang}\n{truncated}\n```\n\n"));
     }
 
@@ -367,11 +366,10 @@ fn build_sensei_prompt(
                 chunk.end_line,
                 similarity_pct,
             ));
-            // Limiter chaque chunk à 500 chars pour ne pas exploser le contexte.
-            let chunk_content = if chunk.content.len() > 500 {
-                format!("{}...", &chunk.content[..500])
-            } else {
-                chunk.content.clone()
+            // Limiter chaque chunk pour ne pas exploser le contexte (coupe UTF-8 sûre).
+            let chunk_content = match truncate_utf8(&chunk.content, MAX_RAG_CHUNK_BYTES) {
+                (slice, true) => format!("{slice}..."),
+                (slice, false) => slice.to_string(),
             };
             prompt.push_str(&format!(
                 "```{}\n{}\n```\n\n",

@@ -542,10 +542,39 @@ async fn test_build_prompt_includes_files() {
         "Test commit",
         &["src/main.rs".to_string()],
         &[],
+        crate::use_cases::text_budget::MAX_FILE_BYTES_LOCAL,
     );
     assert!(prompt.contains("Test commit"));
     assert!(prompt.contains("src/main.rs"));
     assert!(prompt.contains("code review"));
+    // Phase 42 — rappel de périmètre (évite « absence de tests » sur fichiers non fournis).
+    assert!(prompt.contains(super::ORACLE_SCOPE_NOTICE));
+}
+
+/// Phase 42 — calc.rs (~18 Ko, tests en bas de fichier) passe en entier côté distant.
+#[tokio::test]
+async fn test_build_prompt_remote_budget_keeps_tests_module() {
+    use crate::use_cases::text_budget::max_file_bytes_for;
+    let content = format!("{}\n#[cfg(test)]\nmod tests {{}}\n", "// code\n".repeat(2_250));
+    assert!(content.len() > 18_000);
+    let files = [super::ResolvedSourceFile { path: "src/calc.rs".into(), content }];
+
+    let remote = super::build_prompt("c", &[], &files, max_file_bytes_for("gemini"));
+    assert!(remote.contains("#[cfg(test)]"));
+    assert!(!remote.contains("[tronqué"));
+
+    let local = super::build_prompt("c", &[], &files, max_file_bytes_for("ollama"));
+    assert!(!local.contains("#[cfg(test)]"));
+    assert!(local.contains("[tronqué"));
+}
+
+/// Phase 42 — régression : un emoji à cheval sur la limite ne fait plus paniquer Oracle.
+#[tokio::test]
+async fn test_build_prompt_does_not_panic_on_utf8_boundary() {
+    let content = format!("{}🥷{}", "a".repeat(11_998), "b".repeat(100));
+    let files = [super::ResolvedSourceFile { path: "src/lib.rs".into(), content }];
+    let prompt = super::build_prompt("c", &[], &files, 12_000);
+    assert!(prompt.contains("[tronqué"));
 }
 
 #[tokio::test]

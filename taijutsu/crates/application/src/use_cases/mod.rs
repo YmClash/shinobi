@@ -57,6 +57,7 @@ pub mod run_pipeline;
 pub mod kage_bunshin;
 pub mod finalize_pipeline; // Phase 42-pre-Fix — Kage Bunshin V2
 pub mod llm_privacy; // Phase 42 — Privacy Shield Global
+pub mod text_budget; // Phase 42 — troncature UTF-8 sûre + budget par provider
 
 
 #[cfg(test)]

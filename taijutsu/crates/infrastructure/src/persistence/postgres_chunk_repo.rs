@@ -272,10 +272,19 @@ impl ChunkRepository for PostgresChunkRepository {
 
     /// Phase 42 — Privacy Shield : recherche sémantique limitée à un dépôt.
     ///
-    /// Le `ORDER BY embedding <=> $1` conserve l'index HNSW ; le filtre
-    /// `o.repository_id` s'appuie sur `idx_operations_repo`.
-    /// ⚠️ Avec un filtre très sélectif, HNSW peut renvoyer moins de `limit`
-    /// résultats (post-filtrage) — à surveiller via `EXPLAIN ANALYZE`.
+    /// ## Dernier snapshot par fichier (anti-doublons)
+    /// Chaque push ré-indexe les fichiers modifiés sans supprimer les anciennes
+    /// versions. La CTE `latest` ne garde, pour chaque `file_path`, que les chunks
+    /// de l'opération **la plus récente** qui l'a analysé : plus de copies d'une
+    /// même fonction ni de versions périmées dans le prompt.
+    /// Limites connues : les branches sont ignorées (le plus récent gagne) et un
+    /// fichier supprimé reste visible (backlog : GC des chunks à l'indexation).
+    ///
+    /// ## Plan d'exécution (EXPLAIN ANALYZE, Phase 42)
+    /// Postgres filtre d'abord par dépôt (`idx_operations_repo` +
+    /// `idx_chunks_operation`), puis trie **exactement** : recall 100 %, < 1 ms
+    /// pour ~300 chunks. HNSW n'est volontairement pas utilisé ici (post-filtrage
+    /// = recall dégradé). Au-delà de ~20k chunks/dépôt : `hnsw.iterative_scan`.
     #[instrument(skip(self, embedding), fields(embedding_dim = embedding.len(), %repository_id, limit, threshold))]
     async fn search_similar_in_repository(
         &self,
@@ -288,13 +297,19 @@ impl ChunkRepository for PostgresChunkRepository {
 
         let rows = sqlx::query(
             r#"
+            WITH latest AS (
+                SELECT DISTINCT ON (sc.file_path) sc.file_path, sc.operation_id
+                FROM semantic_chunks sc
+                JOIN operations o ON o.id = sc.operation_id
+                WHERE o.repository_id = $3
+                ORDER BY sc.file_path, o.created_at DESC
+            )
             SELECT sc.kind, sc.name, sc.content, sc.start_line, sc.end_line, sc.file_path,
                    sc.language, sc.embedding,
                    1 - (sc.embedding <=> $1::vector) AS similarity
             FROM semantic_chunks sc
-            JOIN operations o ON o.id = sc.operation_id
+            JOIN latest l ON l.operation_id = sc.operation_id AND l.file_path = sc.file_path
             WHERE sc.embedding IS NOT NULL
-              AND o.repository_id = $3
             ORDER BY sc.embedding <=> $1::vector
             LIMIT $2
             "#,

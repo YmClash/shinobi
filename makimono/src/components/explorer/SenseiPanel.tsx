@@ -229,10 +229,12 @@ export default function SenseiPanel({
       setQuery("");
       setIsStreaming(true);
 
-      // Truncate file content for the prompt (~3000 chars)
+      // Phase 42 — le backend tronque selon le provider (local 12k / distant 64k).
+      // Ici, simple plafond de sécurité pour limiter la taille de la requête HTTP.
+      const MAX_FILE_CHARS = 64_000;
       const truncatedContent =
-        fileContent.length > 3000
-          ? fileContent.slice(0, 3000) + "\n// ... (tronqué)"
+        fileContent.length > MAX_FILE_CHARS
+          ? fileContent.slice(0, MAX_FILE_CHARS) + "\n// ... (tronqué)"
           : fileContent;
 
       // Start SSE stream
