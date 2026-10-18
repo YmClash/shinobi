@@ -2,9 +2,13 @@
 
 // ═══════════════════════════════════════════════════════════════
 // MR Review Card — Display a review verdict (Phase 26B)
+// Phase 43 — verdict 💬 comment, handle, badge 🐝 Swarm, corps Markdown
 // ═══════════════════════════════════════════════════════════════
 
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import type { MrReview } from "@/lib/mr-api";
+import { judgeByHandle } from "@/lib/swarm-api";
 
 interface MrReviewCardProps {
   review: MrReview;
@@ -25,23 +29,32 @@ function formatRelativeTime(dateStr: string): string {
 }
 
 export function MrReviewCard({ review }: MrReviewCardProps) {
-  const isApproved = review.verdict === "approve";
   const isOptimistic = review.id.startsWith("optimistic-");
+  // Phase 43 — reviews signées par un juge du Swarm (bot + swarm_run_id).
+  const judge = judgeByHandle(review.reviewer_handle);
+  const isBot = !!judge || !!review.swarm_run_id;
+  const verdict =
+    review.verdict === "approve"
+      ? { label: "✅ Approved", className: "mr-verdict-approve" }
+      : review.verdict === "comment"
+        ? { label: "💬 Commented", className: "mr-verdict-comment" }
+        : { label: "⚡ Changes Requested", className: "mr-verdict-changes" };
+  const reviewer = isOptimistic
+    ? "You"
+    : judge
+      ? `${judge.emoji} ${judge.name}`
+      : (review.reviewer_handle ?? review.reviewer_id.slice(0, 8));
 
   return (
     <div
-      className={`mr-review-card ${isOptimistic ? "mr-review-optimistic" : ""}`}
+      className={`mr-review-card ${isOptimistic ? "mr-review-optimistic" : ""} ${isBot ? "mr-review-bot" : ""}`}
     >
       <div className="mr-review-header">
-        <span
-          className={`mr-review-verdict ${isApproved ? "mr-verdict-approve" : "mr-verdict-changes"
-            }`}
-        >
-          {isApproved ? "✅ Approved" : "⚡ Changes Requested"}
-        </span>
+        <span className={`mr-review-verdict ${verdict.className}`}>{verdict.label}</span>
         <span className="mr-review-meta">
           <span className="mr-review-reviewer">
-            {isOptimistic ? "You" : review.reviewer_id.slice(0, 8)}
+            {reviewer}
+            {isBot && <span className="mr-review-bot-badge">🐝 Swarm</span>}
           </span>
           <span className="mr-review-dot">·</span>
           <span className="mr-review-time">
@@ -49,7 +62,14 @@ export function MrReviewCard({ review }: MrReviewCardProps) {
           </span>
         </span>
       </div>
-      {review.body && <div className="mr-review-body">{review.body}</div>}
+      {review.body &&
+        (isBot ? (
+          <div className="mr-review-body mr-review-markdown">
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>{review.body}</ReactMarkdown>
+          </div>
+        ) : (
+          <div className="mr-review-body">{review.body}</div>
+        ))}
     </div>
   );
 }

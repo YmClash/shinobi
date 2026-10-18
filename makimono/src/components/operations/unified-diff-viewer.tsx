@@ -41,6 +41,19 @@ function statusIcon(status: string): string {
   }
 }
 
+/**
+ * Phase 43 — ancre stable d'une ligne (nouvelle version) : les constats du
+ * Swarm (`file:line`) y sautent depuis l'onglet « 🐝 Conseil ».
+ */
+export function lineAnchorId(path: string, newLine: number): string {
+  return `diff-${encodeURIComponent(path)}-L${newLine}`;
+}
+
+/** Ancre d'un fichier du diff. */
+export function fileAnchorId(path: string): string {
+  return `diff-${encodeURIComponent(path)}`;
+}
+
 /** Transforme les lignes d'un hunk en paires gauche/droite pour le split view. */
 function buildSplitPairs(lines: DiffLine[]): { left: DiffLine | null; right: DiffLine | null }[] {
   const pairs: { left: DiffLine | null; right: DiffLine | null }[] = [];
@@ -258,6 +271,7 @@ export function UnifiedDiffViewer({ files, stats, className = "", aiContext }: U
                     return (
                       <div
                         key={lineIdx}
+                        id={line.new_line ? lineAnchorId(file.path, line.new_line) : undefined}
                         className={`diff-line diff-line-${line.kind}${isAiLine ? " diff-line-ai" : ""}`}
                         data-agent={isAiLine ? agentAttr : undefined}
                       >
@@ -333,6 +347,7 @@ export function UnifiedDiffViewer({ files, stats, className = "", aiContext }: U
                                 : ""
                             }${isRightAi ? " diff-line-ai" : ""}`}
                             data-agent={isRightAi ? agentAttr : undefined}
+                            id={pair.right?.new_line ? lineAnchorId(file.path, pair.right.new_line) : undefined}
                           >
                             <span className={`diff-line-num${isRightAi ? " diff-line-num-ai" : ""}`}>
                               {pair.right?.new_line ?? ""}

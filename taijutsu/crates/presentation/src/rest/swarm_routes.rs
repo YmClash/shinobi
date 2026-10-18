@@ -76,6 +76,10 @@ impl SwarmRunResponse {
 pub struct SwarmStatusResponse {
     /// `false` → bouton « Invoquer » désactivé côté UI.
     pub enabled: bool,
+    /// `true` si l'appelant peut cliquer « 🐝 Invoquer » (owner ou
+    /// collaborateur, Swarm actif). Anti Denial-of-Wallet : un contributeur
+    /// externe ne déclenche jamais d'appels LLM manuellement.
+    pub can_invoke: bool,
     pub run: Option<SwarmRunResponse>,
 }
 
@@ -86,19 +90,29 @@ pub struct RunsQuery {
 
 // -- Helpers --------------------------------------------------------------
 
+/// RBAC de l'invocation manuelle : propriétaire ou collaborateur.
+async fn can_invoke(
+    state: &SharedState,
+    actor_id: &Uuid,
+    repository: &domain::entities::repository::Repository,
+) -> Result<bool, DomainError> {
+    Ok(repository.owner_id == *actor_id
+        || state.repo_repo.is_collaborator(actor_id, &repository.id).await?)
+}
+
 async fn find_mr(
     state: &SharedState,
     owner: &str,
     repo: &str,
     number: i32,
-) -> Result<MergeRequest, AppError> {
+) -> Result<(domain::entities::repository::Repository, MergeRequest), AppError> {
     let repository = state.resolve_repo.execute(owner, repo).await?;
     let mr = state
         .mr_repo
         .find_by_repo_and_number(&repository.id, number)
         .await?
         .ok_or_else(|| DomainError::NotFound { entity_type: "MergeRequest", id: Uuid::nil() })?;
-    Ok(mr)
+    Ok((repository, mr))
 }
 
 // -- Handlers -------------------------------------------------------------
@@ -126,9 +140,7 @@ pub(crate) async fn invoke_swarm_handler(
 
     let repository = state.resolve_repo.execute(&owner, &repo).await?;
     let actor_id = auth.0.actor_id();
-    if repository.owner_id != actor_id
-        && !state.repo_repo.is_collaborator(&actor_id, &repository.id).await?
-    {
+    if !can_invoke(&state, &actor_id, &repository).await? {
         return Err(DomainError::Forbidden(
             "Seuls les collaborateurs peuvent invoquer le Swarm".to_string(),
         )
@@ -169,14 +181,21 @@ pub(crate) async fn invoke_swarm_handler(
 
 /// GET /api/v1/repos/:owner/:repo/mrs/:number/swarm
 pub(crate) async fn get_swarm_handler(
-    _auth: MaybeAuth,
+    auth: MaybeAuth,
     State(state): State<SharedState>,
     Path((owner, repo, number)): Path<(String, String, i32)>,
 ) -> Result<Json<SwarmStatusResponse>, AppError> {
-    let mr = find_mr(&state, &owner, &repo, number).await?;
+    let (repository, mr) = find_mr(&state, &owner, &repo, number).await?;
     let run = state.swarm_repo.latest_for_mr(&mr.id).await?;
+    let can_invoke = match &auth.0 {
+        Some(claims) if state.swarm_enabled && mr.is_open() => {
+            can_invoke(&state, &claims.actor_id(), &repository).await?
+        }
+        _ => false,
+    };
     Ok(Json(SwarmStatusResponse {
         enabled: state.swarm_enabled,
+        can_invoke,
         run: run.as_ref().map(SwarmRunResponse::from_run),
     }))
 }
@@ -188,7 +207,7 @@ pub(crate) async fn list_swarm_runs_handler(
     Path((owner, repo, number)): Path<(String, String, i32)>,
     Query(q): Query<RunsQuery>,
 ) -> Result<Json<Vec<SwarmRunResponse>>, AppError> {
-    let mr = find_mr(&state, &owner, &repo, number).await?;
+    let (_, mr) = find_mr(&state, &owner, &repo, number).await?;
     let limit = q.limit.unwrap_or(DEFAULT_RUNS_LIMIT).clamp(1, MAX_RUNS_LIMIT);
     let runs = state.swarm_repo.list_for_mr(&mr.id, limit).await?;
     Ok(Json(runs.iter().map(SwarmRunResponse::from_run).collect()))

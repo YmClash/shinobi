@@ -13,6 +13,8 @@ interface MrActionsBarProps {
   status: MrStatus;
   hasConflicts: boolean;
   actions: OptimisticMrActions;
+  /** Dernier verdict décisif de l'utilisateur courant (anti-spam, post-E2E 43). */
+  myLastVerdict?: MrVerdict | null;
 }
 
 type OpenMenu = "none" | "review" | "merge";
@@ -21,6 +23,7 @@ export function MrActionsBar({
   status,
   hasConflicts,
   actions,
+  myLastVerdict = null,
 }: MrActionsBarProps) {
   const [openMenu, setOpenMenu] = useState<OpenMenu>("none");
 
@@ -88,15 +91,23 @@ export function MrActionsBar({
             <div className="mr-action-dropdown animate-fade-in-up">
               <button
                 className="mr-dropdown-item mr-dropdown-approve"
+                disabled={myLastVerdict === "approve"}
+                title={myLastVerdict === "approve" ? "Vous avez déjà approuvé cette MR" : undefined}
                 onClick={() => handleReview("approve")}
               >
-                ✅ Approve
+                ✅ {myLastVerdict === "approve" ? "Approuvée par vous" : "Approve"}
               </button>
               <button
                 className="mr-dropdown-item mr-dropdown-changes"
+                disabled={myLastVerdict === "changes_requested"}
+                title={
+                  myLastVerdict === "changes_requested"
+                    ? "Vous avez déjà demandé des changements"
+                    : undefined
+                }
                 onClick={() => handleReview("changes_requested")}
               >
-                ⚡ Request Changes
+                ⚡ {myLastVerdict === "changes_requested" ? "Changements demandés" : "Request Changes"}
               </button>
             </div>
           )}

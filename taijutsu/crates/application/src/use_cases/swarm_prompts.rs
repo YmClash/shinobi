@@ -329,8 +329,10 @@ pub fn render_review_markdown(
         Some("external_allowed") => " · 🌐 LLM externe autorisé",
         _ => "",
     };
+    // Markdown pur (pas de `<sub>`) : Makimono ne rend volontairement pas
+    // le HTML brut issu du LLM (anti-XSS) — l'italique suffit à discrétiser.
     md.push_str(&format!(
-        "<sub>🐝 Swarm · run `{short_run}`{}{privacy}</sub>\n",
+        "*🐝 Swarm · run `{short_run}`{}{privacy}*\n",
         footer.model.map(|m| format!(" · `{m}`")).unwrap_or_default()
     ));
     md

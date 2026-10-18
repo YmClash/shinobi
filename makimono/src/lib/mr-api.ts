@@ -43,8 +43,13 @@ export interface MrReview {
   id: string;
   mr_id?: string;
   reviewer_id: string;
-  verdict: MrVerdict;
+  /** Handle lisible du reviewer (résolu côté backend). */
+  reviewer_handle?: string;
+  /** Phase 43 — `comment` est réservé aux juges du Swarm (mode advisory). */
+  verdict: MrVerdict | "comment";
   body: string | null;
+  /** Phase 43 — renseigné si la review est signée par un juge du Swarm. */
+  swarm_run_id?: string | null;
   created_at: string;
 }
 

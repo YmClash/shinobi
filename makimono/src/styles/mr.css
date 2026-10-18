@@ -188,6 +188,11 @@
   transition: background 0.2s;
 }
 .mr-dropdown-item:hover { background: var(--muted); }
+/* Anti-spam (post-E2E 43) — verdict déjà soumis par l'utilisateur courant */
+.mr-dropdown-item:disabled {
+  cursor: not-allowed; opacity: 0.55; background: none;
+  color: var(--muted-foreground);
+}
 
 .mr-action-error {
   display: flex; align-items: center; gap: 0.4rem; margin-bottom: 0.5rem;

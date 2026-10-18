@@ -5,7 +5,7 @@
 // React 19 Optimistic UI for instant merge/close/review
 // ═══════════════════════════════════════════════════════════════
 
-import { useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import {
@@ -14,14 +14,39 @@ import {
   useOptimisticMrActions,
 } from "@/hooks/use-mr";
 import { useAuth } from "@/hooks/use-auth";
+import { useSwarm } from "@/hooks/use-swarm";
 import { MrStatusBadge } from "@/components/mr/mr-status-badge";
 import { MrTimeline } from "@/components/mr/mr-timeline";
 import { MrReviewCard } from "@/components/mr/mr-review-card";
 import { MrActionsBar } from "@/components/mr/mr-actions-bar";
-import { UnifiedDiffViewer } from "@/components/operations/unified-diff-viewer";
+import { SwarmCouncilPanel } from "@/components/mr/swarm-council-panel";
+import {
+  UnifiedDiffViewer,
+  fileAnchorId,
+  lineAnchorId,
+} from "@/components/operations/unified-diff-viewer";
 import { MentionRenderer } from "@/components/ui/mention-renderer";
+import type { MrVerdict } from "@/lib/mr-api";
 
-type DetailTab = "conversation" | "diff";
+type DetailTab = "conversation" | "diff" | "council";
+
+const VERDICT_TAB_ICON: Record<string, string> = {
+  approved: "✅",
+  changes_requested: "⛔",
+  commented: "💬",
+};
+
+/** Phase 43 — attend que l'ancre existe (onglet diff monté) puis la met en avant. */
+function revealAnchor(ids: string[], attempt = 0) {
+  const el = ids.map((id) => document.getElementById(id)).find(Boolean);
+  if (!el) {
+    if (attempt < 20) setTimeout(() => revealAnchor(ids, attempt + 1), 100);
+    return;
+  }
+  el.scrollIntoView({ behavior: "smooth", block: "center" });
+  el.classList.add("diff-line-target");
+  setTimeout(() => el.classList.remove("diff-line-target"), 2600);
+}
 
 function formatRelativeTime(dateStr: string): string {
   const now = Date.now();
@@ -67,6 +92,35 @@ export default function MrDetailPage() {
 
   const mr = mrActions.optimisticDetail;
   const isOptimistic = detail ? mr.status !== detail.status : false;
+
+  // ── Phase 43 — Swarm (Tribunal de Revue Multi-Agents) 🐝 ──
+  const swarm = useSwarm(params.owner, params.repo, mrNumber, {
+    onSettled: refetch, // les 3 reviews signées apparaissent dans Conversation
+  });
+  const diffPaths = useMemo(
+    () => new Set((diffData?.files ?? []).map((f) => f.path)),
+    [diffData],
+  );
+  const onFindingClick = useCallback((path: string, line: number | null) => {
+    setActiveTab("diff");
+    const ids = line ? [lineAnchorId(path, line), fileAnchorId(path)] : [fileAnchorId(path)];
+    revealAnchor(ids);
+  }, []);
+  const swarmVerdict = swarm.run?.final_verdict;
+
+  // Anti-spam (post-E2E 43) — dernier verdict décisif de l'utilisateur courant
+  // (reviews humaines uniquement, triées ASC par le serveur). Miroir de la
+  // garde `ensure_not_duplicate_verdict` côté Taijutsu (409 sinon).
+  const myLastVerdict = useMemo(() => {
+    if (!user || !detail) return null;
+    let last: MrVerdict | null = null;
+    for (const r of detail.reviews) {
+      if (r.reviewer_id === user.id && !r.swarm_run_id && r.verdict !== "comment") {
+        last = r.verdict;
+      }
+    }
+    return last;
+  }, [user, detail]);
 
   if (loading && !detail) {
     return (
@@ -141,6 +195,7 @@ export default function MrDetailPage() {
             status={mr.status}
             hasConflicts={mr.has_conflicts}
             actions={mrActions}
+            myLastVerdict={myLastVerdict}
           />
         </div>
       )}
@@ -164,6 +219,23 @@ export default function MrDetailPage() {
           {diffData && (
             <span className="mr-tab-count">{diffData.total_files}</span>
           )}
+        </button>
+        <button
+          id="mr-tab-council"
+          className={`mr-tab ${activeTab === "council" ? "mr-tab-active" : ""}`}
+          onClick={() => setActiveTab("council")}
+        >
+          🐝 Conseil
+          {swarm.pending ? (
+            <span className="mr-tab-swarm-pending" aria-label="Délibération en cours" />
+          ) : swarmVerdict ? (
+            <span className="mr-tab-swarm-verdict">
+              {VERDICT_TAB_ICON[swarmVerdict]}
+              {swarm.run?.combined_score !== null && swarm.run?.combined_score !== undefined
+                ? ` ${swarm.run.combined_score}/10`
+                : ""}
+            </span>
+          ) : null}
         </button>
       </div>
 
@@ -226,6 +298,25 @@ export default function MrDetailPage() {
               }}
             />
           )}
+        </div>
+      )}
+
+      {/* ── Council Tab (Phase 43 — Swarm) ─────────── */}
+      {activeTab === "council" && (
+        <div className="mr-council-container animate-fade-in-up stagger-3">
+          <SwarmCouncilPanel
+            owner={params.owner}
+            repo={params.repo}
+            number={mrNumber}
+            status={swarm.status}
+            loading={swarm.loading}
+            error={swarm.error}
+            invoking={swarm.invoking}
+            pending={swarm.pending}
+            onInvoke={swarm.invoke}
+            diffPaths={diffPaths}
+            onFindingClick={onFindingClick}
+          />
         </div>
       )}
     </div>
