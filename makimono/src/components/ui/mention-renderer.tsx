@@ -33,7 +33,8 @@ interface MentionRendererProps {
 
 // Regex JS côté client — miroir du parseur Rust
 // Capture @handle ou @user@domain.tld
-const MENTION_RE = /(?:^|[\s(\[{])(@([a-zA-Z0-9_-]+(?:@[a-zA-Z0-9][a-zA-Z0-9._-]+)?))/g;
+// Phase 43-D — exportée pour le plugin remark de MarkdownWithMentions.
+export const MENTION_RE = /(?:^|[\s(\[{])(@([a-zA-Z0-9_-]+(?:@[a-zA-Z0-9][a-zA-Z0-9._-]+)?))/g;
 
 /**
  * Rend un texte avec les @mentions transformées en liens cliquables.

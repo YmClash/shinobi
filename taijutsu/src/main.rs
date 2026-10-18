@@ -543,12 +543,20 @@ async fn main() -> anyhow::Result<()> {
 
     let manage_commit_statuses = Arc::new(
         application::use_cases::manage_commit_statuses::ManageCommitStatusesUseCase::new(
-            commit_status_repo,
+            commit_status_repo.clone(),
             repo_repo.clone(),
             actor_repo.clone(),
         ),
     );
     info!("🌉 Commit Status API initialisé (Phase 39 — Le Pont CI/CD)");
+
+    // ── Phase 43-D — Merge Guards 🛡️ (source de vérité merge + UI) ──
+    let merge_guard = Arc::new(
+        application::use_cases::merge_guard::EvaluateMergeGuardsUseCase::new(
+            vcs.clone(),
+            commit_status_repo.clone(),
+        ),
+    );
 
     // ── Phase 40 — Jutsu Runner (CI/CD natif) 🥷⚡ ────────────────────
     let pipeline_repo: Arc<dyn domain::ports::pipeline_repository::PipelineRepository> = Arc::new(
@@ -701,7 +709,9 @@ async fn main() -> anyhow::Result<()> {
             event_publisher.clone(), // Phase 34-V2
         )
         // Phase 42-pre-Fix — commits fusionnés visibles dans la page Commits
-        .with_operation_repo(repo.clone()),
+        .with_operation_repo(repo.clone())
+        // Phase 43-D — Merge Guards (CI verte, veto du Swarm)
+        .with_merge_guards(merge_guard.clone()),
     );
     let close_mr = Arc::new(application::use_cases::close_mr::CloseMrUseCase::new(
         mr_repo.clone(),
@@ -1004,6 +1014,8 @@ async fn main() -> anyhow::Result<()> {
         // Phase 43 — Swarm (Tribunal de Revue Multi-Agents) 🐝
         swarm_repo: swarm_repo.clone(),
         swarm_enabled: swarm_active,
+        // Phase 43-D — Merge Guards 🛡️
+        merge_guard,
     };
 
     // ── Git Bridge HTTP (Phase 12A) ────────────────────

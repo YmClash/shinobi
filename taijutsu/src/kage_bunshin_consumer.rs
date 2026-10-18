@@ -819,9 +819,9 @@ impl KageBunshinConsumer {
         );
         let description = Some(format!(
             "## 🥷 Kage Bunshin — Auto-Healing\n\n\
-            **Stage échoué** : `{}`\n\
-            **Pipeline** : `{}`\n\
-            **Image** : `{}`\n\n\
+            - **Stage échoué** : `{}`\n\
+            - **Pipeline** : `{}`\n\
+            - **Image** : `{}`\n\n\
             ### Diagnostic Sensei\n\
             {}\n\n\
             ---\n\

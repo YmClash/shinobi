@@ -378,6 +378,11 @@ pub fn create_router(state: SharedState) -> Router {
             "/api/v1/repos/{owner}/{repo}/mrs/{number}/swarm/runs",
             get(crate::rest::swarm_routes::list_swarm_runs_handler),
         )
+        // ── Phase 43-D — Merge Guards 🛡️ (MaybeAuth : can_bypass si owner) ──
+        .route(
+            "/api/v1/repos/{owner}/{repo}/mrs/{number}/merge-guard",
+            get(crate::rest::merge_guard_routes::get_merge_guard_handler),
+        )
         // Pré-diff entre branches (formulaire New MR)
         .route(
             "/api/v1/repos/{owner}/{repo}/diff-between",
@@ -824,6 +829,10 @@ pub struct RepositoryJson {
     pub forked_from_name: Option<String>,
     /// Opt-in confidentialité IA : envoi du code à un LLM externe autorisé ?
     pub allow_external_llm: bool,
+    /// Phase 43-D — Merge Guards : CI verte requise.
+    pub require_ci_green: bool,
+    /// Phase 43-D — Merge Guards : veto du Swarm bloquant.
+    pub swarm_veto_blocks: bool,
 }
 
 impl From<domain::entities::repository::Repository> for RepositoryJson {
@@ -844,6 +853,8 @@ impl From<domain::entities::repository::Repository> for RepositoryJson {
             forked_from_owner: None,
             forked_from_name: None,
             allow_external_llm: repo.allow_external_llm,
+            require_ci_green: repo.merge_guards.require_ci_green,
+            swarm_veto_blocks: repo.merge_guards.swarm_veto_blocks,
         }
     }
 }
@@ -2228,6 +2239,9 @@ struct ReviewMrBody {
 struct MergeMrBody {
     #[serde(default = "default_merge_strategy")]
     pub strategy: String,
+    /// Phase 43-D — « Merger quand même » (owner uniquement, tracé).
+    #[serde(default)]
+    pub bypass_guards: bool,
 }
 
 fn default_merge_strategy() -> String {
@@ -2551,6 +2565,7 @@ async fn merge_mr_handler(
         repository_id: repo_entity.id,
         mr_number: number,
         strategy,
+        bypass_guards: body.bypass_guards,
     };
 
     let result = state.merge_mr.execute(cmd).await?;

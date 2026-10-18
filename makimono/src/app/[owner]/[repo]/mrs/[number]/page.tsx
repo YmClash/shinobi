@@ -15,17 +15,19 @@ import {
 } from "@/hooks/use-mr";
 import { useAuth } from "@/hooks/use-auth";
 import { useSwarm } from "@/hooks/use-swarm";
+import { useMergeGuard } from "@/hooks/use-merge-guard";
 import { MrStatusBadge } from "@/components/mr/mr-status-badge";
 import { MrTimeline } from "@/components/mr/mr-timeline";
 import { MrReviewCard } from "@/components/mr/mr-review-card";
 import { MrActionsBar } from "@/components/mr/mr-actions-bar";
+import { MergeGuardPanel } from "@/components/mr/merge-guard-panel";
 import { SwarmCouncilPanel } from "@/components/mr/swarm-council-panel";
 import {
   UnifiedDiffViewer,
   fileAnchorId,
   lineAnchorId,
 } from "@/components/operations/unified-diff-viewer";
-import { MentionRenderer } from "@/components/ui/mention-renderer";
+import { MarkdownWithMentions } from "@/components/ui/markdown-with-mentions";
 import type { MrVerdict } from "@/lib/mr-api";
 
 type DetailTab = "conversation" | "diff" | "council";
@@ -93,9 +95,17 @@ export default function MrDetailPage() {
   const mr = mrActions.optimisticDetail;
   const isOptimistic = detail ? mr.status !== detail.status : false;
 
+  // ── Phase 43-D — Merge Guards 🛡️ (même source de vérité que le merge) ──
+  const mergeGuard = useMergeGuard(params.owner, params.repo, mrNumber);
+  const refetchGuard = mergeGuard.refetch;
+  const onSwarmSettled = useCallback(() => {
+    refetch(); // les 3 reviews signées apparaissent dans Conversation
+    refetchGuard(); // le verdict peut lever ou poser le veto
+  }, [refetch, refetchGuard]);
+
   // ── Phase 43 — Swarm (Tribunal de Revue Multi-Agents) 🐝 ──
   const swarm = useSwarm(params.owner, params.repo, mrNumber, {
-    onSettled: refetch, // les 3 reviews signées apparaissent dans Conversation
+    onSettled: onSwarmSettled,
   });
   const diffPaths = useMemo(
     () => new Set((diffData?.files ?? []).map((f) => f.path)),
@@ -184,7 +194,9 @@ export default function MrDetailPage() {
         </div>
 
         {mr.description && (
-          <div className="mr-detail-description"><MentionRenderer text={mr.description} validatedMentions={mr.mentions} /></div>
+          <div className="mr-detail-description">
+            <MarkdownWithMentions text={mr.description} validatedMentions={mr.mentions} />
+          </div>
         )}
       </div>
 
@@ -196,9 +208,13 @@ export default function MrDetailPage() {
             hasConflicts={mr.has_conflicts}
             actions={mrActions}
             myLastVerdict={myLastVerdict}
+            guard={mergeGuard.report}
           />
         </div>
       )}
+
+      {/* ── Phase 43-D — Merge Guards 🛡️ ───────────────── */}
+      {mr.status === "open" && <MergeGuardPanel report={mergeGuard.report} />}
 
       {/* ── Tabs ───────────────────────────────────── */}
       <div className="mr-detail-tabs animate-fade-in-up stagger-2">

@@ -181,17 +181,19 @@ export async function reviewMergeRequest(
   return handleResponse(res);
 }
 
-/** POST /api/v1/repos/{o}/{r}/mrs/{n}/merge — Merge the MR. */
+/** POST /api/v1/repos/{o}/{r}/mrs/{n}/merge — Merge the MR.
+ *  Phase 43-D — `bypassGuards` : « Merger quand même » (owner, tracé). */
 export async function mergeMergeRequest(
   owner: string,
   repo: string,
   number: number,
-  strategy: MergeStrategy = "fast_forward"
+  strategy: MergeStrategy = "fast_forward",
+  bypassGuards = false
 ): Promise<MergeResult> {
   const res = await fetch(`${mrPrefix(owner, repo)}/${number}/merge`, {
     method: "POST",
     headers: authHeaders(),
-    body: JSON.stringify({ strategy }),
+    body: JSON.stringify({ strategy, bypass_guards: bypassGuards }),
   });
   return handleResponse(res);
 }

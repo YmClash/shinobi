@@ -230,6 +230,10 @@ export interface Repository {
   forked_from_name?: string | null;
   /** Opt-in confidentialité IA : envoi du code à un LLM externe autorisé (Phase 42-pre-Fix). */
   allow_external_llm?: boolean;
+  /** Merge Guard : CI verte exigée pour merger (Phase 43-D). */
+  require_ci_green?: boolean;
+  /** Merge Guard : le veto du Swarm bloque le merge (Phase 43-D). */
+  swarm_veto_blocks?: boolean;
 }
 
 export interface RepositoriesResponse {

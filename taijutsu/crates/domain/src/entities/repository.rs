@@ -20,6 +20,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::entities::merge_guard::MergeGuardRules;
+
 // ── Visibilité ────────────────────────────────────────────────────────
 
 /// Visibilité d'un dépôt dans la Forge Sociale.
@@ -117,6 +119,13 @@ pub struct Repository {
     /// Phase 42 — appliqué à tous les agents : Kage Bunshin, Oracle, Sensei.
     #[serde(default)]
     pub allow_external_llm: bool,
+
+    // ── Phase 43-D — Merge Guards 🛡️ ────────────────────────────────────────
+
+    /// Protections du merge (CI verte requise, veto Swarm bloquant).
+    /// Désactivées par défaut, modifiables par l'owner uniquement.
+    #[serde(default)]
+    pub merge_guards: MergeGuardRules,
 }
 
 impl Repository {
@@ -140,6 +149,7 @@ impl Repository {
             deleted_at: None,
             forked_from_id: None,
             allow_external_llm: false,
+            merge_guards: MergeGuardRules::default(),
         }
     }
 

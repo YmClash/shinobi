@@ -3,11 +3,13 @@
 // ═══════════════════════════════════════════════════════════════
 // MR Actions Bar — Merge/Close/Review buttons (Phase 26B)
 // Pattern GitHub: overlay plein écran + fermeture au clic extérieur
+// Phase 43-D — Merge Guards 🛡️ : bouton « Protégée » + bypass owner confirmé
 // ═══════════════════════════════════════════════════════════════
 
 import { useState } from "react";
 import type { MrStatus, MergeStrategy, MrVerdict } from "@/lib/mr-api";
 import type { OptimisticMrActions } from "@/hooks/use-mr";
+import { GUARD_LABELS, type MergeGuardReport } from "@/lib/merge-guard-api";
 
 interface MrActionsBarProps {
   status: MrStatus;
@@ -15,6 +17,8 @@ interface MrActionsBarProps {
   actions: OptimisticMrActions;
   /** Dernier verdict décisif de l'utilisateur courant (anti-spam, post-E2E 43). */
   myLastVerdict?: MrVerdict | null;
+  /** Phase 43-D — État des protections du merge (null = inconnu / aucune). */
+  guard?: MergeGuardReport | null;
 }
 
 type OpenMenu = "none" | "review" | "merge";
@@ -24,23 +28,35 @@ export function MrActionsBar({
   hasConflicts,
   actions,
   myLastVerdict = null,
+  guard = null,
 }: MrActionsBarProps) {
   const [openMenu, setOpenMenu] = useState<OpenMenu>("none");
+  const [confirmBypass, setConfirmBypass] = useState(false);
 
   const isOpen = status === "open";
   const isDisabled = actions.isPending || !isOpen;
 
+  // Phase 43-D — protections du merge
+  const guarded = isOpen && !!guard?.blocked;
+  const canBypass = guarded && !!guard?.can_bypass;
+  const blockingChecks = guard?.checks.filter((c) => c.blocking) ?? [];
+  const guardSummary = blockingChecks.map((c) => c.reason).join(" · ");
+
   // Ferme tous les menus
-  const closeAll = () => setOpenMenu("none");
+  const closeAll = () => {
+    setOpenMenu("none");
+    setConfirmBypass(false);
+  };
 
   // Toggle un menu (ferme l'autre si ouvert)
   const toggleMenu = (menu: OpenMenu) => {
+    setConfirmBypass(false);
     setOpenMenu((prev) => (prev === menu ? "none" : menu));
   };
 
-  const handleMerge = async (strategy: MergeStrategy) => {
+  const handleMerge = async (strategy: MergeStrategy, bypass = false) => {
     closeAll();
-    await actions.doMerge(strategy);
+    await actions.doMerge(strategy, bypass);
   };
 
   const handleReview = async (verdict: MrVerdict) => {
@@ -116,19 +132,28 @@ export function MrActionsBar({
         {/* ── Merge Button ───────────────────────────── */}
         <div className="mr-action-group">
           <button
-            className="mr-action-btn mr-action-merge"
-            disabled={isDisabled || hasConflicts}
+            id="mr-merge-button"
+            className={`mr-action-btn mr-action-merge${guarded ? " mr-action-merge-guarded" : ""}`}
+            disabled={isDisabled || hasConflicts || (guarded && !canBypass)}
             onClick={() => toggleMenu("merge")}
-            title={hasConflicts ? "Cannot merge — conflicts detected" : "Merge this MR"}
+            title={
+              hasConflicts
+                ? "Cannot merge — conflicts detected"
+                : guarded
+                  ? `🛡️ ${guardSummary}`
+                  : "Merge this MR"
+            }
           >
             {actions.isPending ? (
               <span className="mr-action-spinner" />
+            ) : guarded ? (
+              "🛡️"
             ) : (
               "🔀"
             )}
-            {hasConflicts ? "Conflicts" : "Merge"}
+            {hasConflicts ? "Conflicts" : guarded ? "Protégée" : "Merge"}
           </button>
-          {openMenu === "merge" && !hasConflicts && (
+          {openMenu === "merge" && !hasConflicts && !guarded && (
             <div className="mr-action-dropdown animate-fade-in-up">
               <button
                 className="mr-dropdown-item"
@@ -142,6 +167,53 @@ export function MrActionsBar({
               >
                 📦 Squash Merge
               </button>
+            </div>
+          )}
+          {/* ── Phase 43-D — Contournement owner (confirmation explicite) ── */}
+          {openMenu === "merge" && !hasConflicts && canBypass && (
+            <div className="mr-action-dropdown mg-bypass-dropdown animate-fade-in-up" role="dialog" aria-label="Contourner les protections">
+              {!confirmBypass ? (
+                <>
+                  <div className="mg-bypass-reasons">
+                    {blockingChecks.map((c) => (
+                      <div key={c.kind} className="mg-bypass-reason">
+                        <strong>{GUARD_LABELS[c.kind]}</strong> — {c.reason}
+                      </div>
+                    ))}
+                  </div>
+                  <button
+                    id="mr-bypass-open"
+                    className="mr-dropdown-item mg-bypass-item"
+                    onClick={() => setConfirmBypass(true)}
+                  >
+                    ⚠️ Merger quand même…
+                  </button>
+                </>
+              ) : (
+                <>
+                  <p className="mg-bypass-warning">
+                    Vous allez <strong>contourner les protections</strong> du dépôt.
+                    Ce contournement sera tracé dans la timeline et le webhook.
+                  </p>
+                  <button
+                    id="mr-bypass-ff"
+                    className="mr-dropdown-item mg-bypass-confirm"
+                    onClick={() => handleMerge("fast_forward", true)}
+                  >
+                    ⏩ Contourner et merger (Fast-Forward)
+                  </button>
+                  <button
+                    id="mr-bypass-squash"
+                    className="mr-dropdown-item mg-bypass-confirm"
+                    onClick={() => handleMerge("squash", true)}
+                  >
+                    📦 Contourner et merger (Squash)
+                  </button>
+                  <button className="mr-dropdown-item" onClick={() => setConfirmBypass(false)}>
+                    ↩ Annuler
+                  </button>
+                </>
+              )}
             </div>
           )}
         </div>

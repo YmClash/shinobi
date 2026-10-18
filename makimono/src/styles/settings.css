@@ -78,3 +78,8 @@
   .st-subnav { flex-direction: row; width: auto; }
   .st-row { flex-direction: column; align-items: flex-start; }
 }
+
+/* Phase 43-D - Merge Guards : empilement de cartes / lignes */
+.st-card + .st-card { margin-top: 1.1rem; }
+.st-row + .st-row { margin-top: 0.9rem; padding-top: 0.9rem; border-top: 1px dashed var(--border); }
+.st-row-desc code, .st-note code { font-size: 0.85em; padding: 0.05rem 0.3rem; border-radius: 4px; background: color-mix(in oklch, var(--foreground) 8%, transparent); }

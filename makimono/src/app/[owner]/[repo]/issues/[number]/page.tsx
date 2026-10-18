@@ -12,7 +12,7 @@ import { IssueStatusBadge } from "@/components/issue/issue-status-badge";
 import { IssueLabelBadge } from "@/components/issue/issue-label-badge";
 import { IssueTimeline } from "@/components/issue/issue-timeline";
 import { closeIssue, reopenIssue, commentIssue } from "@/lib/issue-api";
-import { MentionRenderer } from "@/components/ui/mention-renderer";
+import { MarkdownWithMentions } from "@/components/ui/markdown-with-mentions";
 
 export default function IssueDetailPage() {
   const params = useParams<{ owner: string; repo: string; number: string }>();
@@ -104,7 +104,7 @@ export default function IssueDetailPage() {
           {/* Body */}
           {data.body && (
             <div className="issue-detail-body">
-              <MentionRenderer text={data.body} validatedMentions={data.mentions} />
+              <MarkdownWithMentions text={data.body} validatedMentions={data.mentions} />
             </div>
           )}
 

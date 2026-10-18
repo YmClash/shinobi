@@ -39,6 +39,7 @@ pub mod manage_labels;
 pub mod manage_webhooks;
 pub mod mention_service;
 pub mod merge_mr;
+pub mod merge_guard; // Phase 43-D — Merge Guards 🛡️
 pub mod mr_diff;
 pub mod oauth_github;
 pub mod purge_trash;

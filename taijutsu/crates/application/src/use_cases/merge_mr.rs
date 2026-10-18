@@ -7,6 +7,11 @@
 //! 4. Exécution du merge VCS
 //! 5. Transition d'état + événement timeline
 //! 6. **Phase 37E** — Cleanup du remote temporaire (finally-style)
+//!
+//! **Phase 43-D** — Merge Guards 🛡️ : avant tout effet de bord, les
+//! protections du dépôt (CI verte, veto du Swarm) sont vérifiées ; l'owner
+//! peut les contourner (`bypass_guards`), contournement tracé dans
+//! l'événement `merged` et le webhook `MrMerged` (`guards_bypassed`).
 
 use std::sync::Arc;
 
@@ -14,6 +19,7 @@ use chrono::Utc;
 use tracing::{info, instrument, warn};
 use uuid::Uuid;
 
+use domain::entities::merge_guard::GuardKind;
 use domain::entities::merge_request::{MergeStrategy, MrEvent, MrEventType, MrStatus};
 use domain::errors::DomainError;
 use domain::ports::event_publisher::EventPublisher;
@@ -22,6 +28,7 @@ use domain::ports::repo_repository::RepoRepository;
 use domain::ports::repository::OperationRepository;
 use domain::ports::vcs_engine::VcsEngine;
 
+use crate::use_cases::merge_guard::{authorize_merge, EvaluateMergeGuardsUseCase};
 use crate::use_cases::merged_operations::record_merged_operations;
 use crate::use_cases::shadow_branch_cleanup::cleanup_shadow_branch;
 use crate::use_cases::webhook_emit;
@@ -37,6 +44,8 @@ pub struct MergeMrCommand {
     pub mr_number: i32,
     /// Stratégie de merge.
     pub strategy: MergeStrategy,
+    /// Phase 43-D — Contourner les protections (owner uniquement).
+    pub bypass_guards: bool,
 }
 
 /// Résultat du merge.
@@ -54,6 +63,8 @@ pub struct MergeMrUseCase {
     event_publisher: Option<Arc<dyn EventPublisher>>,
     /// Phase 42-pre-Fix — Persistance des commits fusionnés (page Commits).
     operation_repo: Option<Arc<dyn OperationRepository>>,
+    /// Phase 43-D — Merge Guards (optionnel : sans lui, aucune protection).
+    merge_guards: Option<Arc<EvaluateMergeGuardsUseCase>>,
 }
 
 impl MergeMrUseCase {
@@ -69,6 +80,7 @@ impl MergeMrUseCase {
             vcs,
             event_publisher,
             operation_repo: None,
+            merge_guards: None,
         }
     }
 
@@ -77,6 +89,44 @@ impl MergeMrUseCase {
     pub fn with_operation_repo(mut self, operation_repo: Arc<dyn OperationRepository>) -> Self {
         self.operation_repo = Some(operation_repo);
         self
+    }
+
+    /// Phase 43-D — Active les protections du merge (CI verte, veto Swarm).
+    pub fn with_merge_guards(mut self, guards: Arc<EvaluateMergeGuardsUseCase>) -> Self {
+        self.merge_guards = Some(guards);
+        self
+    }
+
+    /// Phase 43-D — Vérifie les protections ; retourne les familles
+    /// contournées par l'owner (vide si rien n'était bloquant).
+    async fn enforce_guards(
+        &self,
+        cmd: &MergeMrCommand,
+        role: &str,
+        mr: &domain::entities::merge_request::MergeRequest,
+    ) -> Result<Vec<GuardKind>, DomainError> {
+        let Some(guards) = &self.merge_guards else {
+            return Ok(Vec::new());
+        };
+        let repo = self
+            .repo_repo
+            .find_by_id(&mr.repository_id)
+            .await?
+            .ok_or(DomainError::NotFound { entity_type: "Repository", id: mr.repository_id })?;
+        let report = guards.evaluate(repo.merge_guards, mr).await?;
+        let bypassed = authorize_merge(&report, cmd.bypass_guards, role).map_err(|e| {
+            info!(mr = mr.number, reasons = %report.summary(), "🛡️ Merge refusé par les protections");
+            e
+        })?;
+        if !bypassed.is_empty() {
+            warn!(
+                mr = mr.number,
+                actor = %cmd.actor_id,
+                reasons = %report.summary(),
+                "⚠️ Protections du merge contournées par l'owner"
+            );
+        }
+        Ok(bypassed)
     }
 
     #[instrument(skip(self), fields(actor = %cmd.actor_id, repo = %cmd.repository_id, mr = cmd.mr_number))]
@@ -116,6 +166,9 @@ impl MergeMrUseCase {
             ));
         }
 
+        // ── Phase 43-D — Merge Guards 🛡️ (avant tout effet de bord) ──
+        let bypassed = self.enforce_guards(&cmd, &role, &mr).await?;
+
         // ── Phase 37E — Cross-Repo : Trou de Ver ────────────────────
         //
         // Si la MR est cross-repo, on doit :
@@ -139,7 +192,7 @@ impl MergeMrUseCase {
 
         // Exécuter le merge (avec cleanup finally-style pour cross-repo)
         let merge_result = self
-            .execute_merge_inner(&cmd, &mr, &effective_source_ref)
+            .execute_merge_inner(&cmd, &mr, &effective_source_ref, &bypassed)
             .await;
 
         // ── Cleanup (finally-style) — toujours exécuté pour cross-repo ──
@@ -171,6 +224,7 @@ impl MergeMrUseCase {
         cmd: &MergeMrCommand,
         mr: &domain::entities::merge_request::MergeRequest,
         effective_source_ref: &str,
+        bypassed: &[GuardKind],
     ) -> Result<MergeResult, DomainError> {
         // 4. Vérifier fast-forward
         let can_ff = self
@@ -223,16 +277,17 @@ impl MergeMrUseCase {
             .await?;
 
         // 7. Événement timeline
-        let event = MrEvent::new(
-            mr.id,
-            cmd.actor_id,
-            MrEventType::Merged,
-            serde_json::json!({
-                "strategy": cmd.strategy,
-                "commit_id": merge_cid.as_str(),
-                "cross_repo": mr.is_cross_repo(),
-            }),
-        );
+        let guards_bypassed: Vec<&str> = bypassed.iter().map(|k| k.as_str()).collect();
+        let mut payload = serde_json::json!({
+            "strategy": cmd.strategy,
+            "commit_id": merge_cid.as_str(),
+            "cross_repo": mr.is_cross_repo(),
+        });
+        if !guards_bypassed.is_empty() {
+            // Phase 43-D — traçabilité du contournement (sans nouveau type SQL)
+            payload["guards_bypassed"] = serde_json::json!(guards_bypassed);
+        }
+        let event = MrEvent::new(mr.id, cmd.actor_id, MrEventType::Merged, payload);
         self.mr_repo.save_event(&event).await?;
 
         // Phase 42-pre-Fix — Nettoyage de la branche shadow Kage Bunshin
@@ -282,6 +337,7 @@ impl MergeMrUseCase {
                 },
                 "merge_commit_id": merge_cid.as_str(),
                 "strategy": format!("{:?}", cmd.strategy),
+                "guards_bypassed": guards_bypassed,
                 "repository": { "id": mr.repository_id },
                 "sender": { "id": cmd.actor_id },
             }),

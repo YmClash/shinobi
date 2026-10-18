@@ -12,6 +12,10 @@
 //! - L'acteur doit être authentifié (JWT ou PAT)
 //! - Le dépôt doit exister (résolu via owner/repo_name)
 //! - Validation du state au niveau applicatif (pas de VARCHAR invalide)
+//! - **Phase 43-D** — écriture publique réservée aux collaborateurs
+//!   (owner/maintainer/contributor) ; l'espace `jutsu/*` est réservé aux
+//!   rapporteurs internes (Jutsu Runner, Swarm) → un tiers ne peut ni lever
+//!   un veto du Tribunal ni maquiller une CI pour passer les Merge Guards.
 
 use std::sync::Arc;
 
@@ -19,6 +23,7 @@ use tracing::info;
 use uuid::Uuid;
 
 use domain::entities::commit_status::{CombinedStatus, CommitStatus, CommitStatusState};
+use domain::entities::merge_guard::{is_reserved_context, RESERVED_STATUS_PREFIX};
 use domain::errors::DomainError;
 use domain::ports::actor_repository::ActorRepository;
 use domain::ports::commit_status_repository::CommitStatusRepository;
@@ -84,6 +89,10 @@ impl ManageCommitStatusesUseCase {
                 entity_type: "Repository",
                 id: Uuid::nil(),
             })?;
+
+        // ── 4b. Phase 43-D — RBAC + espace réservé `jutsu/*` ──
+        let role = self.repo_repo.get_role(&actor_id, &repo.id).await?;
+        check_public_status_write(role.as_deref(), context)?;
 
         // ── 5. Construire et upsert ──
         self.upsert(actor_id, repo.id, commit_id, status_state, context, description, target_url)
@@ -246,5 +255,54 @@ impl ManageCommitStatusesUseCase {
                 entity_type: "Repository",
                 id: Uuid::nil(),
             })
+    }
+}
+
+/// Phase 43-D — Autorise une écriture de statut via l'API **publique**.
+///
+/// - collaborateur avec droit d'écriture requis (pas `viewer`, pas anonyme) ;
+/// - espace `jutsu/*` interdit (réservé aux rapporteurs internes).
+pub fn check_public_status_write(role: Option<&str>, context: &str) -> Result<(), DomainError> {
+    match role {
+        Some("owner" | "maintainer" | "contributor") => {}
+        _ => {
+            return Err(DomainError::Forbidden(
+                "Seuls les collaborateurs du dépôt peuvent publier un statut de commit".to_string(),
+            ))
+        }
+    }
+    if is_reserved_context(context) {
+        return Err(DomainError::Forbidden(format!(
+            "Le contexte `{context}` est réservé : l'espace `{RESERVED_STATUS_PREFIX}*` appartient aux rapporteurs internes de Shinobi"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collaborators_can_publish_external_contexts() {
+        for role in ["owner", "maintainer", "contributor"] {
+            assert!(check_public_status_write(Some(role), "drone/build").is_ok());
+        }
+    }
+
+    #[test]
+    fn viewers_and_strangers_are_forbidden() {
+        for role in [Some("viewer"), None] {
+            let err = check_public_status_write(role, "drone/build").unwrap_err();
+            assert!(matches!(err, DomainError::Forbidden(_)));
+        }
+    }
+
+    #[test]
+    fn reserved_namespace_is_refused_even_for_owner() {
+        for ctx in ["jutsu/swarm", "jutsu/E2E"] {
+            let err = check_public_status_write(Some("owner"), ctx).unwrap_err();
+            assert!(matches!(err, DomainError::Forbidden(ref m) if m.contains("réservé")));
+        }
     }
 }

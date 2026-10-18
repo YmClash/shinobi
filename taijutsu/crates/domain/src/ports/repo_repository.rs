@@ -101,4 +101,16 @@ pub trait RepoRepository: Send + Sync {
     async fn update_llm_policy(&self, _repo_id: &Uuid, _allow: bool) -> Result<bool, DomainError> {
         Err(DomainError::Internal("update_llm_policy non implémenté".into()))
     }
+
+    // ── Phase 43-D — Merge Guards 🛡️ ──
+
+    /// Met à jour les protections du merge du dépôt.
+    /// Retourne `true` si le dépôt existe. Défaut : non supporté (mocks).
+    async fn update_merge_guards(
+        &self,
+        _repo_id: &Uuid,
+        _rules: crate::entities::merge_guard::MergeGuardRules,
+    ) -> Result<bool, DomainError> {
+        Err(DomainError::Internal("update_merge_guards non implémenté".into()))
+    }
 }

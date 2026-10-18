@@ -200,8 +200,9 @@ export interface OptimisticMrActions {
   optimisticDetail: MrDetail;
   /** Whether a mutation is in flight. */
   isPending: boolean;
-  /** Merge the MR (instant UI update + server call). */
-  doMerge: (strategy: MergeStrategy) => Promise<boolean>;
+  /** Merge the MR (instant UI update + server call).
+   *  Phase 43-D — `bypass` : contourner les protections (owner). */
+  doMerge: (strategy: MergeStrategy, bypass?: boolean) => Promise<boolean>;
   /** Close the MR (instant UI update + server call). */
   doClose: () => Promise<boolean>;
   /** Submit a review (instant UI update + server call). */
@@ -253,13 +254,13 @@ export function useOptimisticMrActions(
   );
 
   const doMerge = useCallback(
-    async (strategy: MergeStrategy): Promise<boolean> => {
+    async (strategy: MergeStrategy, bypass = false): Promise<boolean> => {
       setLastError(null);
       let success = false;
       startTransition(async () => {
         addOptimistic({ type: "merge" });
         try {
-          await mergeMergeRequest(owner, repo, safeDetail.number, strategy);
+          await mergeMergeRequest(owner, repo, safeDetail.number, strategy, bypass);
           success = true;
           // Invalidate cache + refetch real data
           invalidateCacheByPrefix(`mr:${owner}:${repo}:`);

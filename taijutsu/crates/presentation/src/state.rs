@@ -224,6 +224,10 @@ pub struct SharedState {
     /// `true` si le Swarm est actif (SWARM_ENABLED + consumer démarré).
     /// Sinon `POST …/swarm` répond 503.
     pub swarm_enabled: bool,
+
+    // ── Phase 43-D — Merge Guards 🛡️ ─────────────────────────────────
+    /// Évaluation des protections du merge (panneau `GET …/merge-guard`).
+    pub merge_guard: Arc<application::use_cases::merge_guard::EvaluateMergeGuardsUseCase>,
 }
 
 // ── Phase 12A — Git Bridge HTTP ──────────────────────────────────────

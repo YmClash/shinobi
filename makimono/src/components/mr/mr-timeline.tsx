@@ -5,6 +5,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import type { MrEvent } from "@/lib/mr-api";
+import { GUARD_LABELS, type GuardKind } from "@/lib/merge-guard-api";
 
 interface MrTimelineProps {
   events: MrEvent[];
@@ -56,10 +57,15 @@ export function MrTimeline({ events }: MrTimelineProps) {
         // Extract useful info from payload
         const payloadInfo = event.payload
           ? Object.entries(event.payload)
-              .filter(([k]) => k !== "mr_id")
+              .filter(([k]) => k !== "mr_id" && k !== "guards_bypassed")
               .map(([k, v]) => `${k}: ${v}`)
               .join(" · ")
           : null;
+
+        // Phase 43-D — contournement des Merge Guards par l'owner
+        const bypassed = Array.isArray(event.payload?.guards_bypassed)
+          ? (event.payload.guards_bypassed as string[])
+          : [];
 
         return (
           <div
@@ -94,6 +100,12 @@ export function MrTimeline({ events }: MrTimelineProps) {
               </div>
               {event.event_type !== "mentioned" && payloadInfo && (
                 <div className="mr-timeline-payload">{payloadInfo}</div>
+              )}
+              {bypassed.length > 0 && (
+                <span className="mr-timeline-bypass" title="Merge forcé par le propriétaire malgré les protections">
+                  ⚠️ Protections contournées :{" "}
+                  {bypassed.map((k) => GUARD_LABELS[k as GuardKind] ?? k).join(", ")}
+                </span>
               )}
             </div>
           </div>

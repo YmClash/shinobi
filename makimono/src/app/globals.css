@@ -8,6 +8,7 @@
 @import "../styles/pipeline.css";
 @import "../styles/settings.css";
 @import "../styles/swarm.css";
+@import "../styles/markdown.css";
 
 @custom-variant dark (&:is(.dark *));
 

@@ -254,6 +254,7 @@ mod tests {
             deleted_at: None,
             forked_from_id: None,
             allow_external_llm: false,
+            merge_guards: Default::default(),
         }
     }
 

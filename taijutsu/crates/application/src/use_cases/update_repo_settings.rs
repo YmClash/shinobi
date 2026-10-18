@@ -3,12 +3,16 @@
 //! V2 minimale : opt-in de confidentialité IA `allow_external_llm`.
 //! **Réservé au owner** (un maintainer ne peut pas décider d'envoyer le
 //! code du dépôt à un tiers).
+//!
+//! Phase 43-D — Merge Guards 🛡️ : protections du merge, également owner-only
+//! (un maintainer ne peut pas lever la protection qu'il devrait respecter).
 
 use std::sync::Arc;
 
 use tracing::{info, instrument};
 use uuid::Uuid;
 
+use domain::entities::merge_guard::MergeGuardRules;
 use domain::errors::DomainError;
 use domain::ports::repo_repository::RepoRepository;
 
@@ -55,6 +59,42 @@ impl UpdateRepoSettingsUseCase {
         );
         Ok(())
     }
+
+    /// Phase 43-D — Met à jour les protections du merge.
+    ///
+    /// # Errors
+    /// - `Forbidden` : l'acteur n'est pas owner du dépôt.
+    /// - `NotFound` : dépôt inexistant.
+    #[instrument(skip(self))]
+    pub async fn set_merge_guards(
+        &self,
+        actor_id: &Uuid,
+        repository_id: &Uuid,
+        rules: MergeGuardRules,
+    ) -> Result<(), DomainError> {
+        let role = self.repo_repo.get_role(actor_id, repository_id).await?;
+        if role.as_deref() != Some("owner") {
+            return Err(DomainError::Forbidden(
+                "Seul le propriétaire peut modifier les protections du merge".to_string(),
+            ));
+        }
+
+        if !self.repo_repo.update_merge_guards(repository_id, rules).await? {
+            return Err(DomainError::NotFound {
+                entity_type: "Repository",
+                id: *repository_id,
+            });
+        }
+
+        info!(
+            actor_id = %actor_id,
+            repository_id = %repository_id,
+            require_ci_green = rules.require_ci_green,
+            swarm_veto_blocks = rules.swarm_veto_blocks,
+            "🛡️ Merge Guards mis à jour"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -69,6 +109,7 @@ mod tests {
     struct MockRepoRepo {
         role: Option<String>,
         calls: Mutex<Vec<bool>>,
+        guards: Mutex<Vec<MergeGuardRules>>,
     }
 
     #[async_trait]
@@ -95,10 +136,14 @@ mod tests {
             self.calls.lock().unwrap().push(allow);
             Ok(true)
         }
+        async fn update_merge_guards(&self, _: &Uuid, rules: MergeGuardRules) -> Result<bool, DomainError> {
+            self.guards.lock().unwrap().push(rules);
+            Ok(true)
+        }
     }
 
     fn uc(role: Option<&str>) -> (UpdateRepoSettingsUseCase, Arc<MockRepoRepo>) {
-        let repo = Arc::new(MockRepoRepo { role: role.map(String::from), calls: Mutex::new(vec![]) });
+        let repo = Arc::new(MockRepoRepo { role: role.map(String::from), calls: Mutex::new(vec![]), guards: Mutex::new(vec![]) });
         (UpdateRepoSettingsUseCase::new(repo.clone()), repo)
     }
 
@@ -122,5 +167,26 @@ mod tests {
         let (uc, _) = uc(None);
         let err = uc.set_allow_external_llm(&Uuid::new_v4(), &Uuid::new_v4(), false).await.unwrap_err();
         assert!(matches!(err, DomainError::Forbidden(_)));
+    }
+
+    // ── Phase 43-D — Merge Guards ──
+
+    const RULES: MergeGuardRules = MergeGuardRules { require_ci_green: true, swarm_veto_blocks: true };
+
+    #[tokio::test]
+    async fn owner_can_set_merge_guards() {
+        let (uc, repo) = uc(Some("owner"));
+        uc.set_merge_guards(&Uuid::new_v4(), &Uuid::new_v4(), RULES).await.unwrap();
+        assert_eq!(*repo.guards.lock().unwrap(), vec![RULES]);
+    }
+
+    #[tokio::test]
+    async fn maintainer_cannot_lift_merge_guards() {
+        for role in [Some("maintainer"), None] {
+            let (uc, repo) = uc(role);
+            let err = uc.set_merge_guards(&Uuid::new_v4(), &Uuid::new_v4(), MergeGuardRules::default()).await.unwrap_err();
+            assert!(matches!(err, DomainError::Forbidden(_)));
+            assert!(repo.guards.lock().unwrap().is_empty());
+        }
     }
 }

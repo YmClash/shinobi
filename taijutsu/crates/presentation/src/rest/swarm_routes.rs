@@ -7,8 +7,11 @@
 //! | GET  | `/api/v1/repos/:owner/:repo/mrs/:number/swarm` | MaybeAuth | Dernier run (ou `null`) |
 //! | GET  | `/api/v1/repos/:owner/:repo/mrs/:number/swarm/runs?limit=` | MaybeAuth | Historique des délibérations |
 //!
-//! Le verdict est **non bloquant** (Q1) : il se lit dans le commit status
-//! `jutsu/swarm` et le bandeau Makimono, `MergeMrUseCase` reste inchangé.
+//! Le verdict est publié dans le commit status `jutsu/swarm` et le bandeau
+//! Makimono. Il est **non bloquant par défaut** (Q1) ; depuis la Phase 43-D,
+//! l'owner peut activer `swarm_veto_blocks` (Merge Guards 🛡️) pour que
+//! `MergeMrUseCase` refuse le merge sur veto (`failure`) ou revue en cours
+//! (`pending`) — une erreur LLM (`error`) ne bloque jamais.
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;

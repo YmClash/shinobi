@@ -17,3 +17,4 @@ pub mod pipeline;
 pub mod jutsu_config;
 pub mod kage_bunshin;
 pub mod swarm;
+pub mod merge_guard;
