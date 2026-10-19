@@ -52,8 +52,8 @@ use super::llm_json::parse_llm_json;
 use super::llm_privacy::{select_llm, LlmChoice, LOCAL_PROVIDER};
 use super::parse_jutsu_config::ParseJutsuConfigUseCase;
 use super::swarm_prompts::{
-    build_context, diff_paths, mark_out_of_scope, render_review_markdown, reviewable_files,
-    system_prompt, MrContextMeta, ReviewFooter, SourceFile,
+    build_context, diff_paths, mark_out_of_scope, related_candidates, render_review_markdown,
+    reviewable_files, system_prompt, MrContextMeta, ReviewFooter, SourceFile, MAX_RELATED_FILES,
 };
 use super::text_budget::MAX_FILE_BYTES_EXTERNAL;
 
@@ -340,6 +340,7 @@ impl SwarmReviewUseCase {
         }
         let sources = self.read_sources(mr, commit_sha, &diffs).await;
         let paths = diff_paths(&diffs);
+        let related = self.read_related(mr, commit_sha, &sources, &paths).await;
         let meta = MrContextMeta {
             number: mr.number,
             title: &mr.title,
@@ -351,7 +352,7 @@ impl SwarmReviewUseCase {
         // c. Map — juges en parallèle (Ollama sérialisé par sémaphore).
         let mut set = JoinSet::new();
         for (agent, llm, privacy) in chosen {
-            let prompt = build_context(&meta, &diffs, &sources, llm.provider());
+            let prompt = build_context(&meta, &diffs, &sources, &related, llm.provider());
             let gate = (llm.provider() == LOCAL_PROVIDER).then(|| self.local_gate.clone());
             let timeout = self.agent_timeout;
             set.spawn(run_judge(agent, llm, privacy, prompt, gate, timeout));
@@ -450,6 +451,38 @@ impl SwarmReviewUseCase {
                 Ok(_) => {} // binaire ou énorme : le diff suffit
                 Err(e) => warn!(path = %d.path, error = %e, "🐝 Swarm — fichier illisible, diff seul"),
             }
+        }
+        out
+    }
+
+    /// Fichiers liés au diff (modules déclarés, imports, tests voisins) —
+    /// Phase 43-D : évite qu'un juge conclue à l'absence de tests situés
+    /// hors du diff. Les candidats inexistants sont ignorés silencieusement.
+    async fn read_related(
+        &self,
+        mr: &MergeRequest,
+        commit_sha: &str,
+        sources: &[SourceFile],
+        diff_paths: &std::collections::HashSet<String>,
+    ) -> Vec<SourceFile> {
+        let mut out = Vec::new();
+        for path in related_candidates(sources, diff_paths) {
+            if out.len() >= MAX_RELATED_FILES {
+                break;
+            }
+            match self.vcs.read_blob(&mr.repository_id, commit_sha, &path).await {
+                Ok(bytes) if bytes.len() <= MAX_FILE_BYTES_EXTERNAL * 4 && !bytes.contains(&0) => {
+                    out.push(SourceFile { path, content: String::from_utf8_lossy(&bytes).into_owned() });
+                }
+                _ => {} // absent, binaire ou énorme
+            }
+        }
+        if !out.is_empty() {
+            tracing::debug!(
+                mr_id = %mr.id,
+                related = ?out.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(),
+                "🐝 Swarm — fichiers liés joints au contexte"
+            );
         }
         out
     }

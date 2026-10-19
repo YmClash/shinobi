@@ -4,7 +4,9 @@
 //!
 //! - [`system_prompt`] : préambule commun (contrat JSON strict) + rôle du juge ;
 //! - [`build_context`] : diff numéroté (lignes de la nouvelle version) +
-//!   fichiers complets, budgétés selon le provider ;
+//!   fichiers complets + fichiers liés, budgétés selon le provider ;
+//! - [`related_candidates`] : fichiers liés au diff (modules déclarés,
+//!   imports relatifs, tests voisins) — Phase 43-D « contexte enrichi » ;
 //! - [`render_review_markdown`] : corps de la `MrReview` signée par le juge
 //!   (Tweak 3 — lisibilité maximale dans l'onglet Conversation).
 
@@ -14,11 +16,14 @@ use domain::entities::swarm::{AgentReport, AgentVerdict, Finding, SwarmAgent};
 use domain::ports::vcs_engine::{DiffLineKind, DiffStatus, FileDiff};
 
 use super::llm_privacy::LOCAL_PROVIDER;
-use super::review_operation::ORACLE_SCOPE_NOTICE;
 use super::text_budget::{budget_file_content, max_file_bytes_for, truncate_utf8};
 
 /// Nombre maximal de fichiers transmis aux juges.
 pub const MAX_FILES: usize = 25;
+/// Nombre maximal de fichiers liés (non modifiés) joints au contexte.
+pub const MAX_RELATED_FILES: usize = 6;
+/// Nombre maximal de chemins candidats sondés (lectures de blob).
+pub const MAX_RELATED_CANDIDATES: usize = 32;
 /// Budget total du contexte pour un LLM local (~8k tokens de fenêtre).
 pub const MAX_CONTEXT_BYTES_LOCAL: usize = 24_000;
 /// Budget total du contexte pour un LLM distant.
@@ -74,15 +79,29 @@ gestion d'erreurs, fuites de ressources, comportements non déterministes.
 Ignore le style et la couverture de tests (Sannin et Ronin s'en chargent)."#,
         SwarmAgent::Ronin => r#"Tu es 😈 RONIN, juge Tests, Chaos & Edge-Cases.
 Ta spécialité : cas limites (vide, zéro, négatif, maximum, Unicode, None), chemins d'erreur
-non couverts, tests manquants ou fragiles pour le code modifié, hypothèses implicites,
+non couverts, tests fragiles ou manquants pour le code modifié, hypothèses implicites,
 scénarios de chaos (timeouts, réseau, données corrompues).
+Juge la couverture d'après TOUS les fichiers fournis, fichiers liés compris : en Rust, les tests
+vivent souvent dans le module lui-même (`#[cfg(test)] mod tests`) ou dans `tests/`. Si une MR se
+contente de brancher un module (`mod x;`), ses tests sont ceux de ce module.
 Propose des cas de test concrets. Ignore le style et la sécurité (Sannin et Oracle s'en chargent)."#,
     }
 }
 
+/// Périmètre visible par les juges (Phase 43-D — anti faux positifs).
+///
+/// Remplace `ORACLE_SCOPE_NOTICE` pour le Swarm : les juges reçoivent aussi
+/// des fichiers liés, et ne doivent jamais conclure à une absence qu'ils
+/// n'ont pas pu vérifier.
+pub const SWARM_SCOPE_NOTICE: &str = r#"Périmètre : tu reçois le diff, les fichiers modifiés complets et, s'ils existent, quelques fichiers liés (modules déclarés, imports, fichiers de tests voisins) fournis pour le contexte uniquement. Le reste du dépôt ne t'est PAS visible.
+- N'affirme jamais l'absence de tests, de gestion d'erreurs ou d'un module : si tu ne le vois pas dans les fichiers fournis, formule-le comme une vérification à faire (« vérifier que … est couvert ») en severity "suggestion".
+- Une absence que tu n'as pas pu vérifier ne justifie ni "request_changes" ni une baisse de score.
+- Ne cite jamais un fichier lié dans les findings : il n'est pas modifié par la MR.
+"#;
+
 /// Prompt système complet d'un juge.
 pub fn system_prompt(agent: SwarmAgent) -> String {
-    format!("{COMMON_PREAMBLE}\n{}\n\n{ORACLE_SCOPE_NOTICE}", role_prompt(agent))
+    format!("{COMMON_PREAMBLE}\n{}\n\n{SWARM_SCOPE_NOTICE}", role_prompt(agent))
 }
 
 // ── Contexte (prompt utilisateur) ────────────────────────────────────
@@ -118,14 +137,177 @@ pub fn diff_paths(diffs: &[FileDiff]) -> HashSet<String> {
     diffs.iter().map(|d| d.path.clone()).collect()
 }
 
+// ── Fichiers liés (Phase 43-D — contexte enrichi) ─────────────────────
+
+/// Chemins candidats « liés » aux fichiers modifiés, par ordre de priorité.
+///
+/// Heuristiques **pures** (aucune I/O) ; l'appelant sonde chaque chemin et
+/// ignore ceux qui n'existent pas :
+/// - Rust : `mod x;` déclaré → `x.rs` / `x/mod.rs` ; tests `tests/<stem>.rs`,
+///   `<stem>/tests.rs` ;
+/// - JS/TS : imports relatifs (`from "./x"`, `require("../x")`) ; tests
+///   `<stem>.test.*`, `<stem>.spec.*`, `__tests__/` ;
+/// - Python : `test_<stem>.py` ; Go : `<stem>_test.go`.
+///
+/// Les fichiers déjà présents dans le diff sont exclus ; dédoublonné et
+/// plafonné à [`MAX_RELATED_CANDIDATES`].
+pub fn related_candidates(sources: &[SourceFile], diff_paths: &HashSet<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = diff_paths.clone();
+    let mut push = |p: String, out: &mut Vec<String>| {
+        if out.len() < MAX_RELATED_CANDIDATES && seen.insert(p.clone()) {
+            out.push(p);
+        }
+    };
+
+    for src in sources {
+        let (dir, file) = split_path(&src.path);
+        let (stem, ext) = match file.rsplit_once('.') {
+            Some((s, e)) => (s, e),
+            None => (file, ""),
+        };
+        match ext {
+            "rs" => {
+                let mod_dir = if matches!(stem, "main" | "lib" | "mod") {
+                    dir.to_string()
+                } else {
+                    join(dir, stem)
+                };
+                for name in rust_declared_mods(&src.content) {
+                    push(join(&mod_dir, &format!("{name}.rs")), &mut out);
+                    push(join(&mod_dir, &format!("{name}/mod.rs")), &mut out);
+                }
+                if !matches!(stem, "main" | "lib" | "mod") {
+                    push(join(&join(dir, stem), "tests.rs"), &mut out);
+                    if let Some(root) = crate_root(dir) {
+                        push(join(&join(root, "tests"), &format!("{stem}.rs")), &mut out);
+                    }
+                }
+            }
+            "ts" | "tsx" | "js" | "jsx" | "mjs" => {
+                for spec in js_relative_imports(&src.content) {
+                    let Some(base) = normalize(&join(dir, &spec)) else { continue };
+                    if base.rsplit('/').next().is_some_and(|f| f.contains('.')) {
+                        push(base, &mut out);
+                    } else {
+                        for e in ["ts", "tsx", "js", "jsx"] {
+                            push(format!("{base}.{e}"), &mut out);
+                        }
+                        push(format!("{base}/index.ts"), &mut out);
+                    }
+                }
+                for kind in ["test", "spec"] {
+                    push(join(dir, &format!("{stem}.{kind}.{ext}")), &mut out);
+                }
+                push(join(&join(dir, "__tests__"), &format!("{stem}.test.{ext}")), &mut out);
+            }
+            "py" if !stem.starts_with("test_") => {
+                push(join(dir, &format!("test_{stem}.py")), &mut out);
+                push(format!("tests/test_{stem}.py"), &mut out);
+            }
+            "go" if !stem.ends_with("_test") => {
+                push(join(dir, &format!("{stem}_test.go")), &mut out);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `src/main.rs` → (`src`, `main.rs`) ; `main.rs` → (``, `main.rs`).
+fn split_path(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+fn join(dir: &str, rest: &str) -> String {
+    if dir.is_empty() {
+        rest.to_string()
+    } else {
+        format!("{dir}/{rest}")
+    }
+}
+
+/// Résout `.` et `..` ; `None` si le chemin sort de la racine du dépôt.
+fn normalize(path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Racine de crate Rust : préfixe avant le dernier segment `src`.
+fn crate_root(dir: &str) -> Option<&str> {
+    if dir == "src" || dir.starts_with("src/") {
+        return Some("");
+    }
+    dir.rfind("/src")
+        .filter(|&i| dir[i..] == *"/src" || dir[i + 4..].starts_with('/'))
+        .map(|i| &dir[..i])
+}
+
+/// Modules déclarés hors-ligne (`mod x;`, `pub(crate) mod x;`) ; les lignes
+/// commentées et les modules inline (`mod x { … }`) sont ignorés.
+fn rust_declared_mods(content: &str) -> Vec<String> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let mut l = line.trim();
+            if l.starts_with("//") {
+                return None;
+            }
+            if let Some(rest) = l.strip_prefix("pub") {
+                l = rest.trim_start();
+                if l.starts_with('(') {
+                    l = l.split_once(')')?.1.trim_start();
+                }
+            }
+            let name = l.strip_prefix("mod ")?.trim().strip_suffix(';')?.trim();
+            let name = name.strip_prefix("r#").unwrap_or(name);
+            (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                .then(|| name.to_string())
+        })
+        .collect()
+}
+
+/// Spécificateurs relatifs (`./`, `../`) des `import … from` / `require()`.
+fn js_relative_imports(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let l = line.trim();
+        if !(l.starts_with("import") || l.starts_with("export") || l.contains("require(")) {
+            continue;
+        }
+        for quote in ['"', '\''] {
+            let mut parts = l.split(quote);
+            parts.next();
+            while let Some(spec) = parts.next() {
+                if spec.starts_with("./") || spec.starts_with("../") {
+                    out.push(spec.to_string());
+                }
+                parts.next();
+            }
+        }
+    }
+    out
+}
+
 /// Construit le prompt utilisateur, budgété pour `provider`.
 ///
 /// Ordre de priorité : diff numéroté de chaque fichier (indispensable pour
-/// citer des lignes), puis fichiers complets tant que le budget le permet.
+/// citer des lignes), puis fichiers complets, puis fichiers liés (contexte
+/// seul, Phase 43-D) tant que le budget le permet.
 pub fn build_context(
     meta: &MrContextMeta<'_>,
     diffs: &[FileDiff],
     sources: &[SourceFile],
+    related: &[SourceFile],
     provider: &str,
 ) -> String {
     let total_budget = max_context_bytes_for(provider);
@@ -187,6 +369,24 @@ pub fn build_context(
         let lang = lang_hint(&src.path);
         let body = budget_file_content(&src.content, file_budget.min(remaining));
         out.push_str(&format!("### `{}`\n```{lang}\n{body}\n```\n\n", src.path));
+    }
+
+    // 3. Fichiers liés (contexte uniquement, Phase 43-D).
+    let mut related_header = false;
+    for src in related.iter().take(MAX_RELATED_FILES) {
+        let remaining = total_budget.saturating_sub(out.len());
+        if remaining < 512 {
+            break;
+        }
+        if !related_header {
+            out.push_str(
+                "## Fichiers liés (contexte uniquement — NON modifiés par la MR, ne pas les citer dans les findings)\n\n",
+            );
+            related_header = true;
+        }
+        let lang = lang_hint(&src.path);
+        let body = budget_file_content(&src.content, file_budget.min(remaining));
+        out.push_str(&format!("### `{}` (lié)\n```{lang}\n{body}\n```\n\n", src.path));
     }
 
     out.push_str("Rends maintenant ton verdict JSON.\n");
@@ -405,15 +605,17 @@ mod tests {
         let p = system_prompt(SwarmAgent::Ronin);
         assert!(p.contains("\"verdict\""));
         assert!(p.contains("RONIN"));
-        assert!(p.contains("Seuls les fichiers modifiés"));
+        assert!(p.contains("Le reste du dépôt ne t'est PAS visible"));
+        assert!(p.contains("N'affirme jamais l'absence de tests"));
+        assert!(p.contains("#[cfg(test)]"));
     }
 
     #[test]
     fn context_respects_local_budget() {
         let big = SourceFile { path: "src/big.rs".into(), content: "x".repeat(100_000) };
         let meta = MrContextMeta { number: 3, title: "Ajout div", description: None, source_branch: "feat", target_branch: "main" };
-        let local = build_context(&meta, &[diff()], &[big.clone()], "ollama");
-        let remote = build_context(&meta, &[diff()], &[big], "gemini");
+        let local = build_context(&meta, &[diff()], &[big.clone()], &[], "ollama");
+        let remote = build_context(&meta, &[diff()], &[big], &[], "gemini");
         assert!(local.len() < MAX_CONTEXT_BYTES_LOCAL + 1_000);
         assert!(remote.len() > local.len());
         assert!(local.contains("src/calc.rs"));
@@ -424,6 +626,90 @@ mod tests {
         let mut d = diff();
         d.status = DiffStatus::Deleted;
         assert!(reviewable_files(&[d]).is_empty());
+    }
+
+    fn src(path: &str, content: &str) -> SourceFile {
+        SourceFile { path: path.into(), content: content.into() }
+    }
+
+    fn paths(list: &[&str]) -> HashSet<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// MR #9 (kunai-calc) : `main.rs` dé-commente `mod calc;` → `calc.rs` (et
+    /// ses `#[cfg(test)]`) doit être joint au contexte de Ronin.
+    #[test]
+    fn rust_declared_module_is_related() {
+        let main = src("src/main.rs", "mod calc;\n//mod old;\npub(crate) mod r#type;\nmod inline { }\nfn main() {}\n");
+        let c = related_candidates(&[main], &paths(&["src/main.rs"]));
+        assert_eq!(c[0], "src/calc.rs");
+        assert_eq!(c[1], "src/calc/mod.rs");
+        assert!(c.contains(&"src/type.rs".to_string()));
+        assert!(!c.iter().any(|p| p.contains("old") || p.contains("inline")));
+    }
+
+    #[test]
+    fn rust_nested_module_and_test_conventions() {
+        let f = src("crates/app/src/calc.rs", "mod ops;\n");
+        let c = related_candidates(&[f], &paths(&["crates/app/src/calc.rs"]));
+        assert!(c.contains(&"crates/app/src/calc/ops.rs".to_string()));
+        assert!(c.contains(&"crates/app/src/calc/tests.rs".to_string()));
+        assert!(c.contains(&"crates/app/tests/calc.rs".to_string()));
+    }
+
+    #[test]
+    fn related_excludes_diff_files_and_dedups() {
+        let a = src("src/main.rs", "mod calc;\n");
+        let b = src("src/lib.rs", "mod calc;\n");
+        let c = related_candidates(&[a, b], &paths(&["src/main.rs", "src/lib.rs", "src/calc.rs"]));
+        assert!(!c.contains(&"src/calc.rs".to_string()));
+        assert_eq!(c.iter().filter(|p| *p == "src/calc/mod.rs").count(), 1);
+    }
+
+    #[test]
+    fn js_relative_imports_and_tests() {
+        let f = src(
+            "web/src/lib/math.ts",
+            "import { a } from \"./util\";\nimport x from 'react';\nconst y = require(\"../conf.json\");\nimport z from \"../../../../escape\";\n",
+        );
+        let c = related_candidates(&[f], &paths(&["web/src/lib/math.ts"]));
+        assert!(c.contains(&"web/src/lib/util.ts".to_string()));
+        assert!(c.contains(&"web/src/conf.json".to_string()));
+        assert!(c.contains(&"web/src/lib/math.test.ts".to_string()));
+        assert!(c.contains(&"web/src/lib/__tests__/math.test.ts".to_string()));
+        assert!(!c.iter().any(|p| p.contains("react") || p.contains("escape")));
+    }
+
+    #[test]
+    fn python_and_go_test_conventions() {
+        let c = related_candidates(
+            &[src("pkg/calc.py", ""), src("cmd/calc.go", ""), src("pkg/test_x.py", "")],
+            &HashSet::new(),
+        );
+        assert!(c.contains(&"pkg/test_calc.py".to_string()));
+        assert!(c.contains(&"cmd/calc_test.go".to_string()));
+        assert!(!c.iter().any(|p| p.contains("test_test_x")));
+    }
+
+    #[test]
+    fn candidates_are_capped() {
+        let many: String = (0..100).map(|i| format!("mod m{i};\n")).collect();
+        let c = related_candidates(&[src("src/main.rs", &many)], &HashSet::new());
+        assert_eq!(c.len(), MAX_RELATED_CANDIDATES);
+    }
+
+    #[test]
+    fn context_includes_related_section_after_sources() {
+        let meta = MrContextMeta { number: 9, title: "Auto-fix", description: None, source_branch: "kb", target_branch: "main" };
+        let related = [src("src/calc.rs", "#[cfg(test)]\nmod tests {}\n")];
+        let out = build_context(&meta, &[diff()], &[src("src/calc.rs", "fn a() {}")], &related, "gemini");
+        let full = out.find("## Fichiers complets").unwrap();
+        let rel = out.find("## Fichiers liés").unwrap();
+        assert!(rel > full);
+        assert!(out.contains("### `src/calc.rs` (lié)"));
+        assert!(out.contains("#[cfg(test)]"));
+        let none = build_context(&meta, &[diff()], &[], &[], "gemini");
+        assert!(!none.contains("## Fichiers liés"));
     }
 
     #[test]
