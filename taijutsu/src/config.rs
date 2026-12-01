@@ -314,7 +314,11 @@ impl Config {
             kage_bunshin_consumer_group: env_or("KAGE_BUNSHIN_CONSUMER_GROUP", "shinobi-kage-bunshin"),
             kage_bunshin_worker_count: env_parse("KAGE_BUNSHIN_WORKER_COUNT", 1),
             kage_bunshin_shadow_timeout_secs: env_parse("KAGE_BUNSHIN_SHADOW_TIMEOUT_SECS", 120),
-            kage_bunshin_confidence_threshold: env_parse("KAGE_BUNSHIN_CONFIDENCE_THRESHOLD", 0.5),
+            // Phase D4 — défaut partagé avec le use case (source unique).
+            kage_bunshin_confidence_threshold: env_parse(
+                "KAGE_BUNSHIN_CONFIDENCE_THRESHOLD",
+                application::use_cases::kage_bunshin::DEFAULT_CONFIDENCE_THRESHOLD,
+            ),
             kage_bunshin_heal_timeout_secs: env_parse("KAGE_BUNSHIN_TIMEOUT_SECS", 600),
             // ── Phase 43 — Swarm 🐝⚖️ ───────────────────────────────
             swarm_enabled: env_bool("SWARM_ENABLED", true),

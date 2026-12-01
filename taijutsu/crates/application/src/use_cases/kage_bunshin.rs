@@ -50,7 +50,9 @@ const MAX_HUNKS: usize = 5;
 /// Nombre maximum de lignes par hunk (search + replace).
 const MAX_HUNK_LINES: usize = 20;
 /// Score de confiance minimum pour appliquer un patch.
-const DEFAULT_CONFIDENCE_THRESHOLD: f32 = 0.5;
+/// Phase D4 — source unique de la valeur par défaut, reprise par
+/// `config.rs` (`KAGE_BUNSHIN_CONFIDENCE_THRESHOLD`).
+pub const DEFAULT_CONFIDENCE_THRESHOLD: f32 = 0.5;
 
 // ── KageBunshinUseCase ───────────────────────────────────────────────
 

@@ -345,4 +345,64 @@ mod tests {
 
         assert!(result.is_ok());
     }
+
+    // ── Phase D4 — chemin « avec followers » (helper `with_followers`) ──
+
+    fn follower(uri: &str) -> FederationFollow {
+        FederationFollow {
+            id: Uuid::new_v4(),
+            // `.invalid` (RFC 2606) : la résolution DNS échoue tout de suite,
+            // la livraison fire-and-forget n'atteint jamais le réseau.
+            follower_uri: uri.to_string(),
+            following_actor_id: Uuid::new_v4(),
+            accepted: true,
+            created_at: Utc::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fanout_with_followers_saves_activity_and_succeeds() {
+        let repo = Arc::new(MockFederationRepo::with_followers(vec![
+            follower("https://bob.invalid/users/bob"),
+            follower("https://carol.invalid/users/carol"),
+        ]));
+        let fetcher = Arc::new(RemoteActorFetcher::new());
+        let service = FanoutService::new(repo.clone(), fetcher);
+
+        let result = service
+            .publish_activity(
+                &Uuid::new_v4(),
+                "Create",
+                "Repository",
+                "https://test.dev/repos/alice/my-lib",
+                serde_json::json!({"type": "Create"}),
+            )
+            .await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(repo.activities_saved.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_fanout_with_followers_but_no_keypair_fails() {
+        let mut mock = MockFederationRepo::with_followers(vec![follower("https://bob.invalid/users/bob")]);
+        mock.keypair = None;
+        let repo = Arc::new(mock);
+        let fetcher = Arc::new(RemoteActorFetcher::new());
+        let service = FanoutService::new(repo.clone(), fetcher);
+
+        let result = service
+            .publish_activity(
+                &Uuid::new_v4(),
+                "Push",
+                "Repository",
+                "https://test.dev/repos/alice/my-lib",
+                serde_json::json!({"type": "Push"}),
+            )
+            .await;
+
+        assert!(matches!(result, Err(DomainError::BusinessRule(_))), "{result:?}");
+        // L'activité est quand même enregistrée dans l'outbox (étape 1).
+        assert_eq!(repo.activities_saved.lock().unwrap().len(), 1);
+    }
 }

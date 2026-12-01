@@ -371,6 +371,78 @@ impl WebhookRetryPayload {
             _ => 7200, // Cap à 2h pour toute tentative > 5
         }
     }
+
+    /// Phase D4 — Reconstruit un webhook minimal depuis l'instantané Redis.
+    ///
+    /// Utilisé **uniquement** en repli quand la relecture en base échoue
+    /// (PostgreSQL indisponible) : on conserve alors le comportement historique.
+    pub fn snapshot_webhook(&self) -> Webhook {
+        let now = Utc::now();
+        Webhook {
+            id: self.webhook_id,
+            repository_id: self.event.repository_id,
+            creator_id: Uuid::nil(), // Non utilisé pour le dispatch
+            url: self.url.clone(),
+            secret: self.secret.clone(),
+            events: vec![self.event.event_type],
+            active: true,
+            last_delivery_at: None,
+            failure_count: 0,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// Phase D4 — Décide si un retry doit partir, à partir de l'état **actuel**
+    /// du webhook relu en base (`None` = supprimé).
+    ///
+    /// Règle (corrige un bug latent : l'instantané Redis gardait une URL/un
+    /// secret périmés et `active: true` forcé) :
+    /// - supprimé → abandon ;
+    /// - désactivé → abandon ;
+    /// - plus abonné au type d'événement → abandon ;
+    /// - sinon → relance avec l'URL et le secret **actuels**.
+    pub fn decide(&self, current: Option<Webhook>) -> RetryDecision {
+        match current {
+            None => RetryDecision::Skip(RetrySkipReason::Deleted),
+            Some(wh) if !wh.active => RetryDecision::Skip(RetrySkipReason::Inactive),
+            Some(wh) if !wh.events.contains(&self.event.event_type) => {
+                RetryDecision::Skip(RetrySkipReason::Unsubscribed)
+            }
+            Some(wh) => RetryDecision::Dispatch(wh),
+        }
+    }
+}
+
+/// Phase D4 — Issue de la relecture d'un webhook avant un retry.
+#[derive(Debug, Clone)]
+pub enum RetryDecision {
+    /// Relancer avec le webhook à jour.
+    Dispatch(Webhook),
+    /// Abandonner le retry.
+    Skip(RetrySkipReason),
+}
+
+/// Phase D4 — Motif d'abandon d'un retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetrySkipReason {
+    /// Le webhook a été supprimé depuis l'échec.
+    Deleted,
+    /// Le webhook a été désactivé.
+    Inactive,
+    /// Le webhook n'est plus abonné à ce type d'événement.
+    Unsubscribed,
+}
+
+impl RetrySkipReason {
+    /// Libellé court pour les logs.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Deleted => "deleted",
+            Self::Inactive => "inactive",
+            Self::Unsubscribed => "unsubscribed",
+        }
+    }
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────
@@ -490,5 +562,82 @@ mod tests {
         let wh1 = Webhook::new(Uuid::new_v4(), Uuid::new_v4(), "https://a.com".to_string(), vec![]);
         let wh2 = Webhook::new(Uuid::new_v4(), Uuid::new_v4(), "https://b.com".to_string(), vec![]);
         assert_ne!(wh1.secret, wh2.secret, "Each webhook must have a unique secret");
+    }
+
+    // ── Phase D4 — décision de retry ──────────────────────────────────
+
+    fn retry_payload(wh: &Webhook) -> WebhookRetryPayload {
+        WebhookRetryPayload {
+            webhook_id: wh.id,
+            event: WebhookEvent::new(
+                WebhookEventType::Push,
+                wh.repository_id,
+                Uuid::new_v4(),
+                serde_json::json!({}),
+            ),
+            url: "https://old.example.com/hook".to_string(),
+            secret: "old-secret".to_string(),
+            next_attempt: 2,
+        }
+    }
+
+    fn push_webhook() -> Webhook {
+        Webhook::new(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "https://new.example.com/hook".to_string(),
+            vec![WebhookEventType::Push],
+        )
+    }
+
+    #[test]
+    fn retry_skipped_when_webhook_deleted() {
+        let wh = push_webhook();
+        let d = retry_payload(&wh).decide(None);
+        assert!(matches!(d, RetryDecision::Skip(RetrySkipReason::Deleted)));
+    }
+
+    #[test]
+    fn retry_skipped_when_webhook_inactive() {
+        let mut wh = push_webhook();
+        let payload = retry_payload(&wh);
+        wh.active = false;
+        let d = payload.decide(Some(wh));
+        assert!(matches!(d, RetryDecision::Skip(RetrySkipReason::Inactive)));
+    }
+
+    #[test]
+    fn retry_skipped_when_event_unsubscribed() {
+        let mut wh = push_webhook();
+        let payload = retry_payload(&wh);
+        wh.events = vec![WebhookEventType::MrCreated];
+        let d = payload.decide(Some(wh));
+        assert!(matches!(d, RetryDecision::Skip(RetrySkipReason::Unsubscribed)));
+    }
+
+    #[test]
+    fn retry_uses_current_url_and_secret() {
+        let wh = push_webhook();
+        let payload = retry_payload(&wh);
+        let (url, secret) = (wh.url.clone(), wh.secret.clone());
+        match payload.decide(Some(wh)) {
+            RetryDecision::Dispatch(fresh) => {
+                assert_eq!(fresh.url, url);
+                assert_eq!(fresh.secret, secret);
+                assert_ne!(fresh.secret, "old-secret");
+            }
+            other => panic!("attendu Dispatch, obtenu {other:?}"),
+        }
+    }
+
+    #[test]
+    fn snapshot_webhook_keeps_historical_fallback() {
+        let wh = push_webhook();
+        let snap = retry_payload(&wh).snapshot_webhook();
+        assert_eq!(snap.id, wh.id);
+        assert_eq!(snap.url, "https://old.example.com/hook");
+        assert_eq!(snap.secret, "old-secret");
+        assert!(snap.active);
+        assert_eq!(snap.events, vec![WebhookEventType::Push]);
     }
 }

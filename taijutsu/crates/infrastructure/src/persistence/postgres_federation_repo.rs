@@ -425,14 +425,3 @@ struct InboxRow {
     received_at: chrono::DateTime<chrono::Utc>,
     processed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
-
-#[derive(sqlx::FromRow)]
-struct RemoteForkRow {
-    id: Uuid,
-    repository_id: Uuid,
-    remote_domain: String,
-    remote_actor_uri: String,
-    remote_repo_url: Option<String>,
-    status: String,
-    created_at: chrono::DateTime<chrono::Utc>,
-}
