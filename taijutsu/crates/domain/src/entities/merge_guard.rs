@@ -1,13 +1,15 @@
 //! Entité MergeGuard — Phase 43-D (Merge Guards) 🛡️
 //!
 //! Protection du merge configurable par dépôt (owner-only) :
-//! - **CI verte requise** (`require_ci_green`) : tous les contextes hors
-//!   `jutsu/swarm` doivent être `success` (un `pending` ou un échec bloque).
+//! - **Protection CI** (`ci_mode`, Phase D1 — remplace `require_ci_green`) :
+//!   tous les contextes hors `jutsu/swarm` doivent être `success` (un `pending`
+//!   ou un échec bloque). Mode `green_if_present` : un statut absent passe ;
+//!   mode `green_required` : un statut absent **bloque**.
 //! - **Veto du Swarm bloquant** (`swarm_veto_blocks`) : `jutsu/swarm = failure`
 //!   bloque ; `pending` bloque (le Tribunal délibère) ; `error` ne bloque pas
 //!   (panne LLM ≠ veto intellectuel).
 //!
-//! Un statut **absent** ne bloque jamais (pas de CI, Swarm désactivé/skipped).
+//! Un statut **absent** ne bloque pas, sauf en mode CI `green_required`.
 //!
 //! ## Chaîne de confiance (cross-repo)
 //! - L'espace de contextes `jutsu/*` est **réservé** aux rapporteurs internes
@@ -35,21 +37,133 @@ pub fn is_reserved_context(context: &str) -> bool {
 
 // ── Règles ────────────────────────────────────────────────────────────
 
+/// Phase D1 — Mode de la protection CI (remplace le booléen `require_ci_green`).
+///
+/// Un enum métier évite l'état incohérent « CI obligatoire mais pas verte ».
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiGuardMode {
+    /// Aucune protection CI.
+    #[default]
+    Off,
+    /// La CI publiée doit être verte ; un statut **absent** ne bloque pas
+    /// (= ancien `require_ci_green = true`).
+    GreenIfPresent,
+    /// La CI doit être publiée **et** verte : un statut absent bloque
+    /// (protège les MR auto-fix Kage Bunshin et les dépôts à CI externe).
+    GreenRequired,
+}
+
+impl CiGuardMode {
+    /// Valeur SQL (`repositories.ci_guard_mode`).
+    pub fn as_sql_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::GreenIfPresent => "green_if_present",
+            Self::GreenRequired => "green_required",
+        }
+    }
+
+    /// Lecture SQL (valeur inconnue → `None`).
+    pub fn from_sql(s: &str) -> Option<Self> {
+        match s {
+            "off" => Some(Self::Off),
+            "green_if_present" => Some(Self::GreenIfPresent),
+            "green_required" => Some(Self::GreenRequired),
+            _ => None,
+        }
+    }
+
+    /// La protection CI est-elle active ?
+    pub fn is_active(&self) -> bool {
+        *self != Self::Off
+    }
+
+    /// Correspondance avec l'ancien booléen `require_ci_green` (API dépréciée).
+    pub fn from_legacy(require_ci_green: bool) -> Self {
+        if require_ci_green { Self::GreenIfPresent } else { Self::Off }
+    }
+}
+
 /// Règles de protection du merge d'un dépôt (colonnes `repositories`).
+///
+/// Phase D1 — sérialisation rétro-compatible : expose `ci_mode` **et** le
+/// champ déprécié `require_ci_green` (= `ci_mode != off`) ; accepte l'un ou
+/// l'autre en entrée (`ci_mode` prioritaire).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "MergeGuardRulesWire", into = "MergeGuardRulesWire")]
 pub struct MergeGuardRules {
-    /// La CI doit être verte (tous les contextes hors `jutsu/swarm`).
-    #[serde(default)]
-    pub require_ci_green: bool,
+    /// Mode de la protection CI (tous les contextes hors `jutsu/swarm`).
+    pub ci_mode: CiGuardMode,
     /// Le veto du Tribunal (`jutsu/swarm = failure`) bloque le merge.
-    #[serde(default)]
     pub swarm_veto_blocks: bool,
+}
+
+/// Format d'échange JSON de [`MergeGuardRules`] (compatibilité Phase 43-D).
+#[derive(Serialize, Deserialize)]
+struct MergeGuardRulesWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ci_mode: Option<CiGuardMode>,
+    /// Déprécié (Phase 43-D) — conservé pour les anciens clients.
+    #[serde(default)]
+    require_ci_green: bool,
+    #[serde(default)]
+    swarm_veto_blocks: bool,
+}
+
+impl From<MergeGuardRulesWire> for MergeGuardRules {
+    fn from(w: MergeGuardRulesWire) -> Self {
+        Self {
+            ci_mode: w.ci_mode.unwrap_or_else(|| CiGuardMode::from_legacy(w.require_ci_green)),
+            swarm_veto_blocks: w.swarm_veto_blocks,
+        }
+    }
+}
+
+impl From<MergeGuardRules> for MergeGuardRulesWire {
+    fn from(r: MergeGuardRules) -> Self {
+        Self {
+            ci_mode: Some(r.ci_mode),
+            require_ci_green: r.ci_mode.is_active(),
+            swarm_veto_blocks: r.swarm_veto_blocks,
+        }
+    }
 }
 
 impl MergeGuardRules {
     /// Au moins une règle active ?
     pub fn any(&self) -> bool {
-        self.require_ci_green || self.swarm_veto_blocks
+        self.ci_mode.is_active() || self.swarm_veto_blocks
+    }
+
+    /// Compatibilité : la protection CI est-elle active (quel que soit le mode) ?
+    pub fn require_ci_green(&self) -> bool {
+        self.ci_mode.is_active()
+    }
+
+    /// Phase D1 — Applique un PATCH partiel (champs absents conservés).
+    ///
+    /// Priorité stricte : `ci_mode` l'emporte **toujours** sur le champ
+    /// déprécié `require_ci_green` s'ils sont envoyés ensemble. Seul, le
+    /// champ déprécié ne rétrograde jamais un mode actif :
+    /// `true` conserve le mode courant s'il est actif (sinon `green_if_present`),
+    /// `false` désactive (`off`).
+    pub fn apply_patch(
+        self,
+        ci_mode: Option<CiGuardMode>,
+        legacy_require_ci_green: Option<bool>,
+        swarm_veto_blocks: Option<bool>,
+    ) -> Self {
+        let ci_mode = match (ci_mode, legacy_require_ci_green) {
+            (Some(mode), _) => mode,
+            (None, Some(true)) if self.ci_mode.is_active() => self.ci_mode,
+            (None, Some(legacy)) => CiGuardMode::from_legacy(legacy),
+            (None, None) => self.ci_mode,
+        };
+        Self {
+            ci_mode,
+            swarm_veto_blocks: swarm_veto_blocks.unwrap_or(self.swarm_veto_blocks),
+        }
     }
 }
 
@@ -194,7 +308,7 @@ pub fn evaluate_merge_guards(
             contexts: Vec::new(),
             reason: "tête de la branche source introuvable".to_string(),
         };
-        if rules.require_ci_green {
+        if rules.require_ci_green() {
             checks.push(missing(GuardKind::Ci));
         }
         if rules.swarm_veto_blocks {
@@ -205,8 +319,8 @@ pub fn evaluate_merge_guards(
 
     let latest = latest_by_context(statuses.to_vec());
 
-    if rules.require_ci_green {
-        checks.push(ci_check(&latest));
+    if rules.require_ci_green() {
+        checks.push(ci_check(rules.ci_mode, &latest));
     }
     if rules.swarm_veto_blocks {
         checks.push(swarm_check(&latest));
@@ -215,15 +329,21 @@ pub fn evaluate_merge_guards(
     MergeGuardReport { rules, head_sha, checks }
 }
 
-fn ci_check(latest: &[CommitStatus]) -> GuardCheck {
+fn ci_check(mode: CiGuardMode, latest: &[CommitStatus]) -> GuardCheck {
     let ci: Vec<&CommitStatus> = latest.iter().filter(|s| s.context != SWARM_STATUS_CONTEXT).collect();
     if ci.is_empty() {
+        // Phase D1 — en mode `green_required`, l'absence de CI bloque.
+        let required = mode == CiGuardMode::GreenRequired;
         return GuardCheck {
             kind: GuardKind::Ci,
             state: GuardState::Absent,
-            blocking: false,
+            blocking: required,
             contexts: Vec::new(),
-            reason: "aucune CI publiée pour ce commit".to_string(),
+            reason: if required {
+                "CI obligatoire : aucune CI publiée pour ce commit".to_string()
+            } else {
+                "aucune CI publiée pour ce commit".to_string()
+            },
         };
     }
 
@@ -297,9 +417,10 @@ mod tests {
         s
     }
 
-    const BOTH: MergeGuardRules = MergeGuardRules { require_ci_green: true, swarm_veto_blocks: true };
-    const CI: MergeGuardRules = MergeGuardRules { require_ci_green: true, swarm_veto_blocks: false };
-    const SWARM: MergeGuardRules = MergeGuardRules { require_ci_green: false, swarm_veto_blocks: true };
+    const BOTH: MergeGuardRules = MergeGuardRules { ci_mode: CiGuardMode::GreenIfPresent, swarm_veto_blocks: true };
+    const CI: MergeGuardRules = MergeGuardRules { ci_mode: CiGuardMode::GreenIfPresent, swarm_veto_blocks: false };
+    const SWARM: MergeGuardRules = MergeGuardRules { ci_mode: CiGuardMode::Off, swarm_veto_blocks: true };
+    const CI_REQUIRED: MergeGuardRules = MergeGuardRules { ci_mode: CiGuardMode::GreenRequired, swarm_veto_blocks: false };
 
     fn eval(rules: MergeGuardRules, statuses: &[CommitStatus]) -> MergeGuardReport {
         evaluate_merge_guards(rules, Some("abc".into()), statuses)
@@ -437,5 +558,84 @@ mod tests {
         assert_eq!(json["checks"][0]["kind"], "swarm");
         assert_eq!(json["checks"][0]["state"], "failing");
         assert_eq!(json["rules"]["swarm_veto_blocks"], true);
+    }
+
+    // ── Phase D1 — CiGuardMode ───────────────────────────────────────
+
+    #[test]
+    fn green_required_blocks_when_ci_absent() {
+        let r = eval(CI_REQUIRED, &[]);
+        assert!(r.is_blocked());
+        assert_eq!(r.checks[0].state, GuardState::Absent);
+        assert!(r.summary().contains("CI obligatoire"));
+    }
+
+    #[test]
+    fn green_required_blocks_when_only_swarm_status() {
+        // Cas réel des MR Kage Bunshin avant la Phase D1 : seul jutsu/swarm existe.
+        let r = eval(CI_REQUIRED, &[st("jutsu/swarm", CommitStatusState::Success)]);
+        assert!(r.is_blocked());
+    }
+
+    #[test]
+    fn green_required_passes_when_green_and_blocks_when_pending() {
+        assert!(!eval(CI_REQUIRED, &[st("jutsu/E2E", CommitStatusState::Success)]).is_blocked());
+        assert!(eval(CI_REQUIRED, &[st("jutsu/E2E", CommitStatusState::Pending)]).is_blocked());
+        assert!(eval(CI_REQUIRED, &[st("jutsu/E2E", CommitStatusState::Failure)]).is_blocked());
+    }
+
+    #[test]
+    fn ci_mode_sql_roundtrip() {
+        for m in [CiGuardMode::Off, CiGuardMode::GreenIfPresent, CiGuardMode::GreenRequired] {
+            assert_eq!(CiGuardMode::from_sql(m.as_sql_str()), Some(m));
+        }
+        assert_eq!(CiGuardMode::from_sql("bogus"), None);
+    }
+
+    #[test]
+    fn rules_serialize_with_legacy_field() {
+        let json = serde_json::to_value(CI_REQUIRED).unwrap();
+        assert_eq!(json["ci_mode"], "green_required");
+        assert_eq!(json["require_ci_green"], true);
+        let json = serde_json::to_value(SWARM).unwrap();
+        assert_eq!(json["ci_mode"], "off");
+        assert_eq!(json["require_ci_green"], false);
+    }
+
+    #[test]
+    fn rules_deserialize_legacy_and_new() {
+        let legacy: MergeGuardRules =
+            serde_json::from_str(r#"{"require_ci_green":true,"swarm_veto_blocks":false}"#).unwrap();
+        assert_eq!(legacy.ci_mode, CiGuardMode::GreenIfPresent);
+        let new: MergeGuardRules =
+            serde_json::from_str(r#"{"ci_mode":"green_required","require_ci_green":false}"#).unwrap();
+        assert_eq!(new.ci_mode, CiGuardMode::GreenRequired, "ci_mode est prioritaire");
+        let empty: MergeGuardRules = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, MergeGuardRules::default());
+    }
+
+    #[test]
+    fn patch_ci_mode_wins_over_legacy_field() {
+        // Piège 1 : un ancien formulaire envoie encore require_ci_green=true.
+        let r = MergeGuardRules::default().apply_patch(Some(CiGuardMode::GreenRequired), Some(true), None);
+        assert_eq!(r.ci_mode, CiGuardMode::GreenRequired);
+        let r = CI_REQUIRED.apply_patch(Some(CiGuardMode::Off), Some(true), None);
+        assert_eq!(r.ci_mode, CiGuardMode::Off, "ci_mode=off l'emporte aussi sur legacy=true");
+    }
+
+    #[test]
+    fn patch_legacy_true_never_downgrades_required() {
+        let r = CI_REQUIRED.apply_patch(None, Some(true), None);
+        assert_eq!(r.ci_mode, CiGuardMode::GreenRequired);
+        let r = SWARM.apply_patch(None, Some(true), None);
+        assert_eq!(r.ci_mode, CiGuardMode::GreenIfPresent);
+        let r = CI_REQUIRED.apply_patch(None, Some(false), None);
+        assert_eq!(r.ci_mode, CiGuardMode::Off);
+    }
+
+    #[test]
+    fn patch_absent_fields_are_kept() {
+        let r = CI_REQUIRED.apply_patch(None, None, Some(true));
+        assert_eq!(r, MergeGuardRules { ci_mode: CiGuardMode::GreenRequired, swarm_veto_blocks: true });
     }
 }

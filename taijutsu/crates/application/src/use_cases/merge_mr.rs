@@ -352,6 +352,8 @@ impl MergeMrUseCase {
             let vcs = self.vcs.clone();
             let repo_id = mr.repository_id;
             let commit_sha = merge_cid.as_str().to_string();
+            // Phase D1 — branche déclenchante = branche cible de la MR.
+            let target_branch = mr.target_branch.clone();
             tokio::spawn(async move {
                 if vcs
                     .read_blob(&repo_id, &commit_sha, "jutsu.yml")
@@ -361,7 +363,7 @@ impl MergeMrUseCase {
                     return; // pas de CI configurée
                 }
                 match publisher
-                    .publish_pipeline_requested(repo_id, &commit_sha, "push", None)
+                    .publish_pipeline_requested_with_ref(repo_id, &commit_sha, "push", None, Some(&target_branch))
                     .await
                 {
                     Ok(()) => info!(

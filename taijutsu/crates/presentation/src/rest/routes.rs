@@ -829,8 +829,11 @@ pub struct RepositoryJson {
     pub forked_from_name: Option<String>,
     /// Opt-in confidentialité IA : envoi du code à un LLM externe autorisé ?
     pub allow_external_llm: bool,
-    /// Phase 43-D — Merge Guards : CI verte requise.
+    /// Phase 43-D — Merge Guards : protection CI active.
+    /// **Déprécié** (Phase D1) : `= ci_guard_mode != "off"`.
     pub require_ci_green: bool,
+    /// Phase D1 — Mode de la protection CI (`off` | `green_if_present` | `green_required`).
+    pub ci_guard_mode: domain::entities::merge_guard::CiGuardMode,
     /// Phase 43-D — Merge Guards : veto du Swarm bloquant.
     pub swarm_veto_blocks: bool,
 }
@@ -853,7 +856,8 @@ impl From<domain::entities::repository::Repository> for RepositoryJson {
             forked_from_owner: None,
             forked_from_name: None,
             allow_external_llm: repo.allow_external_llm,
-            require_ci_green: repo.merge_guards.require_ci_green,
+            require_ci_green: repo.merge_guards.require_ci_green(),
+            ci_guard_mode: repo.merge_guards.ci_mode,
             swarm_veto_blocks: repo.merge_guards.swarm_veto_blocks,
         }
     }

@@ -5,13 +5,16 @@
 //! | PATCH | `/api/v1/repos/:owner/:repo/settings` | Confidentialité IA + Merge Guards (owner) |
 //!
 //! Phase 43-D — Merge Guards 🛡️ : `require_ci_green`, `swarm_veto_blocks`.
+//! Phase D1 — `ci_guard_mode` (`off` | `green_if_present` | `green_required`)
+//! remplace `require_ci_green`, toujours accepté et renvoyé (déprécié) ;
+//! `ci_guard_mode` est prioritaire si les deux sont envoyés.
 
 use axum::extract::{Path, State};
 use axum::Json;
 use serde::Deserialize;
 
 use application::use_cases::update_repo_settings::UpdateRepoSettingsUseCase;
-use domain::entities::merge_guard::MergeGuardRules;
+use domain::entities::merge_guard::CiGuardMode;
 
 use crate::errors::AppError;
 use crate::rest::auth_middleware::AuthUser;
@@ -22,7 +25,9 @@ use crate::state::SharedState;
 pub struct UpdateRepoSettingsBody {
     /// Autorise l'envoi du code/logs à un fournisseur LLM externe.
     pub allow_external_llm: Option<bool>,
-    /// Phase 43-D — La CI doit être verte pour merger.
+    /// Phase D1 — Mode de la protection CI (prioritaire sur `require_ci_green`).
+    pub ci_guard_mode: Option<CiGuardMode>,
+    /// Phase 43-D — **Déprécié** (Phase D1) : `true` = protection CI active.
     pub require_ci_green: Option<bool>,
     /// Phase 43-D — Le veto du Tribunal (`jutsu/swarm`) bloque le merge.
     pub swarm_veto_blocks: Option<bool>,
@@ -48,19 +53,18 @@ pub(crate) async fn update_repo_settings_handler(
     }
 
     // Phase 43-D — mise à jour partielle : les champs absents sont conservés.
+    // Phase D1 — règle de priorité dans le domaine (`MergeGuardRules::apply_patch`).
     let mut guards = repository.merge_guards;
-    if body.require_ci_green.is_some() || body.swarm_veto_blocks.is_some() {
-        guards = MergeGuardRules {
-            require_ci_green: body.require_ci_green.unwrap_or(guards.require_ci_green),
-            swarm_veto_blocks: body.swarm_veto_blocks.unwrap_or(guards.swarm_veto_blocks),
-        };
+    if body.ci_guard_mode.is_some() || body.require_ci_green.is_some() || body.swarm_veto_blocks.is_some() {
+        guards = guards.apply_patch(body.ci_guard_mode, body.require_ci_green, body.swarm_veto_blocks);
         uc.set_merge_guards(&actor, &repository.id, guards).await?;
     }
 
     Ok(Json(serde_json::json!({
         "repository_id": repository.id,
         "allow_external_llm": allow_external_llm,
-        "require_ci_green": guards.require_ci_green,
+        "ci_guard_mode": guards.ci_mode,
+        "require_ci_green": guards.require_ci_green(),
         "swarm_veto_blocks": guards.swarm_veto_blocks,
     })))
 }

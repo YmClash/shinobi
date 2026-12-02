@@ -1,15 +1,22 @@
 // ═══════════════════════════════════════════════════════════════
 // SHINOBI — Makimono Repo Settings API Client (Phase 42-pre-Fix)
 // PATCH /api/v1/repos/{owner}/{repo}/settings — Confidentialité IA
+// Phase D1 — Mode CI des Merge Guards + détection de jutsu.yml
 // ═══════════════════════════════════════════════════════════════
 
 import { getBaseUrl, buildRepoPrefix } from "./api";
 import { authHeaders } from "./auth";
 
+/** Phase D1 — Mode de la protection CI (miroir de `CiGuardMode`). */
+export type CiGuardMode = "off" | "green_if_present" | "green_required";
+
 export interface UpdateRepoSettingsRequest {
   /** Autorise l'envoi du code/logs à un fournisseur LLM externe. */
   allow_external_llm?: boolean;
-  /** Phase 43-D : bloque le merge si la CI est rouge ou en cours. */
+  /** Phase D1 : mode de la protection CI (prioritaire sur `require_ci_green`). */
+  ci_guard_mode?: CiGuardMode;
+  /** Phase 43-D : bloque le merge si la CI est rouge ou en cours.
+   *  @deprecated Phase D1 — utiliser `ci_guard_mode`. */
   require_ci_green?: boolean;
   /** Phase 43-D : bloque le merge si le Swarm (`jutsu/swarm`) a mis son veto. */
   swarm_veto_blocks?: boolean;
@@ -18,6 +25,8 @@ export interface UpdateRepoSettingsRequest {
 export interface RepoSettingsResponse {
   repository_id: string;
   allow_external_llm: boolean;
+  ci_guard_mode: CiGuardMode;
+  /** @deprecated Phase D1 — `ci_guard_mode !== "off"`. */
   require_ci_green: boolean;
   swarm_veto_blocks: boolean;
 }
@@ -39,4 +48,44 @@ export async function updateRepoSettings(
     );
   }
   return res.json();
+}
+
+/** Résultat de la détection du pipeline Jutsu natif. */
+export type JutsuConfigPresence = "present" | "absent" | "empty" | "unknown";
+
+/**
+ * Phase D1 — Le dépôt a-t-il un `jutsu.yml` à la racine de sa branche par défaut ?
+ *
+ * - `empty`   : dépôt sans branche (aucun commit) → aucun appel `/tree` (pas de 404) ;
+ * - `unknown` : erreur réseau / accès refusé → silencieux, pas d'avertissement.
+ *
+ * Ne lève jamais d'exception et n'écrit rien dans la console.
+ */
+export async function detectJutsuConfig(
+  owner: string,
+  repo: string,
+  defaultBranch: string
+): Promise<JutsuConfigPresence> {
+  const prefix = `${getBaseUrl()}${buildRepoPrefix(owner, repo)}`;
+  try {
+    const refsRes = await fetch(`${prefix}/refs`, { headers: authHeaders(), cache: "no-store" });
+    if (!refsRes.ok) return "unknown";
+    const refs: { branches?: { name: string }[] } = await refsRes.json();
+    const branches = refs.branches ?? [];
+    if (branches.length === 0) return "empty";
+    if (!branches.some((b) => b.name === defaultBranch)) return "empty";
+
+    const treeRes = await fetch(`${prefix}/tree/${encodeURIComponent(defaultBranch)}`, {
+      headers: authHeaders(),
+      cache: "no-store",
+    });
+    if (!treeRes.ok) return "unknown";
+    const tree: { kind?: string; entries?: { name: string; kind: string }[] } = await treeRes.json();
+    if (tree.kind !== "directory") return "unknown";
+    return (tree.entries ?? []).some((e) => e.kind === "file" && e.name === "jutsu.yml")
+      ? "present"
+      : "absent";
+  } catch {
+    return "unknown";
+  }
 }

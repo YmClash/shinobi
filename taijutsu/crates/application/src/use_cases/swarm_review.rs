@@ -458,6 +458,7 @@ impl SwarmReviewUseCase {
     /// Fichiers liés au diff (modules déclarés, imports, tests voisins) —
     /// Phase 43-D : évite qu'un juge conclue à l'absence de tests situés
     /// hors du diff. Les candidats inexistants sont ignorés silencieusement.
+    /// Phase D5 — lecture factorisée dans `related_context` (partagée avec l'Oracle).
     async fn read_related(
         &self,
         mr: &MergeRequest,
@@ -465,18 +466,14 @@ impl SwarmReviewUseCase {
         sources: &[SourceFile],
         diff_paths: &std::collections::HashSet<String>,
     ) -> Vec<SourceFile> {
-        let mut out = Vec::new();
-        for path in related_candidates(sources, diff_paths) {
-            if out.len() >= MAX_RELATED_FILES {
-                break;
-            }
-            match self.vcs.read_blob(&mr.repository_id, commit_sha, &path).await {
-                Ok(bytes) if bytes.len() <= MAX_FILE_BYTES_EXTERNAL * 4 && !bytes.contains(&0) => {
-                    out.push(SourceFile { path, content: String::from_utf8_lossy(&bytes).into_owned() });
-                }
-                _ => {} // absent, binaire ou énorme
-            }
-        }
+        let out = super::related_context::read_related_files(
+            self.vcs.as_ref(),
+            &mr.repository_id,
+            commit_sha,
+            sources,
+            diff_paths,
+        )
+        .await;
         if !out.is_empty() {
             tracing::debug!(
                 mr_id = %mr.id,

@@ -258,19 +258,26 @@ impl ManageCommitStatusesUseCase {
     }
 }
 
+/// Phase D1 — Garde de rôle partagé : collaborateur avec droit d'écriture
+/// (`owner` | `maintainer` | `contributor`), ni `viewer` ni anonyme.
+///
+/// Réutilisé par l'écriture de statuts (Phase 43-D) et par le déclenchement
+/// manuel de pipelines (Phase D1). `action` complète le message d'erreur.
+pub fn check_repo_write_role(role: Option<&str>, action: &str) -> Result<(), DomainError> {
+    match role {
+        Some("owner" | "maintainer" | "contributor") => Ok(()),
+        _ => Err(DomainError::Forbidden(format!(
+            "Seuls les collaborateurs du dépôt peuvent {action}"
+        ))),
+    }
+}
+
 /// Phase 43-D — Autorise une écriture de statut via l'API **publique**.
 ///
 /// - collaborateur avec droit d'écriture requis (pas `viewer`, pas anonyme) ;
 /// - espace `jutsu/*` interdit (réservé aux rapporteurs internes).
 pub fn check_public_status_write(role: Option<&str>, context: &str) -> Result<(), DomainError> {
-    match role {
-        Some("owner" | "maintainer" | "contributor") => {}
-        _ => {
-            return Err(DomainError::Forbidden(
-                "Seuls les collaborateurs du dépôt peuvent publier un statut de commit".to_string(),
-            ))
-        }
-    }
+    check_repo_write_role(role, "publier un statut de commit")?;
     if is_reserved_context(context) {
         return Err(DomainError::Forbidden(format!(
             "Le contexte `{context}` est réservé : l'espace `{RESERVED_STATUS_PREFIX}*` appartient aux rapporteurs internes de Shinobi"
@@ -282,6 +289,18 @@ pub fn check_public_status_write(role: Option<&str>, context: &str) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repo_write_role_shared_guard() {
+        // Phase D1 — même garde pour les statuts et le déclenchement manuel.
+        for role in ["owner", "maintainer", "contributor"] {
+            assert!(check_repo_write_role(Some(role), "déclencher un pipeline").is_ok());
+        }
+        for role in [Some("viewer"), None] {
+            let err = check_repo_write_role(role, "déclencher un pipeline").unwrap_err();
+            assert!(matches!(err, DomainError::Forbidden(ref m) if m.contains("déclencher un pipeline")));
+        }
+    }
 
     #[test]
     fn collaborators_can_publish_external_contexts() {

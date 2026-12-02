@@ -11,6 +11,9 @@ export type GuardKind = "ci" | "swarm";
 export type GuardState = "passing" | "pending" | "failing" | "absent" | "unavailable";
 
 export interface MergeGuardRules {
+  /** Phase D1 — mode de la protection CI. */
+  ci_mode?: "off" | "green_if_present" | "green_required";
+  /** @deprecated Phase D1 — `ci_mode !== "off"`. */
   require_ci_green: boolean;
   swarm_veto_blocks: boolean;
 }
@@ -42,7 +45,9 @@ export const GUARD_LABELS: Record<GuardKind, string> = {
 };
 
 export function hasActiveRules(report: MergeGuardReport | null | undefined): boolean {
-  return !!report && (report.rules.require_ci_green || report.rules.swarm_veto_blocks);
+  if (!report) return false;
+  const ciActive = report.rules.ci_mode ? report.rules.ci_mode !== "off" : report.rules.require_ci_green;
+  return ciActive || report.rules.swarm_veto_blocks;
 }
 
 export function isPendingReport(report: MergeGuardReport | null | undefined): boolean {

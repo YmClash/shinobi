@@ -11,7 +11,8 @@ use domain::entities::merge_request::MergeRequest;
 use domain::ports::vcs_engine::VcsEngine;
 
 /// Préfixe réservé aux branches shadow créées par le Kage Bunshin.
-pub const SHADOW_BRANCH_PREFIX: &str = "kage-bunshin/";
+/// Phase D1 — la source unique vit désormais dans le domaine (anti-boucle).
+pub use domain::entities::pipeline::SHADOW_BRANCH_PREFIX;
 
 /// Supprime la branche source de la MR si (et seulement si) c'est une
 /// branche shadow d'une MR intra-repo.

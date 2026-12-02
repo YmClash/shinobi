@@ -50,7 +50,8 @@ export function MergeGuardPanel({ report }: MergeGuardPanelProps) {
         {report.checks.map((c) => (
           <li key={c.kind} className={`mg-check mg-check-${c.state}${c.blocking ? " mg-check-blocking" : ""}`}>
             <span className={`mg-check-icon${c.state === "pending" ? " mg-spin" : ""}`} aria-hidden>
-              {STATE_ICON[c.state]}
+              {/* Phase D1 — CI obligatoire mais absente : icône d'interdiction. */}
+              {c.state === "absent" && c.blocking ? "🚫" : STATE_ICON[c.state]}
             </span>
             <span className="mg-check-kind">{GUARD_LABELS[c.kind]}</span>
             <span className="mg-check-reason">{c.reason}</span>

@@ -61,6 +61,7 @@ pub mod llm_privacy; // Phase 42 — Privacy Shield Global
 pub mod llm_json; // Phase 43 — Parseur JSON LLM (Swarm + Kage Bunshin)
 pub mod text_budget; // Phase 42 — troncature UTF-8 sûre + budget par provider
 pub mod swarm_prompts; // Phase 43 — Prompts, contexte et Markdown du Tribunal
+pub mod related_context; // Phase D5 — Fichiers liés partagés (Swarm + Oracle)
 pub mod swarm_review; // Phase 43 — Swarm : Tribunal de Revue Multi-Agents
 
 

@@ -71,6 +71,8 @@ pub struct PipelineResponse {
     pub finished_at: Option<String>,
     pub duration_ms: Option<i32>,
     pub creator_id: Option<Uuid>,
+    /// Phase D1 — branche déclenchante (sans `refs/heads/`), si connue.
+    pub ref_name: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -88,6 +90,7 @@ impl PipelineResponse {
             finished_at: p.finished_at.map(|t| t.to_rfc3339()),
             duration_ms: p.duration_ms,
             creator_id: p.creator_id,
+            ref_name: p.ref_name.clone(),
             created_at: p.created_at.to_rfc3339(),
             updated_at: p.updated_at.to_rfc3339(),
         }
@@ -106,7 +109,8 @@ pub struct PipelineDetailResponse {
 pub struct TriggerPipelineBody {
     /// SHA du commit a builder (obligatoire).
     pub commit_id: String,
-    /// Reference / branche source (optionnel, pour affichage).
+    /// Reference / branche source (optionnel). Phase D1 : persistée
+    /// (`pipelines.ref_name`, normalisée) et lue par la garde anti-boucle.
     pub ref_name: Option<String>,
 }
 
@@ -202,31 +206,44 @@ pub(crate) async fn trigger_pipeline_handler(
 
     let repository = state.resolve_repo.execute(&owner, &repo).await?;
 
+    // Phase D1 — même garde de rôle que l'écriture de statuts (Phase 43-D) :
+    // owner | maintainer | contributor (403 sinon). ⚠️ Changement de
+    // comportement : auparavant, tout utilisateur connecté pouvait déclencher.
+    let role = state.repo_repo.get_role(&auth.0.actor_id(), &repository.id).await?;
+    application::use_cases::manage_commit_statuses::check_repo_write_role(
+        role.as_deref(),
+        "déclencher un pipeline",
+    )?;
+
     tracing::info!(
         actor_id = %auth.0.actor_id(),
         repo = %repo,
         commit_id = %body.commit_id,
+        ref_name = ?body.ref_name,
         "🥷 Declenchement manuel de pipeline"
     );
 
     // Creer un pipeline queued pour que le frontend puisse tracker l'etat
+    // Phase D1 — `ref_name` normalisé à l'écriture (format canonique).
     let pipeline = Pipeline::new(
         repository.id,
         body.commit_id.clone(),
         TriggerEvent::Manual,
         None,
         Some(auth.0.actor_id()),
-    );
+    )
+    .with_ref_name(body.ref_name.as_deref());
     state.pipeline_repo.create(&pipeline).await?;
 
     // Publier sur Kafka pour que le JutsuConsumer lance l'exécution Docker.
     // Sans cela, le pipeline resterait stuck en "queued" indéfiniment.
     if let Some(publisher) = &state.event_publisher {
-        publisher.publish_pipeline_requested(
+        publisher.publish_pipeline_requested_with_ref(
             repository.id,
             &body.commit_id,
             "manual",
             Some(pipeline.id),
+            pipeline.ref_name.as_deref(),
         ).await?;
     }
 

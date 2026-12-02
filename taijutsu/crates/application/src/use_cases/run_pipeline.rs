@@ -100,6 +100,9 @@ impl RunPipelineUseCase {
     /// - `existing_pipeline_id` : si `Some`, reprend le pipeline déjà créé par le
     ///   trigger endpoint (évite le doublon « pipeline fantôme »). Si `None`,
     ///   crée un nouveau pipeline (cas du git push auto-trigger).
+    /// - `ref_name` : Phase D1 — branche déclenchante (normalisée à l'écriture),
+    ///   utilisée par la garde anti-boucle. Ignorée si le pipeline pré-créé
+    ///   porte déjà sa ref.
     ///
     /// # Errors
     /// - `DomainError::Duplicate` : un pipeline automatique existe déjà pour
@@ -114,8 +117,19 @@ impl RunPipelineUseCase {
         creator_id: Option<Uuid>,
         workspace_path: &PathBuf,
         existing_pipeline_id: Option<Uuid>,
+        ref_name: Option<&str>,
     ) -> Result<Pipeline, DomainError> {
-        let trigger = TriggerEvent::from_sql(trigger_event).unwrap_or(TriggerEvent::Manual);
+        let trigger = match TriggerEvent::from_sql(trigger_event) {
+            Some(t) => t,
+            None => {
+                // Phase D1 — repli historique conservé, mais jamais silencieux.
+                warn!(
+                    trigger_event = %trigger_event,
+                    "⚠️ Déclencheur inconnu — repli sur `manual`"
+                );
+                TriggerEvent::Manual
+            }
+        };
 
         // ── 1. Créer OU reprendre le Pipeline en BDD ────────────
         //
@@ -154,7 +168,8 @@ impl RunPipelineUseCase {
                 trigger,
                 Some(config.name.clone()),
                 creator_id,
-            );
+            )
+            .with_ref_name(ref_name);
             let pipeline = self.pipeline_repo.create(&pipeline).await?;
 
             info!(
@@ -166,6 +181,19 @@ impl RunPipelineUseCase {
             pipeline
         };
         let pipeline_id = pipeline_record.id;
+
+        // ── Phase D1 — Anti-boucle Kage Bunshin (garde 1 + garde 2) ──
+        // Un pipeline issu de Kage Bunshin ou tournant sur `kage-bunshin/*`
+        // ne déclenche jamais d'auto-heal : son échec reste un échec.
+        let heal_allowed = pipeline_record.auto_heal_allowed();
+        if !heal_allowed {
+            info!(
+                pipeline_id = %pipeline_id,
+                trigger = %pipeline_record.trigger_event,
+                ref_name = ?pipeline_record.ref_name,
+                "🛑 Auto-heal désactivé pour ce pipeline (anti-boucle Kage Bunshin)"
+            );
+        }
 
         // ── 2. Créer les PipelineStages en BDD (status: pending) ──
         let mut stage_records = Vec::new();
@@ -315,7 +343,11 @@ impl RunPipelineUseCase {
                             .await?;
                         completed_stages.insert(name.clone());
                         info!(stage = %name, duration_ms = stage_duration, "✅ Stage réussi");
-                    } else if stage_def.kage_bunshin && self.kage_bunshin_enabled && !pipeline_failed {
+                    } else if stage_def.kage_bunshin
+                        && self.kage_bunshin_enabled
+                        && !pipeline_failed
+                        && heal_allowed
+                    {
                         // ── Phase 41 — Kage Bunshin déclenché ──────────
                         // (Phase 42-pre-Fix : jamais si le pipeline a déjà
                         // échoué — Fail-Fast, le heal ne le sauverait pas.)
@@ -504,6 +536,30 @@ impl RunPipelineUseCase {
             .find_by_id(&pipeline_id)
             .await?
             .ok_or_else(|| DomainError::Internal("Pipeline just created but not found".to_string()))
+    }
+
+    /// Phase D1 — Abandonne un pipeline **pré-créé** qui ne peut pas s'exécuter
+    /// (`jutsu.yml` absent/invalide, checkout impossible…).
+    ///
+    /// Sans cela, un pipeline Kage Bunshin (dont le `pending` est publié dès
+    /// sa création) resterait `queued` et bloquerait la MR indéfiniment.
+    /// Finalise en `error` (commit status `error` + annonce) ; no-op si le
+    /// pipeline n'est plus `queued`.
+    pub async fn abort_precreated(&self, pipeline_id: &Uuid, reason: &str) {
+        match self.pipeline_repo.find_by_id(pipeline_id).await {
+            Ok(Some(p)) if p.status == PipelineStatus::Queued => {
+                warn!(pipeline_id = %pipeline_id, reason = %reason, "🛑 Pipeline pré-créé abandonné → error");
+                if let Err(e) = self
+                    .finalizer
+                    .complete(pipeline_id, PipelineStatus::Error, FinalizedBy::Runner)
+                    .await
+                {
+                    warn!(pipeline_id = %pipeline_id, error = %e, "⚠️ Abandon du pipeline pré-créé impossible");
+                }
+            }
+            Ok(_) => {}
+            Err(e) => warn!(pipeline_id = %pipeline_id, error = %e, "⚠️ Pipeline pré-créé illisible"),
+        }
     }
 }
 
@@ -695,7 +751,7 @@ mod orchestration_tests {
     }
 
     async fn run(h: &Harness, config: JutsuConfig) -> Pipeline {
-        h.uc.execute(Uuid::new_v4(), "f64e13775aab", "push", config, None, &PathBuf::from("."), None)
+        h.uc.execute(Uuid::new_v4(), "f64e13775aab", "push", config, None, &PathBuf::from("."), None, Some("main"))
             .await
             .unwrap()
     }
@@ -761,7 +817,7 @@ mod orchestration_tests {
 
         let pipeline = h
             .uc
-            .execute(repo_id, "f64e13775aab", "manual", e2e_config(true), None, &PathBuf::from("."), Some(pre.id))
+            .execute(repo_id, "f64e13775aab", "manual", e2e_config(true), None, &PathBuf::from("."), Some(pre.id), None)
             .await
             .unwrap();
 
@@ -771,5 +827,76 @@ mod orchestration_tests {
         let reports = h.reporter.reports.lock().unwrap();
         assert!(!reports.is_empty());
         assert!(reports.iter().all(|r| r.1 == "jutsu/E2E"), "{reports:?}");
+    }
+
+    // ── Phase D1 — anti-boucle Kage Bunshin ───────────────────────────
+
+    #[tokio::test]
+    async fn kage_bunshin_pipeline_failure_never_heals_guard_1() {
+        // Pipeline pré-créé par le KageBunshinConsumer sur le commit shadow.
+        let h = harness(&[("check-img", 101)]);
+        let repo_id = Uuid::new_v4();
+        let pre = Pipeline::new(repo_id, "5had0w".into(), TriggerEvent::KageBunshin, Some("E2E".into()), None)
+            .with_ref_name(Some("kage-bunshin/futon_check/1234abcd"));
+        let pre = h.repo.create(&pre).await.unwrap();
+
+        let pipeline = h
+            .uc
+            .execute(repo_id, "5had0w", "kage_bunshin", e2e_config(true), None, &PathBuf::from("."), Some(pre.id), None)
+            .await
+            .unwrap();
+
+        assert!(h.publisher.heals.lock().unwrap().is_empty(), "aucun nouveau heal");
+        assert_eq!(h.repo.stage_by_name("Futon_Check").status, PipelineStageStatus::Failure);
+        assert_eq!(pipeline.status, PipelineStatus::Failure);
+        assert_eq!(h.reporter.states().last().unwrap(), "failure", "la MR auto-fix reste bloquée");
+    }
+
+    #[tokio::test]
+    async fn push_on_shadow_branch_never_heals_guard_2() {
+        // Un humain pousse à la main sur une branche shadow : pipeline `push`
+        // normal, mais aucun auto-heal.
+        let h = harness(&[("check-img", 101)]);
+        let pipeline = h
+            .uc
+            .execute(
+                Uuid::new_v4(),
+                "f64e13775aab",
+                "push",
+                e2e_config(true),
+                None,
+                &PathBuf::from("."),
+                None,
+                Some("refs/heads/kage-bunshin/futon_check/1234abcd"),
+            )
+            .await
+            .unwrap();
+
+        assert!(h.publisher.heals.lock().unwrap().is_empty());
+        assert_eq!(pipeline.status, PipelineStatus::Failure);
+        assert_eq!(pipeline.ref_name.as_deref(), Some("kage-bunshin/futon_check/1234abcd"), "ref normalisée à l'écriture");
+    }
+
+    #[tokio::test]
+    async fn push_on_main_still_heals_non_regression() {
+        let h = harness(&[("check-img", 101)]);
+        let pipeline = run(&h, e2e_config(true)).await;
+        assert_eq!(*h.publisher.heals.lock().unwrap(), vec!["Futon_Check"]);
+        assert_eq!(pipeline.ref_name.as_deref(), Some("main"));
+    }
+
+    #[tokio::test]
+    async fn abort_precreated_finalizes_queued_pipeline_as_error() {
+        let h = harness(&[]);
+        let pre = Pipeline::new(Uuid::new_v4(), "5had0w".into(), TriggerEvent::KageBunshin, Some("E2E".into()), None);
+        let pre = h.repo.create(&pre).await.unwrap();
+
+        h.uc.abort_precreated(&pre.id, "jutsu.yml introuvable").await;
+        assert_eq!(h.repo.pipeline(&pre.id).status, PipelineStatus::Error);
+        assert_eq!(h.reporter.states(), vec!["error"]);
+
+        // Idempotent : un 2e appel ne refait rien.
+        h.uc.abort_precreated(&pre.id, "replay").await;
+        assert_eq!(h.reporter.states(), vec!["error"]);
     }
 }

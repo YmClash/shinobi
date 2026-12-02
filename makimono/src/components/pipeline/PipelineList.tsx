@@ -26,6 +26,8 @@ const TRIGGER_ICONS: Record<TriggerEvent, string> = {
   manual: "👆",
   mr_created: "⚔️",
   mr_merged: "🔀",
+  tag: "🏷️",
+  kage_bunshin: "🥷",
 };
 
 const TRIGGER_LABELS: Record<TriggerEvent, string> = {
@@ -33,6 +35,8 @@ const TRIGGER_LABELS: Record<TriggerEvent, string> = {
   manual: "manual",
   mr_created: "MR créé",
   mr_merged: "MR mergé",
+  tag: "tag",
+  kage_bunshin: "auto-fix",
 };
 
 // ── Props ────────────────────────────────────────────────────
@@ -128,6 +132,10 @@ function PipelineCard({
           </div>
           <div className="pl-card-meta">
             <span className="pl-commit-sha">{shortSha}</span>
+            {/* Phase D1 — branche déclenchante */}
+            {pipeline.ref_name && (
+              <span className="pl-commit-sha" title="Branche">🌿 {pipeline.ref_name}</span>
+            )}
             <span
               className="pl-trigger-badge"
               data-trigger={pipeline.trigger_event}

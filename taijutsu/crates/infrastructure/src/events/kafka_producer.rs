@@ -260,6 +260,19 @@ impl EventPublisher for KafkaEventPublisher {
         trigger_event: &str,
         pipeline_id: Option<Uuid>,
     ) -> Result<(), DomainError> {
+        self.publish_pipeline_requested_with_ref(repository_id, commit_id, trigger_event, pipeline_id, None)
+            .await
+    }
+
+    /// Phase D1 — publication avec la branche déclenchante (`ref_name`).
+    async fn publish_pipeline_requested_with_ref(
+        &self,
+        repository_id: Uuid,
+        commit_id: &str,
+        trigger_event: &str,
+        pipeline_id: Option<Uuid>,
+        ref_name: Option<&str>,
+    ) -> Result<(), DomainError> {
         let mut payload = serde_json::json!({
             "repository_id": repository_id.to_string(),
             "commit_id": commit_id,
@@ -269,6 +282,11 @@ impl EventPublisher for KafkaEventPublisher {
         // Phase 40-E-Fix : injecter pipeline_id si fourni (manual trigger)
         if let Some(pid) = pipeline_id {
             payload["pipeline_id"] = serde_json::Value::String(pid.to_string());
+        }
+
+        // Phase D1 — branche déclenchante (normalisée côté consommateur).
+        if let Some(r) = ref_name.filter(|r| !r.trim().is_empty()) {
+            payload["ref_name"] = serde_json::Value::String(r.to_string());
         }
 
         let payload_str = serde_json::to_string(&payload).map_err(|e| {

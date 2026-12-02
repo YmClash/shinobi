@@ -39,13 +39,13 @@ impl PipelineRepository for PostgresPipelineRepo {
             INSERT INTO pipelines (
                 id, repository_id, commit_id, trigger_event, status,
                 pipeline_name, started_at, finished_at, duration_ms,
-                creator_id, created_at, updated_at
+                creator_id, ref_name, created_at, updated_at
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
             )
             RETURNING id, repository_id, commit_id, trigger_event, status,
                       pipeline_name, started_at, finished_at, duration_ms,
-                      creator_id, created_at, updated_at
+                      creator_id, ref_name, created_at, updated_at
             "#,
         )
         .bind(pipeline.id)
@@ -58,6 +58,7 @@ impl PipelineRepository for PostgresPipelineRepo {
         .bind(pipeline.finished_at)
         .bind(pipeline.duration_ms)
         .bind(pipeline.creator_id)
+        .bind(&pipeline.ref_name)
         .bind(pipeline.created_at)
         .bind(pipeline.updated_at)
         .fetch_one(&self.pool)
@@ -132,7 +133,7 @@ impl PipelineRepository for PostgresPipelineRepo {
             r#"
             SELECT id, repository_id, commit_id, trigger_event, status,
                    pipeline_name, started_at, finished_at, duration_ms,
-                   creator_id, created_at, updated_at
+                   creator_id, ref_name, created_at, updated_at
             FROM pipelines
             WHERE id = $1
             "#,
@@ -154,7 +155,7 @@ impl PipelineRepository for PostgresPipelineRepo {
             r#"
             SELECT id, repository_id, commit_id, trigger_event, status,
                    pipeline_name, started_at, finished_at, duration_ms,
-                   creator_id, created_at, updated_at
+                   creator_id, ref_name, created_at, updated_at
             FROM pipelines
             WHERE repository_id = $1
             ORDER BY created_at DESC
@@ -540,6 +541,8 @@ struct PipelineRow {
     finished_at: Option<DateTime<Utc>>,
     duration_ms: Option<i32>,
     creator_id: Option<Uuid>,
+    /// Phase D1 — branche déclenchante.
+    ref_name: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -559,6 +562,7 @@ impl PipelineRow {
             finished_at: self.finished_at,
             duration_ms: self.duration_ms,
             creator_id: self.creator_id,
+            ref_name: self.ref_name,
             created_at: self.created_at,
             updated_at: self.updated_at,
         }

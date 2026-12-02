@@ -30,7 +30,10 @@ export type TriggerEvent =
   | "push"
   | "manual"
   | "mr_created"
-  | "mr_merged";
+  | "mr_merged"
+  | "tag"
+  /** Phase D1 — CI du commit de tête d'une MR auto-fix Kage Bunshin. */
+  | "kage_bunshin";
 
 export interface Pipeline {
   id: string;
@@ -43,6 +46,8 @@ export interface Pipeline {
   finished_at: string | null;
   duration_ms: number | null;
   creator_id: string | null;
+  /** Phase D1 — branche déclenchante (sans `refs/heads/`), null avant D1. */
+  ref_name?: string | null;
   created_at: string;
   updated_at: string;
 }

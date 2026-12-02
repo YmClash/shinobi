@@ -1253,13 +1253,15 @@ async fn sync_hook_process_single_ref(
         let vcs_jutsu = state.vcs_engine.clone();
         let repo_id_jutsu = repo_id;
         let commit_sha = content_id.as_str().to_string();
+        // Phase D1 — branche poussée, transmise pour la garde anti-boucle.
+        let ref_jutsu = branch_name.to_string();
 
         tokio::spawn(async move {
             match vcs_jutsu.read_blob(&repo_id_jutsu, &commit_sha, "jutsu.yml").await {
                 Ok(_) => {
                     // jutsu.yml detecte : declencher le pipeline CI/CD
                     if let Err(e) = publisher_jutsu
-                        .publish_pipeline_requested(repo_id_jutsu, &commit_sha, "push", None)
+                        .publish_pipeline_requested_with_ref(repo_id_jutsu, &commit_sha, "push", None, Some(&ref_jutsu))
                         .await
                     {
                         warn!(

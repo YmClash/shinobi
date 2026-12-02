@@ -57,6 +57,8 @@ use domain::ports::vcs_engine::VcsEngine;
 use domain::ports::repo_repository::RepoRepository;
 use domain::ports::event_publisher::EventPublisher;
 use domain::entities::pipeline::PipelineStageStatus;
+// Phase D1 — CI du commit shadow + anti-boucle.
+use domain::entities::pipeline::{Pipeline, PipelineStatus, TriggerEvent};
 
 /// Message reçu depuis Kafka pour déclencher un Kage Bunshin.
 #[derive(Debug, Clone)]
@@ -79,6 +81,9 @@ pub struct KageBunshinConsumer {
     cancel_token: CancellationToken,
     /// Phase 43 — publication de la demande de jugement Swarm (MR auto-fix).
     swarm_publisher: Option<Arc<dyn EventPublisher>>,
+    /// Phase D1 — publication de la demande de pipeline sur le commit shadow
+    /// (CI de la MR auto-fix, indépendante de l'activation du Swarm).
+    pipeline_publisher: Option<Arc<dyn EventPublisher>>,
 }
 
 impl KageBunshinConsumer {
@@ -124,7 +129,15 @@ impl KageBunshinConsumer {
             consumer,
             cancel_token,
             swarm_publisher: None,
+            pipeline_publisher: None,
         })
+    }
+
+    /// Phase D1 — Publisher utilisé pour lancer la CI sur le commit de tête
+    /// de la branche shadow (statut `jutsu/<pipeline>` sur la tête de la MR).
+    pub fn with_pipeline_publisher(mut self, publisher: Option<Arc<dyn EventPublisher>>) -> Self {
+        self.pipeline_publisher = publisher;
+        self
     }
 
     /// Phase 43 (Q4) — « Les clones passent devant le Tribunal » : chaque MR
@@ -166,6 +179,7 @@ impl KageBunshinConsumer {
             let notification_repo = notification_repo.clone();
             let workspace_root = workspace_root.clone();
             let swarm_publisher = self.swarm_publisher.clone();
+            let pipeline_publisher = self.pipeline_publisher.clone();
 
             tokio::spawn(async move {
                 loop {
@@ -195,6 +209,7 @@ impl KageBunshinConsumer {
                         &*notification_repo,
                         &workspace_root,
                         &swarm_publisher,
+                        &pipeline_publisher,
                     )
                     .await;
                 }
@@ -308,6 +323,7 @@ impl KageBunshinConsumer {
         notification_repo: &dyn NotificationRepository,
         workspace_root: &PathBuf,
         swarm_publisher: &Option<Arc<dyn EventPublisher>>,
+        pipeline_publisher: &Option<Arc<dyn EventPublisher>>,
     ) {
         info!(
             worker_id,
@@ -315,6 +331,24 @@ impl KageBunshinConsumer {
             stage = %request.stage_name,
             "🥷 KageBunshin Worker — traitement heal"
         );
+
+        // ── Phase D1 — Anti-boucle, garde de défense en profondeur ──
+        // Le runner refuse déjà l'auto-heal (garde 1 + 2) ; on revérifie ici
+        // au cas où une demande arriverait par un autre chemin (replay, outil).
+        if let Ok(Some(parent)) = pipeline_repo.find_by_id(&request.pipeline_id).await {
+            if !parent.auto_heal_allowed() {
+                warn!(
+                    pipeline_id = %request.pipeline_id,
+                    trigger = %parent.trigger_event,
+                    ref_name = ?parent.ref_name,
+                    "🛑 Auto-heal refusé (anti-boucle Kage Bunshin)"
+                );
+                if matches!(finalizer.claim_heal(&request.stage_id).await, Ok(true)) {
+                    Self::abandon_heal(finalizer, request, "auto-heal refusé (anti-boucle Kage Bunshin)").await;
+                }
+                return;
+            }
+        }
 
         // ── Phase 42-pre-Fix — Garde d'idempotence (claim atomique) ──
         match finalizer.claim_heal(&request.stage_id).await {
@@ -456,10 +490,24 @@ impl KageBunshinConsumer {
                                 sha = %sha,
                                 "🌿 Branche shadow publiée dans le dépôt"
                             );
+                            // Phase D1 — CI du commit shadow AVANT la MR : le
+                            // statut `pending` existe dès l'ouverture de la MR
+                            // (pas de fenêtre « mergeable » en green_if_present).
+                            Self::trigger_shadow_pipeline(
+                                request,
+                                &shadow_branch,
+                                &sha,
+                                pipeline_repo,
+                                finalizer,
+                                pipeline_publisher,
+                            )
+                            .await;
                             // Phase 41-A4 : Créer la MR auto (Vegapunk Tweak #11)
+                            // Phase D1 — cible = branche par défaut du dépôt.
                             match Self::create_heal_mr(
                                 request,
                                 &shadow_branch,
+                                &repository.default_branch,
                                 &diagnosis,
                                 mr_repo,
                                 actor_repo,
@@ -580,6 +628,98 @@ impl KageBunshinConsumer {
     }
 
     // ── Phase 42-pre-Fix : résolution unifiée du heal ────────────────────
+
+    /// Phase D1 — Lance la CI sur le commit de tête de la branche shadow.
+    ///
+    /// - Pipeline pré-créé `trigger = kage_bunshin`, `ref_name = kage-bunshin/…`
+    ///   → son échec ne relancera **jamais** d'auto-heal (anti-boucle).
+    /// - Nom = celui du pipeline parent : le contexte `jutsu/<nom>` du `pending`
+    ///   publié ici est exactement celui que le runner mettra à jour
+    ///   (`set_pipeline_name` ne remplace pas un nom existant).
+    /// - `pending` publié **avant** la création de la MR (pas de fenêtre où la
+    ///   MR paraîtrait mergeable en mode `green_if_present`).
+    /// - Retry du consumer : l'index unique `(repo, commit, trigger)` renvoie
+    ///   `Duplicate` → déjà déclenché, on n'insiste pas (partition saine).
+    /// - Non fatal : la MR est créée même si la CI n'a pas pu être lancée
+    ///   (en `green_required`, l'absence de statut bloquera alors le merge).
+    async fn trigger_shadow_pipeline(
+        request: &KageBunshinRequest,
+        shadow_branch: &str,
+        sha: &str,
+        pipeline_repo: &dyn PipelineRepository,
+        finalizer: &FinalizePipelineUseCase,
+        publisher: &Option<Arc<dyn EventPublisher>>,
+    ) {
+        let Some(publisher) = publisher else {
+            warn!(branch = %shadow_branch, "⚠️ Pas de publisher Kafka — CI du commit shadow non déclenchée");
+            return;
+        };
+
+        let parent_name = match pipeline_repo.find_by_id(&request.pipeline_id).await {
+            Ok(Some(p)) => p.pipeline_name,
+            _ => None,
+        };
+
+        let pipeline = Pipeline::new(
+            request.repository_id,
+            sha.to_string(),
+            TriggerEvent::KageBunshin,
+            parent_name,
+            None,
+        )
+        .with_ref_name(Some(shadow_branch));
+
+        let pipeline = match pipeline_repo.create(&pipeline).await {
+            Ok(p) => p,
+            Err(domain::errors::DomainError::Duplicate(msg)) => {
+                info!(sha = %sha, reason = %msg, "⏭️ CI du commit shadow déjà déclenchée (retry) — ignoré");
+                return;
+            }
+            Err(e) => {
+                warn!(sha = %sha, error = %e, "⚠️ Pipeline du commit shadow non créé (non fatal)");
+                return;
+            }
+        };
+
+        // `pending` immédiat, seulement si le contexte est déjà définitif.
+        if pipeline.pipeline_name.is_some() {
+            finalizer
+                .report_commit_status(
+                    &pipeline,
+                    "pending",
+                    "🥷 CI du correctif Kage Bunshin en file d'attente".to_string(),
+                )
+                .await;
+        }
+
+        match publisher
+            .publish_pipeline_requested_with_ref(
+                request.repository_id,
+                sha,
+                TriggerEvent::KageBunshin.as_sql_str(),
+                Some(pipeline.id),
+                pipeline.ref_name.as_deref(),
+            )
+            .await
+        {
+            Ok(()) => info!(
+                pipeline_id = %pipeline.id,
+                sha = %sha,
+                branch = %shadow_branch,
+                "🥷🧪 CI du commit shadow déclenchée (trigger kage_bunshin)"
+            ),
+            Err(e) => {
+                // Ne jamais laisser un `pending` orphelin bloquer la MR.
+                warn!(pipeline_id = %pipeline.id, error = %e, "⚠️ Publication Kafka échouée — pipeline shadow → error");
+                if let Err(e) = finalizer
+                    .complete(&pipeline.id, PipelineStatus::Error, FinalizedBy::KageBunshin)
+                    .await
+                {
+                    warn!(pipeline_id = %pipeline.id, error = %e, "⚠️ Finalisation du pipeline shadow impossible");
+                }
+            }
+        }
+    }
 
     /// Heal abandonné/échoué → stage `failure` + finalisation du pipeline.
     ///
@@ -803,6 +943,7 @@ impl KageBunshinConsumer {
     async fn create_heal_mr(
         request: &KageBunshinRequest,
         shadow_branch: &str,
+        default_branch: &str,
         diagnosis: &str,
         mr_repo: &dyn MrRepository,
         actor_repo: &dyn ActorRepository,
@@ -834,9 +975,14 @@ impl KageBunshinConsumer {
         ));
 
         // Branche source = shadow_branch (créée par le heal)
-        // Branche cible = main (ou la branche par défaut)
+        // Branche cible = branche par défaut du dépôt (Phase D1 — n'est plus
+        // codée en dur à "main" ; repli "main" si la valeur est vide).
         let source_branch = shadow_branch.to_string();
-        let target_branch = "main".to_string();
+        let target_branch = if default_branch.trim().is_empty() {
+            "main".to_string()
+        } else {
+            default_branch.to_string()
+        };
 
         // 3. Numéro atomique
         let number = mr_repo.next_number(&request.repository_id).await?;

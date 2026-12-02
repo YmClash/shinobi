@@ -89,7 +89,7 @@ impl UpdateRepoSettingsUseCase {
         info!(
             actor_id = %actor_id,
             repository_id = %repository_id,
-            require_ci_green = rules.require_ci_green,
+            ci_mode = rules.ci_mode.as_sql_str(),
             swarm_veto_blocks = rules.swarm_veto_blocks,
             "🛡️ Merge Guards mis à jour"
         );
@@ -171,7 +171,10 @@ mod tests {
 
     // ── Phase 43-D — Merge Guards ──
 
-    const RULES: MergeGuardRules = MergeGuardRules { require_ci_green: true, swarm_veto_blocks: true };
+    const RULES: MergeGuardRules = MergeGuardRules {
+        ci_mode: domain::entities::merge_guard::CiGuardMode::GreenRequired,
+        swarm_veto_blocks: true,
+    };
 
     #[tokio::test]
     async fn owner_can_set_merge_guards() {

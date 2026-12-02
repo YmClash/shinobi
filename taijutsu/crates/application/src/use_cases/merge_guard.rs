@@ -158,7 +158,10 @@ mod tests {
     }
 
     const SHA: &str = "deadbeef";
-    const BOTH: MergeGuardRules = MergeGuardRules { require_ci_green: true, swarm_veto_blocks: true };
+    const BOTH: MergeGuardRules = MergeGuardRules {
+        ci_mode: domain::entities::merge_guard::CiGuardMode::GreenIfPresent,
+        swarm_veto_blocks: true,
+    };
 
     fn branch(name: &str) -> RefInfo {
         RefInfo { name: name.into(), target: SHA.into(), kind: RefKind::Branch }

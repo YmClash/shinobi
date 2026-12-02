@@ -1212,7 +1212,9 @@ async fn main() -> anyhow::Result<()> {
                 Ok(consumer) => {
                     // Phase 43 (Q4) — les MR auto-fix passent devant le Tribunal.
                     let consumer = consumer
-                        .with_swarm_publisher(if swarm_active { event_publisher.clone() } else { None });
+                        .with_swarm_publisher(if swarm_active { event_publisher.clone() } else { None })
+                        // Phase D1 — CI du commit shadow (MR auto-fix protégée par les Merge Guards).
+                        .with_pipeline_publisher(event_publisher.clone());
                     let workspace_root = std::path::PathBuf::from(&config.vcs_workspace_root);
                     let worker_count = config.kage_bunshin_worker_count;
                     let vcs_for_kb: Arc<dyn domain::ports::vcs_engine::VcsEngine> = vcs.clone();
