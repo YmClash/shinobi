@@ -69,6 +69,9 @@ services:
     # après un verrou repo.lock orphelin, sans que personne ne le voie).
     # ⚠️ Ne jamais lancer `ipfs` en root via `docker exec` : les fichiers
     # créés en root (uid 0) bloquent le démon (uid 1000) au démarrage.
+    # Phase D2-ops — prévention : le conteneur tourne toujours en uid 1000
+    # (utilisateur `ipfs` de l'image) ; un `docker exec` hérite aussi de cet uid.
+    user: "1000:100"
     restart: unless-stopped
     ports:
       - "4001:4001" # Swarm P2P
