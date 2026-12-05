@@ -52,6 +52,8 @@ impl OperationRepository for MockOperationRepo {
 
 struct MockVcsEngine {
     changed_files: Vec<String>,
+    /// Phase D5 — blobs lisibles par `read_blob` (fichiers liés) ; absent → erreur.
+    blobs: std::collections::HashMap<String, Vec<u8>>,
 }
 
 #[async_trait]
@@ -77,8 +79,11 @@ impl VcsEngine for MockVcsEngine {
     async fn list_tree(&self, _repo_id: &Uuid, _revision: &str, _path: &str) -> Result<Vec<domain::ports::vcs_engine::TreeEntry>, DomainError> {
         Ok(vec![])
     }
-    async fn read_blob(&self, _repo_id: &Uuid, _revision: &str, _path: &str) -> Result<Vec<u8>, DomainError> {
-        Ok(vec![])
+    async fn read_blob(&self, _repo_id: &Uuid, _revision: &str, path: &str) -> Result<Vec<u8>, DomainError> {
+        self.blobs
+            .get(path)
+            .cloned()
+            .ok_or_else(|| DomainError::Internal(format!("blob absent : {path}")))
     }
     async fn list_refs(&self, _repo_id: &Uuid) -> Result<Vec<domain::ports::vcs_engine::RefInfo>, DomainError> {
         Ok(vec![])
@@ -304,6 +309,7 @@ async fn test_review_nominal() {
         }),
         Arc::new(MockVcsEngine {
             changed_files: vec!["src/main.rs".to_string()],
+            blobs: Default::default(),
         }),
         Arc::new(MockLlmService {
             response: "Code de bonne qualité.\n\n## ✅ Points forts\nBien structuré.\n\n<score>0.85</score>".to_string(),
@@ -346,6 +352,7 @@ async fn test_review_root_operation_proceeds() {
         }),
         Arc::new(MockVcsEngine {
             changed_files: vec![], // diff vide — normal pour une racine
+            blobs: Default::default(),
         }),
         Arc::new(MockLlmService {
             response: "Code initial bien structuré.".to_string(),
@@ -372,6 +379,7 @@ async fn test_review_skip_not_found() {
         Arc::new(MockOperationRepo { operation: None }),
         Arc::new(MockVcsEngine {
             changed_files: vec![],
+            blobs: Default::default(),
         }),
         Arc::new(MockLlmService {
             response: "nope".to_string(),
@@ -405,6 +413,7 @@ async fn test_review_idempotent_deletes_previous() {
         }),
         Arc::new(MockVcsEngine {
             changed_files: vec!["src/lib.rs".to_string()],
+            blobs: Default::default(),
         }),
         Arc::new(MockLlmService {
             response: "Review idempotente.".to_string(),
@@ -438,7 +447,7 @@ fn privacy_uc(
 ) -> ReviewOperationUseCase {
     ReviewOperationUseCase::new(
         Arc::new(MockOperationRepo { operation: Some(op) }),
-        Arc::new(MockVcsEngine { changed_files: vec!["src/main.rs".to_string()] }),
+        Arc::new(MockVcsEngine { changed_files: vec!["src/main.rs".to_string()], blobs: Default::default() }),
         as_dyn(routed),
         review_repo,
         Arc::new(MockContentStore { blob: Some(make_ipfs_blob()) }),
@@ -542,6 +551,7 @@ async fn test_build_prompt_includes_files() {
         "Test commit",
         &["src/main.rs".to_string()],
         &[],
+        &[],
         crate::use_cases::text_budget::MAX_FILE_BYTES_LOCAL,
     );
     assert!(prompt.contains("Test commit"));
@@ -559,11 +569,11 @@ async fn test_build_prompt_remote_budget_keeps_tests_module() {
     assert!(content.len() > 18_000);
     let files = [super::ResolvedSourceFile { path: "src/calc.rs".into(), content }];
 
-    let remote = super::build_prompt("c", &[], &files, max_file_bytes_for("gemini"));
+    let remote = super::build_prompt("c", &[], &files, &[], max_file_bytes_for("gemini"));
     assert!(remote.contains("#[cfg(test)]"));
     assert!(!remote.contains("[tronqué"));
 
-    let local = super::build_prompt("c", &[], &files, max_file_bytes_for("ollama"));
+    let local = super::build_prompt("c", &[], &files, &[], max_file_bytes_for("ollama"));
     assert!(!local.contains("#[cfg(test)]"));
     assert!(local.contains("[tronqué"));
 }
@@ -573,7 +583,7 @@ async fn test_build_prompt_remote_budget_keeps_tests_module() {
 async fn test_build_prompt_does_not_panic_on_utf8_boundary() {
     let content = format!("{}🥷{}", "a".repeat(11_998), "b".repeat(100));
     let files = [super::ResolvedSourceFile { path: "src/lib.rs".into(), content }];
-    let prompt = super::build_prompt("c", &[], &files, 12_000);
+    let prompt = super::build_prompt("c", &[], &files, &[], 12_000);
     assert!(prompt.contains("[tronqué"));
 }
 
@@ -611,4 +621,90 @@ async fn test_clean_score_tags() {
     // Contenu sans score — retourne l'original.
     let no_score = "Review sans score";
     assert_eq!(super::clean_score_tags(no_score), no_score);
+}
+
+// ── Phase D5 — Contexte enrichi (fichiers liés) ──────────────────────
+
+/// LLM qui capture le prompt reçu.
+struct CapturingLlm {
+    prompt: std::sync::Mutex<String>,
+}
+
+#[async_trait]
+impl LlmService for CapturingLlm {
+    async fn generate(&self, prompt: &str, _system: &str) -> Result<LlmResponse, DomainError> {
+        *self.prompt.lock().unwrap() = prompt.to_string();
+        Ok(LlmResponse { content: "OK\n<score>0.9</score>".into(), model: "mock-model".into(), duration_ms: 1 })
+    }
+    async fn generate_stream(
+        &self,
+        _prompt: &str,
+        _system: &str,
+    ) -> Result<tokio::sync::mpsc::Receiver<domain::ports::llm_service::LlmStreamChunk>, DomainError> {
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        Ok(rx)
+    }
+    fn model_name(&self) -> &str {
+        "mock-model"
+    }
+    fn provider(&self) -> &str {
+        "ollama"
+    }
+}
+
+fn ipfs_blob_main_with_mod_calc() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!([{
+        "path": "src/main.rs",
+        "content_b64": "bW9kIGNhbGM7CmZuIG1haW4oKSB7fQo=", // "mod calc;\nfn main() {}\n"
+        "size": 24
+    }]))
+    .unwrap()
+}
+
+/// Cas réel de la MR #9 : seul `src/main.rs` est modifié (`mod calc;`), les
+/// tests vivent dans `src/calc.rs` → l'Oracle doit recevoir `calc.rs` en
+/// fichier lié et la règle « jamais d'absence non vérifiée ».
+#[tokio::test]
+async fn test_oracle_receives_related_files_mr9_case() {
+    let op = make_operation(true, true);
+    let op_id = op.id;
+    let llm = Arc::new(CapturingLlm { prompt: std::sync::Mutex::new(String::new()) });
+
+    let mut blobs = std::collections::HashMap::new();
+    blobs.insert(
+        "src/calc.rs".to_string(),
+        b"pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[cfg(test)]\nmod tests { #[test] fn t() {} }\n".to_vec(),
+    );
+
+    let uc = ReviewOperationUseCase::new(
+        Arc::new(MockOperationRepo { operation: Some(op) }),
+        Arc::new(MockVcsEngine { changed_files: vec!["src/main.rs".to_string()], blobs }),
+        llm.clone(),
+        Arc::new(MockReviewRepo { saved: Mutex::new(vec![]), deleted_count: 0 }),
+        Arc::new(MockContentStore { blob: Some(ipfs_blob_main_with_mod_calc()) }),
+        MockRepoRepo::with_policy(false),
+        None,
+    );
+
+    let result = uc.execute(op_id).await.unwrap();
+    assert!(matches!(result, ReviewOutcome::Reviewed { .. }), "{result:?}");
+
+    let prompt = llm.prompt.lock().unwrap().clone();
+    assert!(prompt.contains("## Fichiers liés"), "section des fichiers liés absente");
+    assert!(prompt.contains("### `src/calc.rs`"));
+    assert!(prompt.contains("#[cfg(test)]"), "les tests de calc.rs sont visibles");
+    assert!(prompt.contains(super::ORACLE_SCOPE_NOTICE));
+    assert!(super::ORACLE_SCOPE_NOTICE.contains("N'affirme jamais l'absence"));
+}
+
+#[tokio::test]
+async fn test_oracle_without_related_files_has_no_related_section() {
+    let files = [super::ResolvedSourceFile { path: "src/main.rs".into(), content: "fn main() {}".into() }];
+    let prompt = super::build_prompt("c", &["src/main.rs".to_string()], &files, &[], 12_000);
+    assert!(!prompt.contains("## Fichiers liés"));
+
+    let related = [super::ResolvedSourceFile { path: "src/calc.rs".into(), content: "pub fn f() {}".into() }];
+    let prompt = super::build_prompt("c", &["src/main.rs".to_string()], &files, &related, 12_000);
+    let rel = prompt.find("## Fichiers liés").expect("section liée");
+    assert!(prompt.find("### `src/main.rs`").unwrap() < rel, "les fichiers modifiés passent avant");
 }

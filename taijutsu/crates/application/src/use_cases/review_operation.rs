@@ -10,6 +10,8 @@
 //! 2. Récupération de l'opération (OperationRepository)
 //! 3. Récupération du diff VCS (VcsEngine)
 //! 4. Récupération du code source depuis IPFS (ContentStore)
+//! 4b. Phase D5 — fichiers liés au commit (modules déclarés, imports, tests
+//!     voisins) lus via `VcsEngine`, comme pour le Swarm (anti faux positifs)
 //! 5. Construction du prompt (system + user)
 //! 6. Appel au LLM (Ollama via LlmService)
 //! 7. Idempotence : delete_by_operation (ReviewRepository)
@@ -32,6 +34,7 @@ use domain::ports::review_repository::{OperationReview, ReviewRepository};
 use domain::ports::vcs_engine::VcsEngine;
 
 use super::llm_privacy::{select_llm, LlmChoice};
+use super::related_context::read_related_files;
 use super::text_budget::{budget_file_content, max_file_bytes_for};
 use super::resolve_ipfs::resolve_ipfs_files;
 
@@ -215,12 +218,34 @@ impl ReviewOperationUseCase {
             None => Vec::new(),
         };
 
+        // 3b. Phase D5 — Fichiers liés (contexte uniquement), lus à la révision
+        //     du commit. Même heuristique et mêmes plafonds que le Swarm. Le
+        //     Privacy Shield a déjà tranché : ces fichiers vont au même LLM.
+        let mut already_provided: std::collections::HashSet<String> = changed_files.iter().cloned().collect();
+        already_provided.extend(source_files.iter().map(|f| f.path.clone()));
+        let related_files = read_related_files(
+            self.vcs.as_ref(),
+            &repo_id,
+            content_id.as_str(),
+            &source_files,
+            &already_provided,
+        )
+        .await;
+        if !related_files.is_empty() {
+            info!(
+                operation_id = %operation_id,
+                related = ?related_files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+                "🔗 Oracle — fichiers liés joints au contexte"
+            );
+        }
+
         // 4. Construire le prompt.
         //    Budget par fichier selon le provider choisi (local 12k / distant 64k).
         let prompt = build_prompt(
             &operation.description,
             &changed_files,
             &source_files,
+            &related_files,
             max_file_bytes_for(llm.provider()),
         );
 
@@ -314,10 +339,8 @@ impl ReviewOperationUseCase {
 // ── Types internes ────────────────────────────────────────────────────
 
 /// Fichier source résolu depuis IPFS pour le prompt LLM.
-struct ResolvedSourceFile {
-    path: String,
-    content: String,
-}
+/// Phase D5 — même type que les fichiers du Swarm (heuristique des fichiers liés).
+type ResolvedSourceFile = super::swarm_prompts::SourceFile;
 
 // ── Prompts ───────────────────────────────────────────────────────────
 
@@ -348,15 +371,23 @@ où X.XX est un nombre entre 0.00 et 1.00 représentant la qualité globale du c
   - 0.00-0.29 : Code dangereux, refactoring urgent requis"#;
 
 /// Phase 42 — rappel de périmètre ajouté au prompt Oracle.
-pub(crate) const ORACLE_SCOPE_NOTICE: &str = "Seuls les fichiers modifiés par ce commit sont fournis. \
-Ne conclus pas à l'absence de tests, de gestion d'erreurs ou de modules qui pourraient se trouver \
-dans des fichiers non fournis ; limite ta critique au code visible.\n";
+/// Phase D5 — aligné sur `SWARM_SCOPE_NOTICE` : l'Oracle reçoit aussi des
+/// fichiers liés et ne doit jamais affirmer une absence qu'il n'a pas vérifiée.
+pub(crate) const ORACLE_SCOPE_NOTICE: &str = "Périmètre : tu reçois les fichiers modifiés par ce commit et, s'ils existent, \
+quelques fichiers liés (modules déclarés, imports, fichiers de tests voisins) fournis pour le contexte uniquement. \
+Le reste du dépôt ne t'est PAS visible.\n\
+- N'affirme jamais l'absence de tests, de gestion d'erreurs ou d'un module : si tu ne le vois pas dans les fichiers fournis, \
+formule-le comme une vérification à faire (« vérifier que … est couvert »).\n\
+- Une absence que tu n'as pas pu vérifier ne justifie aucune baisse de score.\n\
+- Ne critique pas les fichiers liés : ils ne sont pas modifiés par ce commit.\n";
 
 /// Construit le prompt utilisateur à partir du contexte de l'opération.
+/// Phase D5 — `related_files` : fichiers liés (contexte uniquement).
 fn build_prompt(
     description: &str,
     changed_files: &[String],
     source_files: &[ResolvedSourceFile],
+    related_files: &[ResolvedSourceFile],
     max_file_bytes: usize,
 ) -> String {
     let mut prompt = String::with_capacity(4096);
@@ -385,6 +416,17 @@ fn build_prompt(
             // Troncature UTF-8 sûre (l'ancien `&content[..3000]` pouvait paniquer).
             let truncated = budget_file_content(&file.content, max_file_bytes);
 
+            prompt.push_str(&format!("### `{}`\n", file.path));
+            prompt.push_str(&format!("```{}\n{}\n```\n\n", lang, truncated));
+        }
+    }
+
+    // Phase D5 — Fichiers liés (contexte uniquement, non modifiés).
+    if !related_files.is_empty() {
+        prompt.push_str("## Fichiers liés (contexte uniquement — NON modifiés par ce commit)\n\n");
+        for file in related_files {
+            let lang = detect_language(&file.path).unwrap_or("text");
+            let truncated = budget_file_content(&file.content, max_file_bytes);
             prompt.push_str(&format!("### `{}`\n", file.path));
             prompt.push_str(&format!("```{}\n{}\n```\n\n", lang, truncated));
         }

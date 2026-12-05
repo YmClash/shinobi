@@ -52,8 +52,8 @@ use super::llm_json::parse_llm_json;
 use super::llm_privacy::{select_llm, LlmChoice, LOCAL_PROVIDER};
 use super::parse_jutsu_config::ParseJutsuConfigUseCase;
 use super::swarm_prompts::{
-    build_context, diff_paths, mark_out_of_scope, related_candidates, render_review_markdown,
-    reviewable_files, system_prompt, MrContextMeta, ReviewFooter, SourceFile, MAX_RELATED_FILES,
+    build_context, diff_paths, mark_out_of_scope, render_review_markdown, reviewable_files,
+    system_prompt, MrContextMeta, ReviewFooter, SourceFile,
 };
 use super::text_budget::MAX_FILE_BYTES_EXTERNAL;
 
