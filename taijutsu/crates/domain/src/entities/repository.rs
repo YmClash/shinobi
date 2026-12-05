@@ -126,6 +126,12 @@ pub struct Repository {
     /// Désactivées par défaut, modifiables par l'owner uniquement.
     #[serde(default)]
     pub merge_guards: MergeGuardRules,
+
+    // ── Phase D2 — Protection de branche au push 🔒 ─────────────────────────
+
+    /// Branches protégées contre le push direct (owner-only, défaut : aucune).
+    #[serde(default)]
+    pub branch_protection: crate::entities::branch_protection::BranchProtectionRules,
 }
 
 impl Repository {
@@ -150,6 +156,7 @@ impl Repository {
             forked_from_id: None,
             allow_external_llm: false,
             merge_guards: MergeGuardRules::default(),
+            branch_protection: Default::default(),
         }
     }
 

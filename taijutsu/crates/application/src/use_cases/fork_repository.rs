@@ -163,6 +163,7 @@ impl ForkRepositoryUseCase {
             allow_external_llm: false, // Privacy by Design : opt-in à refaire sur le fork
             // Phase 43-D — les protections appartiennent à l'owner du fork
             merge_guards: Default::default(),
+            branch_protection: Default::default(), // Phase D2
         };
 
         // ── Étape 7 : Persister en base ─────────────────────────────

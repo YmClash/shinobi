@@ -113,4 +113,16 @@ pub trait RepoRepository: Send + Sync {
     ) -> Result<bool, DomainError> {
         Err(DomainError::Internal("update_merge_guards non implémenté".into()))
     }
+
+    // ── Phase D2 — Protection de branche au push 🔒 ──
+
+    /// Met à jour les branches protégées du dépôt.
+    /// Retourne `true` si le dépôt existe. Défaut : non supporté (mocks).
+    async fn update_branch_protection(
+        &self,
+        _repo_id: &Uuid,
+        _rules: &crate::entities::branch_protection::BranchProtectionRules,
+    ) -> Result<bool, DomainError> {
+        Err(DomainError::Internal("update_branch_protection non implémenté".into()))
+    }
 }

@@ -255,6 +255,7 @@ mod tests {
             forked_from_id: None,
             allow_external_llm: false,
             merge_guards: Default::default(),
+            branch_protection: Default::default(), // Phase D2
         }
     }
 
