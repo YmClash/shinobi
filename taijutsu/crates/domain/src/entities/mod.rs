@@ -19,3 +19,4 @@ pub mod kage_bunshin;
 pub mod swarm;
 pub mod merge_guard;
 pub mod branch_protection; // Phase D2 — Protection de branche au push
+pub mod repo_audit; // Phase D2 — Journal d'audit générique par dépôt

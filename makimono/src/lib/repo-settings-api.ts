@@ -20,6 +20,10 @@ export interface UpdateRepoSettingsRequest {
   require_ci_green?: boolean;
   /** Phase 43-D : bloque le merge si le Swarm (`jutsu/swarm`) a mis son veto. */
   swarm_veto_blocks?: boolean;
+  /** Phase D2 : motifs de branches protégées (remplace la liste entière). */
+  protected_branches?: string[];
+  /** Phase D2 : l'owner peut pousser directement (contournement tracé). */
+  protected_owner_can_push?: boolean;
 }
 
 export interface RepoSettingsResponse {
@@ -29,6 +33,8 @@ export interface RepoSettingsResponse {
   /** @deprecated Phase D1 — `ci_guard_mode !== "off"`. */
   require_ci_green: boolean;
   swarm_veto_blocks: boolean;
+  protected_branches: string[];
+  protected_owner_can_push: boolean;
 }
 
 /** PATCH /settings — réservé au owner du dépôt (403 sinon). */

@@ -51,7 +51,10 @@ fn default_true() -> bool {
 
 impl Default for BranchProtectionRules {
     fn default() -> Self {
-        Self { patterns: Vec::new(), owner_can_push: true }
+        Self {
+            patterns: Vec::new(),
+            owner_can_push: true,
+        }
     }
 }
 
@@ -88,7 +91,9 @@ pub fn sanitize_patterns(raw: &[String]) -> Result<Vec<String>, DomainError> {
         if p.is_empty() {
             continue;
         }
-        let invalid = |why: &str| DomainError::BusinessRule(format!("Motif de branche invalide `{p}` : {why}"));
+        let invalid = |why: &str| {
+            DomainError::BusinessRule(format!("Motif de branche invalide `{p}` : {why}"))
+        };
         if p.len() > MAX_PATTERN_LEN {
             return Err(invalid("trop long"));
         }
@@ -99,7 +104,9 @@ pub fn sanitize_patterns(raw: &[String]) -> Result<Vec<String>, DomainError> {
             return Err(invalid("espaces et `..` interdits"));
         }
         if p.trim_end_matches('*').contains('*') || p.ends_with("**") {
-            return Err(invalid("`*` n'est autorisé qu'en suffixe (ex. `release/*`)"));
+            return Err(invalid(
+                "`*` n'est autorisé qu'en suffixe (ex. `release/*`)",
+            ));
         }
         if !out.contains(&p) {
             out.push(p);
@@ -133,8 +140,16 @@ pub struct RefUpdate {
 }
 
 impl RefUpdate {
-    pub fn new(ref_name: impl Into<String>, old_sha: impl Into<String>, new_sha: impl Into<String>) -> Self {
-        Self { ref_name: ref_name.into(), old_sha: old_sha.into(), new_sha: new_sha.into() }
+    pub fn new(
+        ref_name: impl Into<String>,
+        old_sha: impl Into<String>,
+        new_sha: impl Into<String>,
+    ) -> Self {
+        Self {
+            ref_name: ref_name.into(),
+            old_sha: old_sha.into(),
+            new_sha: new_sha.into(),
+        }
     }
 
     pub fn kind(&self) -> RefUpdateKind {
@@ -213,9 +228,9 @@ pub fn authorize_branch_push(
             continue;
         }
         let refusal = match (u.kind(), pusher) {
-            (RefUpdateKind::Delete, _) => {
-                Some(format!("`{branch}` est protégée : sa suppression est interdite"))
-            }
+            (RefUpdateKind::Delete, _) => Some(format!(
+                "`{branch}` est protégée : sa suppression est interdite"
+            )),
             (_, PusherKind::Owner) if rules.owner_can_push => None,
             (_, PusherKind::Owner) => Some(format!(
                 "`{branch}` est protégée et le push direct est désactivé : poussez une branche et ouvrez une MR"
@@ -228,7 +243,10 @@ pub fn authorize_branch_push(
             )),
         };
         match refusal {
-            Some(reason) => rejections.push(RefRejection { ref_name: u.ref_name.clone(), reason }),
+            Some(reason) => rejections.push(RefRejection {
+                ref_name: u.ref_name.clone(),
+                reason,
+            }),
             None => bypassed.push(u.clone()),
         }
     }
@@ -244,8 +262,8 @@ pub fn authorize_branch_push(
 
 // ── Traçabilité ───────────────────────────────────────────────────────
 
-/// Contournement effectif d'une protection par l'owner (table
-/// `branch_protection_bypasses`, migration 038).
+/// Contournement effectif d'une protection par l'owner (journal
+/// `repo_audit_events`, type `branch_protection_bypass`, migration 038).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchProtectionBypass {
     pub id: uuid::Uuid,
@@ -281,7 +299,10 @@ mod tests {
     const B: &str = "2222222222222222222222222222222222222222";
 
     fn rules(patterns: &[&str], owner_can_push: bool) -> BranchProtectionRules {
-        BranchProtectionRules { patterns: patterns.iter().map(|s| s.to_string()).collect(), owner_can_push }
+        BranchProtectionRules {
+            patterns: patterns.iter().map(|s| s.to_string()).collect(),
+            owner_can_push,
+        }
     }
     fn update(r: &str) -> RefUpdate {
         RefUpdate::new(r, A, B)
@@ -289,14 +310,24 @@ mod tests {
 
     #[test]
     fn no_rule_allows_everything() {
-        let d = authorize_branch_push(&BranchProtectionRules::default(), PusherKind::AiAgent, &[update("refs/heads/main")]);
+        let d = authorize_branch_push(
+            &BranchProtectionRules::default(),
+            PusherKind::AiAgent,
+            &[update("refs/heads/main")],
+        );
         assert_eq!(d, PushDecision::Allowed);
     }
 
     #[test]
     fn ref_kinds() {
-        assert_eq!(RefUpdate::new("refs/heads/x", ZERO_SHA, B).kind(), RefUpdateKind::Create);
-        assert_eq!(RefUpdate::new("refs/heads/x", A, ZERO_SHA).kind(), RefUpdateKind::Delete);
+        assert_eq!(
+            RefUpdate::new("refs/heads/x", ZERO_SHA, B).kind(),
+            RefUpdateKind::Create
+        );
+        assert_eq!(
+            RefUpdate::new("refs/heads/x", A, ZERO_SHA).kind(),
+            RefUpdateKind::Delete
+        );
         assert_eq!(update("refs/heads/x").kind(), RefUpdateKind::Update);
     }
 
@@ -317,9 +348,22 @@ mod tests {
 
     #[test]
     fn owner_bypass_is_reported_or_refused_when_disabled() {
-        let d = authorize_branch_push(&rules(&["main"], true), PusherKind::Owner, &[update("refs/heads/main")]);
-        assert_eq!(d, PushDecision::AllowedWithBypass { bypassed: vec![update("refs/heads/main")] });
-        let d = authorize_branch_push(&rules(&["main"], false), PusherKind::Owner, &[update("refs/heads/main")]);
+        let d = authorize_branch_push(
+            &rules(&["main"], true),
+            PusherKind::Owner,
+            &[update("refs/heads/main")],
+        );
+        assert_eq!(
+            d,
+            PushDecision::AllowedWithBypass {
+                bypassed: vec![update("refs/heads/main")]
+            }
+        );
+        let d = authorize_branch_push(
+            &rules(&["main"], false),
+            PusherKind::Owner,
+            &[update("refs/heads/main")],
+        );
         assert!(d.is_rejected());
     }
 
@@ -327,14 +371,23 @@ mod tests {
     fn deleting_a_protected_branch_is_refused_even_for_owner() {
         let del = RefUpdate::new("refs/heads/main", A, ZERO_SHA);
         let d = authorize_branch_push(&rules(&["main"], true), PusherKind::Owner, &[del]);
-        let PushDecision::Rejected { rejections } = d else { panic!("attendu Rejected") };
+        let PushDecision::Rejected { rejections } = d else {
+            panic!("attendu Rejected")
+        };
         assert!(rejections[0].reason.contains("suppression"));
     }
 
     #[test]
     fn creating_a_protected_branch_counts_as_push() {
         let create = RefUpdate::new("refs/heads/release/1.0", ZERO_SHA, B);
-        assert!(authorize_branch_push(&rules(&["release/*"], true), PusherKind::Collaborator, &[create]).is_rejected());
+        assert!(
+            authorize_branch_push(
+                &rules(&["release/*"], true),
+                PusherKind::Collaborator,
+                &[create]
+            )
+            .is_rejected()
+        );
     }
 
     #[test]
@@ -343,7 +396,11 @@ mod tests {
         let d = authorize_branch_push(
             &r,
             PusherKind::AiAgent,
-            &[update("refs/heads/feature/x"), update("refs/tags/v1.0"), update("refs/heads/release")],
+            &[
+                update("refs/heads/feature/x"),
+                update("refs/tags/v1.0"),
+                update("refs/heads/release"),
+            ],
         );
         assert_eq!(d, PushDecision::Allowed);
     }
@@ -355,9 +412,28 @@ mod tests {
             PusherKind::Collaborator,
             &[update("refs/heads/feature/x"), update("refs/heads/main")],
         );
-        let PushDecision::Rejected { rejections } = d else { panic!("attendu Rejected") };
+        let PushDecision::Rejected { rejections } = d else {
+            panic!("attendu Rejected")
+        };
         assert_eq!(rejections.len(), 1);
         assert_eq!(rejections[0].ref_name, "refs/heads/main");
+    }
+
+    #[test]
+    fn non_branch_refs_never_collide_with_patterns() {
+        // Piège : `refs/tags/main` ou `refs/notes/*` ne doivent jamais matcher `main`.
+        let r = rules(&["main", "release/*"], false);
+        for other in [
+            "refs/tags/main",
+            "refs/notes/main",
+            "refs/remotes/origin/main",
+            "main",
+            "refs/tags/release/1.0",
+        ] {
+            let d = authorize_branch_push(&r, PusherKind::AiAgent, &[update(other)]);
+            assert_eq!(d, PushDecision::Allowed, "{other}");
+        }
+        assert_eq!(update("refs/tags/main").branch(), None);
     }
 
     #[test]
@@ -372,12 +448,20 @@ mod tests {
 
     #[test]
     fn sanitize_normalizes_and_validates() {
-        let ok = sanitize_patterns(&[" refs/heads/main ".into(), "main".into(), "release/*".into(), "".into()]).unwrap();
+        let ok = sanitize_patterns(&[
+            " refs/heads/main ".into(),
+            "main".into(),
+            "release/*".into(),
+            "".into(),
+        ])
+        .unwrap();
         assert_eq!(ok, vec!["main".to_string(), "release/*".to_string()]);
         for bad in ["*", "a b", "x/../y", "re*lease", "release/**"] {
             assert!(sanitize_patterns(&[bad.to_string()]).is_err(), "{bad}");
         }
-        let many: Vec<String> = (0..=MAX_PROTECTED_PATTERNS).map(|i| format!("b{i}")).collect();
+        let many: Vec<String> = (0..=MAX_PROTECTED_PATTERNS)
+            .map(|i| format!("b{i}"))
+            .collect();
         assert!(sanitize_patterns(&many).is_err());
     }
 

@@ -836,6 +836,10 @@ pub struct RepositoryJson {
     pub ci_guard_mode: domain::entities::merge_guard::CiGuardMode,
     /// Phase 43-D — Merge Guards : veto du Swarm bloquant.
     pub swarm_veto_blocks: bool,
+    /// Phase D2 — Branches protégées contre le push direct.
+    pub protected_branches: Vec<String>,
+    /// Phase D2 — L'owner peut pousser directement (contournement tracé).
+    pub protected_owner_can_push: bool,
 }
 
 impl From<domain::entities::repository::Repository> for RepositoryJson {
@@ -859,6 +863,8 @@ impl From<domain::entities::repository::Repository> for RepositoryJson {
             require_ci_green: repo.merge_guards.require_ci_green(),
             ci_guard_mode: repo.merge_guards.ci_mode,
             swarm_veto_blocks: repo.merge_guards.swarm_veto_blocks,
+            protected_branches: repo.branch_protection.patterns.clone(),
+            protected_owner_can_push: repo.branch_protection.owner_can_push,
         }
     }
 }

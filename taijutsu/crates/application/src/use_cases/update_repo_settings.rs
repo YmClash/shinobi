@@ -263,14 +263,14 @@ mod tests {
 
     #[tokio::test]
     async fn branch_protection_is_owner_only_and_validated() {
-        let (uc, repo) = uc(Some("maintainer"));
-        let err = uc.set_branch_protection(&Uuid::new_v4(), &Uuid::new_v4(), &["main".into()], true).await.unwrap_err();
+        let (maintainer_uc, maintainer_repo) = uc(Some("maintainer"));
+        let err = maintainer_uc.set_branch_protection(&Uuid::new_v4(), &Uuid::new_v4(), &["main".into()], true).await.unwrap_err();
         assert!(matches!(err, DomainError::Forbidden(_)));
-        assert!(repo.protections.lock().unwrap().is_empty());
+        assert!(maintainer_repo.protections.lock().unwrap().is_empty());
 
-        let (uc, repo) = uc(Some("owner"));
-        let err = uc.set_branch_protection(&Uuid::new_v4(), &Uuid::new_v4(), &["*".into()], true).await.unwrap_err();
+        let (owner_uc, owner_repo) = uc(Some("owner"));
+        let err = owner_uc.set_branch_protection(&Uuid::new_v4(), &Uuid::new_v4(), &["*".into()], true).await.unwrap_err();
         assert!(matches!(err, DomainError::BusinessRule(_)));
-        assert!(repo.protections.lock().unwrap().is_empty());
+        assert!(owner_repo.protections.lock().unwrap().is_empty());
     }
 }

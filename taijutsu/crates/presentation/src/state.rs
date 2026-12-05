@@ -279,6 +279,10 @@ pub struct GitHttpState {
     /// Service de fédération pour le fanout Push (optionnel).
     pub federation_service: Option<Arc<dyn domain::ports::federation_service::FederationService>>,
 
+    // ── Phase D2 — Protection de branche au push 🔒 ─────────────────
+    /// Décision (domaine) + traçabilité des contournements owner.
+    pub authorize_branch_push: Arc<application::use_cases::authorize_branch_push::AuthorizeBranchPushUseCase>,
+
     /// Domaine fédéré de l'instance (ex: "forge.shinobi.dev").
     pub federation_domain: String,
 }

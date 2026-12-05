@@ -235,6 +235,10 @@ export interface Repository {
   require_ci_green?: boolean;
   /** Merge Guard : mode de la protection CI (Phase D1). */
   ci_guard_mode?: "off" | "green_if_present" | "green_required";
+  /** Phase D2 — branches protégées contre le push direct (`main`, `release/*`). */
+  protected_branches?: string[];
+  /** Phase D2 — l'owner peut pousser directement (contournement tracé). */
+  protected_owner_can_push?: boolean;
   /** Merge Guard : le veto du Swarm bloque le merge (Phase 43-D). */
   swarm_veto_blocks?: boolean;
 }

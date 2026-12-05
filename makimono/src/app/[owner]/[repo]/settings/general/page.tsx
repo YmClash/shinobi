@@ -20,6 +20,7 @@ import {
   type CiGuardMode,
   type JutsuConfigPresence,
 } from "@/lib/repo-settings-api";
+import { BranchProtectionCard } from "@/components/settings/branch-protection-card";
 
 const CI_MODES: { value: CiGuardMode; label: string; desc: string }[] = [
   { value: "off", label: "Off", desc: "CI statuses never block the merge." },
@@ -332,6 +333,17 @@ export default function GeneralSettingsPage() {
           )}
           {guardError && <p className="st-error">⚠️ {guardError}</p>}
         </section>
+      )}
+
+      {/* Phase D2 — Protection de branche au push */}
+      {repo && (
+        <BranchProtectionCard
+          owner={params.owner}
+          repo={params.repo}
+          repository={repo}
+          isOwner={isOwner}
+          onUpdated={(patch) => setRepo((r) => (r ? { ...r, ...patch } : r))}
+        />
       )}
     </div>
   );

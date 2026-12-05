@@ -1048,6 +1048,12 @@ async fn main() -> anyhow::Result<()> {
             // Phase 27-ter — Federation Push fanout
             federation_service: federation_service.clone(),
             federation_domain: config.federation_domain.clone(),
+            // Phase D2 — Protection de branche au push (+ journal d'audit)
+            authorize_branch_push: Arc::new(
+                application::use_cases::authorize_branch_push::AuthorizeBranchPushUseCase::new(Some(Arc::new(
+                    infrastructure::persistence::postgres_repo_audit::PostgresRepoAuditRepo::new(pg_pool.clone()),
+                ))),
+            ),
         };
         create_router(shared_state.clone()).merge(create_git_router(git_state))
     } else {

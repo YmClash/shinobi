@@ -8,6 +8,8 @@
 //! Phase D1 — `ci_guard_mode` (`off` | `green_if_present` | `green_required`)
 //! remplace `require_ci_green`, toujours accepté et renvoyé (déprécié) ;
 //! `ci_guard_mode` est prioritaire si les deux sont envoyés.
+//! Phase D2 — `protected_branches` (motifs `main`, `release/*`) et
+//! `protected_owner_can_push` ; motifs normalisés et validés par le domaine.
 
 use axum::extract::{Path, State};
 use axum::Json;
@@ -31,6 +33,10 @@ pub struct UpdateRepoSettingsBody {
     pub require_ci_green: Option<bool>,
     /// Phase 43-D — Le veto du Tribunal (`jutsu/swarm`) bloque le merge.
     pub swarm_veto_blocks: Option<bool>,
+    /// Phase D2 — Motifs de branches protégées (remplace la liste entière).
+    pub protected_branches: Option<Vec<String>>,
+    /// Phase D2 — L'owner peut pousser directement (contournement tracé).
+    pub protected_owner_can_push: Option<bool>,
 }
 
 /// PATCH /api/v1/repos/:owner/:repo/settings
@@ -60,11 +66,21 @@ pub(crate) async fn update_repo_settings_handler(
         uc.set_merge_guards(&actor, &repository.id, guards).await?;
     }
 
+    // Phase D2 — Protection de branche (motifs normalisés/validés par le domaine).
+    let mut protection = repository.branch_protection.clone();
+    if body.protected_branches.is_some() || body.protected_owner_can_push.is_some() {
+        let patterns = body.protected_branches.unwrap_or_else(|| protection.patterns.clone());
+        let owner_can_push = body.protected_owner_can_push.unwrap_or(protection.owner_can_push);
+        protection = uc.set_branch_protection(&actor, &repository.id, &patterns, owner_can_push).await?;
+    }
+
     Ok(Json(serde_json::json!({
         "repository_id": repository.id,
         "allow_external_llm": allow_external_llm,
         "ci_guard_mode": guards.ci_mode,
         "require_ci_green": guards.require_ci_green(),
         "swarm_veto_blocks": guards.swarm_veto_blocks,
+        "protected_branches": protection.patterns,
+        "protected_owner_can_push": protection.owner_can_push,
     })))
 }

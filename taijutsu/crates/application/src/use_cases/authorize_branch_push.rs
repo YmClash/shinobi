@@ -6,7 +6,7 @@
 //! 1. qualifie l'acteur (owner / collaborateur / agent IA) ;
 //! 2. applique la politique et journalise la décision ;
 //! 3. après acceptation par le backend Git, **trace** chaque contournement
-//!    owner (table `branch_protection_bypasses`), avec détection a posteriori
+//!    owner (journal `repo_audit_events`), avec détection a posteriori
 //!    du force-push (non fast-forward).
 
 use std::sync::Arc;
@@ -19,9 +19,11 @@ use domain::entities::actor::Actor;
 use domain::entities::branch_protection::{
     authorize_branch_push, BranchProtectionBypass, PushDecision, PusherKind, RefUpdate, RefUpdateKind,
 };
+use domain::entities::pipeline::normalize_branch;
 use domain::entities::repository::Repository;
-use domain::ports::branch_protection_audit::BranchProtectionAuditRepository;
-use domain::ports::vcs_engine::VcsEngine;
+use domain::entities::repo_audit::RepoAuditEvent;
+use domain::ports::repo_audit::RepoAuditRepository;
+use domain::ports::vcs_engine::{RefKind, VcsEngine};
 
 /// Qualifie l'acteur qui pousse. Un agent IA reste un agent IA, même si son
 /// parent est l'owner (jamais de contournement — décision Phase D2).
@@ -37,11 +39,11 @@ pub fn pusher_kind(actor: &Actor, repository: &Repository) -> PusherKind {
 
 /// Use case de protection de branche au push.
 pub struct AuthorizeBranchPushUseCase {
-    audit: Option<Arc<dyn BranchProtectionAuditRepository>>,
+    audit: Option<Arc<dyn RepoAuditRepository>>,
 }
 
 impl AuthorizeBranchPushUseCase {
-    pub fn new(audit: Option<Arc<dyn BranchProtectionAuditRepository>>) -> Self {
+    pub fn new(audit: Option<Arc<dyn RepoAuditRepository>>) -> Self {
         Self { audit }
     }
 
@@ -80,7 +82,21 @@ impl AuthorizeBranchPushUseCase {
         bypassed: &[RefUpdate],
     ) {
         let Some(audit) = &self.audit else { return };
+        // Le CGI peut répondre 200 tout en refusant une ref (`ng` interne :
+        // verrou, non fast-forward refusé par Git…) : on ne trace que les refs
+        // qui pointent réellement sur le nouveau SHA. Refs illisibles → on
+        // trace quand même (mieux vaut une trace en trop qu'un contournement invisible).
+        let current = vcs.list_refs(&repository_id).await.ok();
         for u in bypassed {
+            if let (Some(refs), Some(branch)) = (&current, u.branch()) {
+                let moved = refs.iter().any(|r| {
+                    r.kind == RefKind::Branch && normalize_branch(&r.name) == branch && r.target == u.new_sha
+                });
+                if !moved {
+                    info!(repo_id = %repository_id, ref_name = %u.ref_name, "🛡️ Ref non mise à jour par Git — aucune trace");
+                    continue;
+                }
+            }
             let kind = u.kind();
             let forced = if kind == RefUpdateKind::Update {
                 vcs.can_fast_forward(&repository_id, &u.new_sha, &u.old_sha).await.ok().map(|ff| !ff)
@@ -101,7 +117,7 @@ impl AuthorizeBranchPushUseCase {
                 forced,
                 created_at: Utc::now(),
             };
-            if let Err(e) = audit.record_bypass(&bypass).await {
+            if let Err(e) = audit.record(&RepoAuditEvent::from(&bypass)).await {
                 warn!(repo_id = %repository_id, error = %e, "⚠️ Contournement non enregistré (non fatal)");
             }
         }
@@ -118,29 +134,36 @@ mod tests {
     use domain::entities::branch_protection::{BranchProtectionRules, ZERO_SHA};
     use domain::entities::content_id::ContentId;
     use domain::errors::DomainError;
-    use domain::ports::vcs_engine::{FileDiff, RefInfo, TreeEntry};
+    use domain::ports::vcs_engine::{FileDiff, TreeEntry};
+    use domain::ports::vcs_engine::RefInfo;
 
     const A: &str = "1111111111111111111111111111111111111111";
     const B: &str = "2222222222222222222222222222222222222222";
 
     #[derive(Default)]
-    struct MemAudit(Mutex<Vec<BranchProtectionBypass>>);
+    struct MemAudit(Mutex<Vec<RepoAuditEvent>>);
 
     #[async_trait]
-    impl BranchProtectionAuditRepository for MemAudit {
-        async fn record_bypass(&self, b: &BranchProtectionBypass) -> Result<(), DomainError> {
+    impl RepoAuditRepository for MemAudit {
+        async fn record(&self, b: &RepoAuditEvent) -> Result<(), DomainError> {
             self.0.lock().unwrap().push(b.clone());
             Ok(())
         }
     }
 
-    /// VCS : seule l'ascendance (`can_fast_forward`) est utilisée.
-    struct FfVcs(bool);
+    /// VCS : ascendance (`can_fast_forward`) + refs actuelles (`list_refs`).
+    struct FfVcs {
+        ff: bool,
+        /// `None` → `list_refs` en erreur (vérification impossible).
+        refs: Option<Vec<RefInfo>>,
+    }
 
     #[async_trait]
     impl VcsEngine for FfVcs {
-        async fn can_fast_forward(&self, _: &Uuid, _: &str, _: &str) -> Result<bool, DomainError> { Ok(self.0) }
-        async fn list_refs(&self, _: &Uuid) -> Result<Vec<RefInfo>, DomainError> { Ok(vec![]) }
+        async fn can_fast_forward(&self, _: &Uuid, _: &str, _: &str) -> Result<bool, DomainError> { Ok(self.ff) }
+        async fn list_refs(&self, _: &Uuid) -> Result<Vec<RefInfo>, DomainError> {
+            self.refs.clone().ok_or_else(|| DomainError::Internal("refs illisibles".into()))
+        }
         async fn init_workspace(&self, _: &Uuid, _: &Uuid) -> Result<(), DomainError> { Ok(()) }
         async fn create_operation(&self, _: &Uuid, _: &str, _: &[String], _: &[(String, Vec<u8>)]) -> Result<ContentId, DomainError> { Ok(ContentId::new("m")) }
         async fn resolve_head(&self, _: &Uuid) -> Result<Option<ContentId>, DomainError> { Ok(None) }
@@ -186,6 +209,10 @@ mod tests {
         assert!(uc.decide(&collab, &repo, &[RefUpdate::new("refs/heads/main", A, B)]).is_rejected());
     }
 
+    fn main_at(sha: &str) -> Option<Vec<RefInfo>> {
+        Some(vec![RefInfo { name: "main".into(), target: sha.into(), kind: RefKind::Branch }])
+    }
+
     #[tokio::test]
     async fn bypass_is_recorded_with_force_detection() {
         let audit = Arc::new(MemAudit::default());
@@ -193,18 +220,33 @@ mod tests {
         let (actor, repo) = (Uuid::new_v4(), Uuid::new_v4());
 
         // Non fast-forward → forced = Some(true).
-        uc.record_bypasses(&FfVcs(false), actor, repo, &[RefUpdate::new("refs/heads/main", A, B)]).await;
+        uc.record_bypasses(&FfVcs { ff: false, refs: main_at(B) }, actor, repo, &[RefUpdate::new("refs/heads/main", A, B)]).await;
         // Création → forced = None.
-        uc.record_bypasses(&FfVcs(true), actor, repo, &[RefUpdate::new("refs/heads/main", ZERO_SHA, B)]).await;
+        uc.record_bypasses(&FfVcs { ff: true, refs: main_at(B) }, actor, repo, &[RefUpdate::new("refs/heads/main", ZERO_SHA, B)]).await;
         // Fast-forward → forced = Some(false).
-        uc.record_bypasses(&FfVcs(true), actor, repo, &[RefUpdate::new("refs/heads/main", A, B)]).await;
+        uc.record_bypasses(&FfVcs { ff: true, refs: main_at(B) }, actor, repo, &[RefUpdate::new("refs/heads/main", A, B)]).await;
 
         let rows = audit.0.lock().unwrap();
         assert_eq!(rows.len(), 3);
-        assert_eq!((rows[0].kind, rows[0].forced), (RefUpdateKind::Update, Some(true)));
-        assert_eq!((rows[1].kind, rows[1].forced), (RefUpdateKind::Create, None));
-        assert_eq!(rows[2].forced, Some(false));
+        assert!(rows.iter().all(|r| r.event_type == "branch_protection_bypass"));
+        assert_eq!((rows[0].payload["kind"].as_str(), rows[0].payload["forced"].as_bool()), (Some("update"), Some(true)));
+        assert_eq!(rows[1].payload["kind"], "create");
+        assert!(rows[1].payload["forced"].is_null());
+        assert_eq!(rows[2].payload["forced"], false);
         assert!(rows.iter().all(|r| r.actor_id == actor && r.repository_id == repo));
+    }
+
+    #[tokio::test]
+    async fn no_phantom_trace_when_git_did_not_move_the_ref() {
+        // Le CGI a répondu 200 mais `main` pointe toujours sur l'ancien SHA.
+        let audit = Arc::new(MemAudit::default());
+        let uc = AuthorizeBranchPushUseCase::new(Some(audit.clone()));
+        uc.record_bypasses(&FfVcs { ff: true, refs: main_at(A) }, Uuid::new_v4(), Uuid::new_v4(), &[RefUpdate::new("refs/heads/main", A, B)]).await;
+        assert!(audit.0.lock().unwrap().is_empty());
+
+        // Refs illisibles : on trace quand même (pas de contournement invisible).
+        uc.record_bypasses(&FfVcs { ff: true, refs: None }, Uuid::new_v4(), Uuid::new_v4(), &[RefUpdate::new("refs/heads/main", A, B)]).await;
+        assert_eq!(audit.0.lock().unwrap().len(), 1);
     }
 }
 
