@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useSyncExternalStore } from "react";
 import DeleteRepoModal from "./delete-repo-modal";
 import { getToken } from "@/lib/auth";
 
@@ -10,6 +10,25 @@ interface DeleteRepoButtonProps {
   displayName: string;
   ownerId: string;
 }
+
+/** Le JWT stocké (localStorage) appartient-il à l'owner ? */
+function tokenBelongsTo(ownerId: string): boolean {
+  try {
+    const token = getToken();
+    if (!token) return false;
+
+    const parts = token.split(".");
+    if (parts.length !== 3) return false;
+    const payload = JSON.parse(atob(parts[1]));
+    const actorId = payload.sub || payload.actor_id;
+    return actorId === ownerId;
+  } catch {
+    // Invalid token — ignore
+    return false;
+  }
+}
+
+const noopSubscribe = () => () => {};
 
 /**
  * Bouton "Supprimer" visible uniquement si l'utilisateur connecté
@@ -21,26 +40,11 @@ export default function DeleteRepoButton({
   displayName,
   ownerId,
 }: DeleteRepoButtonProps) {
-  const [isOwner, setIsOwner] = useState(false);
   const [showModal, setShowModal] = useState(false);
 
-  // Check if the logged-in user is the owner
-  useEffect(() => {
-    try {
-      const token = getToken();
-      if (!token) return;
-
-      const parts = token.split(".");
-      if (parts.length !== 3) return;
-      const payload = JSON.parse(atob(parts[1]));
-      const actorId = payload.sub || payload.actor_id;
-      if (actorId === ownerId) {
-        setIsOwner(true);
-      }
-    } catch {
-      // Invalid token — ignore
-    }
-  }, [ownerId]);
+  // Check if the logged-in user is the owner — Phase D3 : lecture client
+  // (false au rendu serveur et à l'hydratation), sans setState en effet.
+  const isOwner = useSyncExternalStore(noopSubscribe, () => tokenBelongsTo(ownerId), () => false);
 
   if (!isOwner) return null;
 
@@ -57,13 +61,16 @@ export default function DeleteRepoButton({
         <span>Supprimer</span>
       </button>
 
-      <DeleteRepoModal
-        isOpen={showModal}
-        onClose={() => setShowModal(false)}
-        owner={owner}
-        repo={repo}
-        displayName={displayName}
-      />
+      {/* Montée uniquement à l'ouverture → état neuf à chaque fois (Phase D3). */}
+      {showModal && (
+        <DeleteRepoModal
+          isOpen
+          onClose={() => setShowModal(false)}
+          owner={owner}
+          repo={repo}
+          displayName={displayName}
+        />
+      )}
     </>
   );
 }

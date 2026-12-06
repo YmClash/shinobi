@@ -20,14 +20,19 @@ export default function NewMrPage() {
   const { user } = useAuth();
 
   // ── Repo metadata (fork detection) ───────────────────────
-  const [repoData, setRepoData] = useState<Repository | null>(null);
-  const [repoLoading, setRepoLoading] = useState(true);
+  // Phase D3 — résultat associé à SA clé : `loading` dérivé, aucun setState synchrone en effet.
+  const repoKey = `${params.owner}/${params.repo}`;
+  const [repoResult, setRepoResult] = useState<{ key: string; data: Repository | null } | null>(null);
+  const repoData = repoResult?.key === repoKey ? repoResult.data : null;
+  const repoLoading = repoResult?.key !== repoKey;
 
   // ── Cross-repo toggle (Phase 37E-UI) ────────────────────
   const [crossRepo, setCrossRepo] = useState(false);
-  const [parentRefs, setParentRefs] = useState<RefsResponse | null>(null);
-  const [parentRefsLoading, setParentRefsLoading] = useState(false);
-  const [parentRefsError, setParentRefsError] = useState<string | null>(null);
+  const [parentResult, setParentResult] = useState<{
+    key: string;
+    refs: RefsResponse | null;
+    error: string | null;
+  } | null>(null);
 
   // ── Form state ──────────────────────────────────────────
   const [title, setTitle] = useState("");
@@ -53,19 +58,31 @@ export default function NewMrPage() {
   const parentOwner = repoData?.forked_from_owner ?? "";
   const parentName = repoData?.forked_from_name ?? "";
 
+  // Branches du parent : clé non nulle seulement en mode cross-repo.
+  const parentKey = crossRepo && parentOwner && parentName ? `${parentOwner}/${parentName}` : null;
+  const parentOwn = parentKey !== null && parentResult?.key === parentKey ? parentResult : null;
+  const parentRefs = parentOwn?.refs ?? null;
+  const parentRefsError = parentOwn?.error ?? null;
+  const parentRefsLoading = parentKey !== null && parentOwn === null;
+
   // ── 1. Fetch repo metadata (to detect fork) ────────────
   useEffect(() => {
-    setRepoLoading(true);
+    let cancelled = false;
     getRepository(params.owner, params.repo)
       .then((data) => {
-        setRepoData(data);
+        if (cancelled) return;
+        setRepoResult({ key: `${params.owner}/${params.repo}`, data });
         // Auto-enable cross-repo if this is a fork
         if (data.forked_from_id) {
           setCrossRepo(true);
         }
       })
-      .catch(() => setRepoData(null))
-      .finally(() => setRepoLoading(false));
+      .catch(() => {
+        if (!cancelled) setRepoResult({ key: `${params.owner}/${params.repo}`, data: null });
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [params.owner, params.repo]);
 
   // ── 2. Fetch fork's own branches ───────────────────────
@@ -78,6 +95,10 @@ export default function NewMrPage() {
           (b) => b.name !== "main" && b.name !== "master",
         );
         if (firstNonMain) setSourceBranch(firstNonMain.name);
+        // Cible par défaut sans `main` → première branche (ex-effet « reset target »).
+        if (!data.branches.some((b) => b.name === "main") && data.branches.length > 0) {
+          setTargetBranch((prev) => (prev === "main" ? data.branches[0].name : prev));
+        }
       })
       .catch(() => setRefs(null))
       .finally(() => setRefsLoading(false));
@@ -85,17 +106,12 @@ export default function NewMrPage() {
 
   // ── 3. Fetch parent repo branches (when cross-repo ON) ─
   useEffect(() => {
-    if (!crossRepo || !parentOwner || !parentName) {
-      setParentRefs(null);
-      setParentRefsError(null);
-      return;
-    }
-
-    setParentRefsLoading(true);
-    setParentRefsError(null);
+    if (parentKey === null) return;
+    let cancelled = false;
     listRefs(parentOwner, parentName)
       .then((data) => {
-        setParentRefs(data);
+        if (cancelled) return;
+        setParentResult({ key: parentKey, refs: data, error: null });
         // Auto-select default branch of parent as target
         const hasMain = data.branches.some((b) => b.name === "main");
         const hasMaster = data.branches.some((b) => b.name === "master");
@@ -104,24 +120,30 @@ export default function NewMrPage() {
         else if (data.branches.length > 0) setTargetBranch(data.branches[0].name);
       })
       .catch((err) => {
-        setParentRefsError(
-          err instanceof Error
-            ? `Cannot reach parent repository: ${err.message}`
-            : "Parent repository unreachable",
-        );
-        setParentRefs(null);
-      })
-      .finally(() => setParentRefsLoading(false));
-  }, [crossRepo, parentOwner, parentName]);
+        if (cancelled) return;
+        setParentResult({
+          key: parentKey,
+          refs: null,
+          error:
+            err instanceof Error
+              ? `Cannot reach parent repository: ${err.message}`
+              : "Parent repository unreachable",
+        });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [parentKey, parentOwner, parentName]);
 
-  // ── 4. Reset target branch when toggling cross-repo ────
-  useEffect(() => {
-    if (!crossRepo && refs) {
+  // ── 4. Reset target branch when toggling cross-repo (dans le handler, Phase D3) ──
+  const handleCrossRepoToggle = (checked: boolean) => {
+    setCrossRepo(checked);
+    if (!checked && refs) {
       // Switched to intra-repo → reset target to fork's default
       const hasMain = refs.branches.some((b) => b.name === "main");
       setTargetBranch(hasMain ? "main" : refs.branches[0]?.name ?? "main");
     }
-  }, [crossRepo, refs]);
+  };
 
   // The branches to show in the Target dropdown
   const targetBranches = crossRepo && parentRefs ? parentRefs.branches : refs?.branches ?? [];
@@ -252,7 +274,7 @@ export default function NewMrPage() {
                   type="checkbox"
                   className="mr-crossrepo-toggle"
                   checked={crossRepo}
-                  onChange={(e) => setCrossRepo(e.target.checked)}
+                  onChange={(e) => handleCrossRepoToggle(e.target.checked)}
                   disabled={isPending}
                 />
               </div>

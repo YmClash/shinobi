@@ -24,18 +24,15 @@ function GitHubCallbackInner() {
   // Guard against double-invocation (React Strict Mode)
   const exchangedRef = useRef(false);
 
+  const code = params.get("code");
+  const state = params.get("state");
+  // Phase D3 — paramètres manquants : erreur dérivée (aucun setState synchrone en effet).
+  const missingParams = !code || !state;
+
   useEffect(() => {
     // Prevent double exchange (StrictMode re-mount)
     if (exchangedRef.current) return;
-
-    const code = params.get("code");
-    const state = params.get("state");
-
-    if (!code || !state) {
-      setError("Paramètres OAuth manquants. Réessayez depuis la page de connexion.");
-      setStatus("error");
-      return;
-    }
+    if (!code || !state) return;
 
     exchangedRef.current = true;
 
@@ -61,7 +58,12 @@ function GitHubCallbackInner() {
         setError(msg);
         setStatus("error");
       });
-  }, [params, router]);
+  }, [code, state, router]);
+
+  const shownStatus = missingParams ? "error" : status;
+  const shownError = missingParams
+    ? "Paramètres OAuth manquants. Réessayez depuis la page de connexion."
+    : error;
 
   return (
     <div className="auth-page">
@@ -74,12 +76,12 @@ function GitHubCallbackInner() {
           </div>
         </div>
 
-        {status === "error" && (
+        {shownStatus === "error" && (
           <>
             <h1 className="auth-title">Erreur OAuth</h1>
             <div className="auth-error">
               <span>⚠️</span>
-              <span>{error}</span>
+              <span>{shownError}</span>
             </div>
             <div className="auth-footer" style={{ marginTop: "1.5rem", display: "flex", flexDirection: "column", gap: "0.75rem", alignItems: "center" }}>
               {/* Lien client : on est en erreur, aucun JWT n'a été stocké → aucun contexte d'auth à rafraîchir. */}
@@ -100,7 +102,7 @@ function GitHubCallbackInner() {
           </>
         )}
 
-        {status === "success" && (
+        {shownStatus === "success" && (
           <>
             <h1 className="auth-title">Connexion réussie ✅</h1>
             <p className="auth-subtitle">
@@ -112,7 +114,7 @@ function GitHubCallbackInner() {
           </>
         )}
 
-        {status === "loading" && (
+        {shownStatus === "loading" && (
           <>
             <h1 className="auth-title">Connexion via GitHub...</h1>
             <p className="auth-subtitle">

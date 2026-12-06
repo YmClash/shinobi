@@ -41,7 +41,18 @@ const STAGE_LABELS: Record<PipelineStageStatus, string> = {
 
 export function LogDrawer({ stage, open, onClose }: LogDrawerProps) {
   const logRef = useRef<HTMLPreElement>(null);
-  const [isFollowing, setIsFollowing] = useState(true);
+  // Phase D3 — « suivi » mémorisé POUR une ouverture d'un stage donné :
+  // rouvrir ou changer de stage repart en mode suivi (plus d'effet « reset »).
+  const followKey = open && stage ? stage.id : null;
+  const [follow, setFollow] = useState<{ key: string | null; following: boolean }>({
+    key: null,
+    following: true,
+  });
+  const isFollowing = follow.key === followKey ? follow.following : true;
+  const setIsFollowing = useCallback(
+    (following: boolean) => setFollow({ key: followKey, following }),
+    [followKey],
+  );
 
   // ── Escape key ──────────────────────────────────────────────
   useEffect(() => {
@@ -70,7 +81,7 @@ export function LogDrawer({ stage, open, onClose }: LogDrawerProps) {
     if (!el) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     setIsFollowing(distFromBottom < 50);
-  }, []);
+  }, [setIsFollowing]);
 
   // Auto-scroll uniquement si l'utilisateur "suit" les logs
   useEffect(() => {
@@ -79,17 +90,14 @@ export function LogDrawer({ stage, open, onClose }: LogDrawerProps) {
     }
   }, [stage?.logs, isFollowing]);
 
-  // Reset following state quand on ouvre un nouveau stage
-  useEffect(() => {
-    if (open) setIsFollowing(true);
-  }, [open, stage?.id]);
+  // Reset following state quand on ouvre un nouveau stage : dérivé de `followKey`.
 
   const scrollToBottom = useCallback(() => {
     if (logRef.current) {
       logRef.current.scrollTop = logRef.current.scrollHeight;
       setIsFollowing(true);
     }
-  }, []);
+  }, [setIsFollowing]);
 
   if (!open || !stage) return null;
 

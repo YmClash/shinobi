@@ -50,9 +50,24 @@ export default function BotsPage() {
     }
   }, []);
 
+  // Chargement initial — setState uniquement dans les callbacks asynchrones (Phase D3).
   useEffect(() => {
-    if (user) loadBots();
-  }, [user, loadBots]);
+    if (!user) return;
+    let cancelled = false;
+    listServiceAccounts()
+      .then((res) => {
+        if (!cancelled) setBots(res.service_accounts);
+      })
+      .catch(() => {
+        if (!cancelled) setError("Impossible de charger vos Service Accounts");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();

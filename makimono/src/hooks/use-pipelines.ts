@@ -5,8 +5,8 @@
 // SWR cache hooks for Pipeline API with conditional polling ⚡
 // ═══════════════════════════════════════════════════════════════
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { CacheTTL, getCached, getStale, setCache } from "@/lib/cache";
+import { CacheTTL } from "@/lib/cache";
+import { useCachedResource, type CachedResource } from "@/hooks/use-cached-resource";
 import {
   type PipelineListResponse,
   type PipelineDetailResponse,
@@ -18,69 +18,18 @@ import {
   listHealAttempts,
 } from "@/lib/pipeline-api";
 
-// ── Generic SWR hook (same pattern as use-commit-status.ts) ──
-
-interface UseApiState<T> {
-  data: T | null;
-  error: string | null;
-  loading: boolean;
-  refetch: () => void;
-}
+// ── Generic SWR hook — Phase D3 : délègue à useCachedResource ─────
+// La clé de cache sérialise tous les paramètres du fetcher (plus de tableau deps).
 
 function usePipelineApi<T>(
-  cacheKey: string,
+  cacheKey: string | null,
   fetcher: () => Promise<T>,
-  deps: unknown[] = [],
   ttlMs: number = CacheTTL.MEDIUM,
-  autoRefreshMs?: number,
+  autoRefreshMs?: number | ((data: T | null) => number | undefined),
+  /** Si false, aucun fetch (lazy) — le cache déjà présent reste visible. */
   enabled: boolean = true,
-): UseApiState<T> {
-  const [data, setData] = useState<T | null>(() => {
-    if (!enabled || ttlMs === CacheTTL.NONE) return null;
-    return getStale<T>(cacheKey);
-  });
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(() => {
-    if (!enabled) return false;
-    if (ttlMs !== CacheTTL.NONE && getCached<T>(cacheKey, ttlMs) !== null) return false;
-    return true;
-  });
-  const mountedRef = useRef(true);
-
-  const execute = useCallback(async () => {
-    if (!enabled) return;
-    if (ttlMs !== CacheTTL.NONE) {
-      const cached = getCached<T>(cacheKey, ttlMs);
-      if (cached !== null) {
-        if (mountedRef.current) { setData(cached); setLoading(false); setError(null); }
-        return;
-      }
-      const stale = getStale<T>(cacheKey);
-      if (stale !== null && mountedRef.current) { setData(stale); setLoading(false); }
-    }
-    if (mountedRef.current && data === null) setLoading(true);
-    setError(null);
-    try {
-      const result = await fetcher();
-      if (mountedRef.current) { setData(result); setError(null); }
-      if (ttlMs !== CacheTTL.NONE) setCache(cacheKey, result);
-    } catch (err) {
-      if (mountedRef.current) setError(err instanceof Error ? err.message : "Unknown error");
-    } finally {
-      if (mountedRef.current) setLoading(false);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cacheKey, enabled, ...deps]);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    execute();
-    let interval: ReturnType<typeof setInterval> | undefined;
-    if (enabled && autoRefreshMs && autoRefreshMs > 0) interval = setInterval(execute, autoRefreshMs);
-    return () => { mountedRef.current = false; if (interval) clearInterval(interval); };
-  }, [execute, autoRefreshMs, enabled]);
-
-  return { data, error, loading, refetch: execute };
+): CachedResource<T> {
+  return useCachedResource(cacheKey, fetcher, { ttlMs, autoRefreshMs, enabled });
 }
 
 // ── Pipeline Hooks ───────────────────────────────────────────
@@ -90,31 +39,19 @@ function usePipelineApi<T>(
  *
  * - Cache SHORT (30s)
  * - **Smart polling** : 5s si un pipeline est `running`/`queued`, sinon arrêt
+ *   (Phase D3 : un seul hook — le polling contourne le cache et le met à jour)
  */
 export function usePipelines(owner: string, repo: string) {
-  const key = `pipelines:${owner}/${repo}`;
-  const result = usePipelineApi<PipelineListResponse>(
-    key,
+  return usePipelineApi<PipelineListResponse>(
+    `pipelines:${owner}/${repo}`,
     () => listPipelines(owner, repo),
-    [owner, repo],
     CacheTTL.SHORT,
+    // Polling léger quand un pipeline est actif
+    (data) =>
+      data?.pipelines.some((p) => p.status === "running" || p.status === "queued")
+        ? 5_000
+        : undefined,
   );
-
-  // Polling léger quand un pipeline est actif
-  const hasActive = result.data?.pipelines.some(
-    (p) => p.status === "running" || p.status === "queued",
-  );
-
-  const pollingResult = usePipelineApi<PipelineListResponse>(
-    key,
-    () => listPipelines(owner, repo),
-    [owner, repo],
-    CacheTTL.NONE,
-    hasActive ? 5_000 : undefined,
-    !!hasActive,
-  );
-
-  return hasActive ? pollingResult : result;
 }
 
 /**
@@ -124,26 +61,12 @@ export function usePipelines(owner: string, repo: string) {
  * - **Smart polling** : 5s si `running`/`queued`, auto-stop sinon
  */
 export function usePipelineDetail(owner: string, repo: string, id: string) {
-  const key = `pipeline:${owner}/${repo}:${id}`;
-  const result = usePipelineApi<PipelineDetailResponse>(
-    key,
+  return usePipelineApi<PipelineDetailResponse>(
+    `pipeline:${owner}/${repo}:${id}`,
     () => getPipeline(owner, repo, id),
-    [owner, repo, id],
     CacheTTL.SHORT,
+    (data) => (data?.status === "running" || data?.status === "queued" ? 5_000 : undefined),
   );
-
-  const isActive = result.data?.status === "running" || result.data?.status === "queued";
-
-  const pollingResult = usePipelineApi<PipelineDetailResponse>(
-    key,
-    () => getPipeline(owner, repo, id),
-    [owner, repo, id],
-    CacheTTL.NONE,
-    isActive ? 5_000 : undefined,
-    isActive,
-  );
-
-  return isActive ? pollingResult : result;
 }
 
 /**
@@ -165,12 +88,10 @@ export function usePipelineStages(
   const isActive = pipelineStatus === "running" || pipelineStatus === "queued";
 
   return usePipelineApi<PipelineStage[]>(
-    `pipeline-stages:${owner}/${repo}:${pipelineId}`,
+    pipelineId ? `pipeline-stages:${owner}/${repo}:${pipelineId}` : null,
     () => listPipelineStages(owner, repo, pipelineId),
-    [owner, repo, pipelineId],
     isActive ? CacheTTL.NONE : CacheTTL.SHORT,
     isActive ? 3_000 : undefined,
-    !!pipelineId,
   );
 }
 
@@ -187,28 +108,11 @@ export function useHealAttempts(
   repo: string,
   pipelineId: string,
 ) {
-  const key = `heal-attempts:${owner}/${repo}:${pipelineId}`;
-  const result = usePipelineApi<HealAttempt[]>(
-    key,
+  return usePipelineApi<HealAttempt[]>(
+    `heal-attempts:${owner}/${repo}:${pipelineId}`,
     () => listHealAttempts(owner, repo, pipelineId),
-    [owner, repo, pipelineId],
     CacheTTL.SHORT,
+    // VP-16: Polling actif uniquement si un heal est en cours (2s pendant le heal)
+    (data) => (data?.some((h) => h.status === "pending" || h.status === "healing") ? 2_000 : undefined),
   );
-
-  // VP-16: Polling actif uniquement si un heal est en cours
-  const hasActiveHeal = result.data?.some(
-    (h) => h.status === "pending" || h.status === "healing",
-  );
-
-  const pollingResult = usePipelineApi<HealAttempt[]>(
-    key,
-    () => listHealAttempts(owner, repo, pipelineId),
-    [owner, repo, pipelineId],
-    CacheTTL.NONE,
-    hasActiveHeal ? 2_000 : undefined, // 2s pendant le heal
-    !!hasActiveHeal,
-  );
-
-  return hasActiveHeal ? pollingResult : result;
 }
-

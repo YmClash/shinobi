@@ -9,7 +9,6 @@ import {
   useCallback,
   useEffect,
   useOptimistic,
-  useRef,
   useState,
   useTransition,
 } from "react";
@@ -26,68 +25,19 @@ import {
   closeMergeRequest,
   getMergeRequestDiff,
 } from "@/lib/mr-api";
-import { CacheTTL, getCached, getStale, setCache, invalidateCacheByPrefix } from "@/lib/cache";
+import { CacheTTL, invalidateCacheByPrefix } from "@/lib/cache";
+import { useCachedResource, type CachedResource } from "@/hooks/use-cached-resource";
 
-// ── Generic SWR hook (same pattern as use-api.ts) ────────────
-
-interface UseApiState<T> {
-  data: T | null;
-  error: string | null;
-  loading: boolean;
-  refetch: () => void;
-}
+// ── Generic SWR hook — Phase D3 : délègue à useCachedResource ─────
+// La clé de cache sérialise tous les paramètres du fetcher (plus de tableau deps).
 
 function useMrApi<T>(
-  cacheKey: string,
+  cacheKey: string | null,
   fetcher: () => Promise<T>,
-  deps: unknown[] = [],
   ttlMs: number = CacheTTL.MEDIUM,
   autoRefreshMs?: number,
-): UseApiState<T> {
-  const [data, setData] = useState<T | null>(() => {
-    if (ttlMs === CacheTTL.NONE) return null;
-    return getStale<T>(cacheKey);
-  });
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(() => {
-    if (ttlMs !== CacheTTL.NONE && getCached<T>(cacheKey, ttlMs) !== null) return false;
-    return true;
-  });
-  const mountedRef = useRef(true);
-
-  const execute = useCallback(async () => {
-    if (ttlMs !== CacheTTL.NONE) {
-      const cached = getCached<T>(cacheKey, ttlMs);
-      if (cached !== null) {
-        if (mountedRef.current) { setData(cached); setLoading(false); setError(null); }
-        return;
-      }
-      const stale = getStale<T>(cacheKey);
-      if (stale !== null && mountedRef.current) { setData(stale); setLoading(false); }
-    }
-    if (mountedRef.current && data === null) setLoading(true);
-    setError(null);
-    try {
-      const result = await fetcher();
-      if (mountedRef.current) { setData(result); setError(null); }
-      if (ttlMs !== CacheTTL.NONE) setCache(cacheKey, result);
-    } catch (err) {
-      if (mountedRef.current) setError(err instanceof Error ? err.message : "Unknown error");
-    } finally {
-      if (mountedRef.current) setLoading(false);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cacheKey, ...deps]);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    execute();
-    let interval: ReturnType<typeof setInterval> | undefined;
-    if (autoRefreshMs && autoRefreshMs > 0) interval = setInterval(execute, autoRefreshMs);
-    return () => { mountedRef.current = false; if (interval) clearInterval(interval); };
-  }, [execute, autoRefreshMs]);
-
-  return { data, error, loading, refetch: execute };
+): CachedResource<T> {
+  return useCachedResource(cacheKey, fetcher, { ttlMs, autoRefreshMs });
 }
 
 // ── Specialized MR Hooks ─────────────────────────────────────
@@ -103,21 +53,20 @@ export function useMergeRequests(
   const state = useMrApi(
     `mrs:${owner}:${repo}:${status ?? "all"}:${limit}:${offset}`,
     () => listMergeRequests(owner, repo, status, limit, offset),
-    [owner, repo, status, limit, offset],
     CacheTTL.SHORT,
     15_000,
   );
+  const { refetch } = state;
 
   // Refetch on custom event (after MR creation/mutation)
   useEffect(() => {
     const onMrChanged = () => {
       invalidateCacheByPrefix(`mrs:${owner}:${repo}:`);
-      state.refetch();
+      refetch();
     };
     window.addEventListener("shinobi:mr-changed", onMrChanged);
     return () => window.removeEventListener("shinobi:mr-changed", onMrChanged);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.refetch, owner, repo]);
+  }, [refetch, owner, repo]);
 
   return state;
 }
@@ -132,7 +81,6 @@ export function useMergeRequestDetail(owner: string, repo: string, number: numbe
   return useMrApi<MrDetail>(
     `mr:${owner}:${repo}:${number}`,
     () => getMergeRequest(owner, repo, number),
-    [owner, repo, number],
     CacheTTL.SHORT,
     30_000,
   );
@@ -143,7 +91,6 @@ export function useMergeRequestDiff(owner: string, repo: string, number: number)
   return useMrApi<MrDiffResponse>(
     `mr-diff:${owner}:${repo}:${number}`,
     () => getMergeRequestDiff(owner, repo, number),
-    [owner, repo, number],
     CacheTTL.LONG,
   );
 }

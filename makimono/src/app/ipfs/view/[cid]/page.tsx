@@ -17,30 +17,38 @@ export default function IpfsViewerPage() {
   const params = useParams<{ cid: string }>();
   const cid = params.cid;
 
-  const [manifest, setManifest] = useState<Manifest | null>(null);
+  // Phase D3 — manifeste associé à SON cid : `loading`/`error` dérivés, aucun setState synchrone en effet.
+  const [manifestResult, setManifestResult] = useState<{
+    cid: string;
+    manifest: Manifest | null;
+    error: string;
+  } | null>(null);
+  const own = manifestResult?.cid === cid ? manifestResult : null;
+  const manifest = own?.manifest ?? null;
+  const error = own?.error ?? "";
+  const loading = !!cid && own === null;
   const [selectedFile, setSelectedFile] = useState<ManifestFile | null>(null);
   const [fileContent, setFileContent] = useState<string>("");
-  const [loading, setLoading] = useState(true);
   const [fileLoading, setFileLoading] = useState(false);
-  const [error, setError] = useState<string>("");
 
   // Fetch the root manifest
   useEffect(() => {
     if (!cid) return;
-    setLoading(true);
+    let cancelled = false;
     fetch(`/api/ipfs/${cid}`)
       .then((r) => {
         if (!r.ok) throw new Error(`IPFS gateway returned ${r.status}`);
         return r.json();
       })
       .then((data: Manifest) => {
-        setManifest(data);
-        setLoading(false);
+        if (!cancelled) setManifestResult({ cid, manifest: data, error: "" });
       })
       .catch((e) => {
-        setError(e.message);
-        setLoading(false);
+        if (!cancelled) setManifestResult({ cid, manifest: null, error: e.message });
       });
+    return () => {
+      cancelled = true;
+    };
   }, [cid]);
 
   // Fetch individual file content

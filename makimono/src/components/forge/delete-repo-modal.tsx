@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useCallback, useEffect } from "react";
+import React, { useState, useCallback } from "react";
 import { archiveRepository } from "@/lib/api";
 import { getToken } from "@/lib/auth";
 import { useRouter } from "next/navigation";
@@ -41,18 +41,13 @@ export default function DeleteRepoModal({
   displayName,
 }: DeleteRepoModalProps) {
   const router = useRouter();
-  const [challengeWord, setChallengeWord] = useState("");
+  const [challengeWord] = useState(generateChallengeWord);
   const [inputValue, setInputValue] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (isOpen) {
-      setChallengeWord(generateChallengeWord());
-      setInputValue("");
-      setError(null);
-    }
-  }, [isOpen]);
+  // Phase D3 — le parent ne monte la modale qu'à l'ouverture : chaque ouverture
+  // repart d'un état neuf (nouveau mot de défi, saisie et erreur vides).
 
   const isMatch = inputValue === challengeWord;
 

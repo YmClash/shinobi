@@ -36,9 +36,24 @@ export default function TokensPage() {
     }
   }, []);
 
+  // Chargement initial — setState uniquement dans les callbacks asynchrones (Phase D3).
   useEffect(() => {
-    if (user) loadTokens();
-  }, [user, loadTokens]);
+    if (!user) return;
+    let cancelled = false;
+    listPats()
+      .then((res) => {
+        if (!cancelled) setPats(res.tokens);
+      })
+      .catch(() => {
+        if (!cancelled) setError("Impossible de charger vos tokens");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();

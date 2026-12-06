@@ -32,41 +32,57 @@ export function useSwarm(owner: string, repo: string, number: number, options: U
     onSettledRef.current = options.onSettled;
   }, [options.onSettled]);
 
+  /** Applique un statut reçu (transitions run actif → terminé, fenêtre d'attente). */
+  const applyStatus = useCallback((next: SwarmStatus) => {
+    setStatus(next);
+    setError(null);
+
+    const run = next.run;
+    const prev = lastSeenRef.current;
+    const active = isActiveRun(run);
+    // Un run (re)démarré après l'invocation → fin de la fenêtre d'attente.
+    if (run && active && (!prev || prev.id !== run.id || prev.updated !== run.updated_at)) {
+      setAwaitingUntil(0);
+    }
+    // Transition actif → terminé : rafraîchir la conversation (3 reviews signées).
+    if (prev?.active && run && !active) {
+      setAwaitingUntil(0);
+      onSettledRef.current?.();
+    }
+    lastSeenRef.current = run ? { id: run.id, updated: run.updated_at, active } : null;
+  }, []);
+
   const fetchStatus = useCallback(async () => {
     try {
       const next = await getSwarmStatus(owner, repo, number);
       if (!mountedRef.current) return;
-      setStatus(next);
-      setError(null);
-
-      const run = next.run;
-      const prev = lastSeenRef.current;
-      const active = isActiveRun(run);
-      // Un run (re)démarré après l'invocation → fin de la fenêtre d'attente.
-      if (run && active && (!prev || prev.id !== run.id || prev.updated !== run.updated_at)) {
-        setAwaitingUntil(0);
-      }
-      // Transition actif → terminé : rafraîchir la conversation (3 reviews signées).
-      if (prev?.active && run && !active) {
-        setAwaitingUntil(0);
-        onSettledRef.current?.();
-      }
-      lastSeenRef.current = run ? { id: run.id, updated: run.updated_at, active } : null;
+      applyStatus(next);
     } catch (err) {
       if (mountedRef.current) setError(err instanceof Error ? err.message : "Erreur inconnue");
     } finally {
       if (mountedRef.current) setLoading(false);
     }
-  }, [owner, repo, number]);
+  }, [owner, repo, number, applyStatus]);
 
-  // Chargement initial.
+  // Chargement initial — setState uniquement dans les callbacks asynchrones (Phase D3).
   useEffect(() => {
     mountedRef.current = true;
-    fetchStatus();
+    let cancelled = false;
+    getSwarmStatus(owner, repo, number)
+      .then((next) => {
+        if (!cancelled) applyStatus(next);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : "Erreur inconnue");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
     return () => {
+      cancelled = true;
       mountedRef.current = false;
     };
-  }, [fetchStatus]);
+  }, [owner, repo, number, applyStatus]);
 
   // Polling uniquement pendant une délibération ou juste après une invocation.
   const deliberating = isActiveRun(status?.run);

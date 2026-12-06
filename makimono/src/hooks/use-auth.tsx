@@ -10,7 +10,9 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import {
@@ -49,44 +51,62 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+// Phase D3 — « hydraté » : false au rendu serveur et à l'hydratation, true ensuite.
+const noopSubscribe = () => () => { };
+
+/** État confirmé (API /me, login, logout…) ; `null` = pas encore résolu. */
+type ResolvedAuth = { user: AuthActor | null } | null;
+
 // ── Provider ─────────────────────────────────────────────────
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<AuthActor | null>(null);
-  const [loading, setLoading] = useState(true);
+  const hydrated = useSyncExternalStore(noopSubscribe, () => true, () => false);
+  const [resolved, setResolved] = useState<ResolvedAuth>(null);
 
-  // Hydrate auth state on mount
+  // Instant display from cache (localStorage), lu une fois après hydratation.
+  const storage = useMemo(
+    () => (hydrated ? { hasToken: !!getToken(), cached: getStoredUser() } : null),
+    [hydrated],
+  );
+
+  // Validate token against API — setState uniquement dans les callbacks asynchrones.
   useEffect(() => {
-    const token = getToken();
-    if (!token) {
-      setLoading(false);
-      return;
-    }
-
-    // Instant display from cache
-    const cached = getStoredUser();
-    if (cached) setUser(cached);
-
-    // Validate token against API
+    if (!getToken()) return;
+    let cancelled = false;
     fetchMe()
       .then((actor) => {
-        setUser(actor);
         setStoredUser(actor);
+        if (!cancelled) setResolved({ user: actor });
       })
       .catch(() => {
         // Token expired or invalid
         clearToken();
-        setUser(null);
-      })
-      .finally(() => setLoading(false));
+        if (!cancelled) setResolved({ user: null });
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
+
+  // Connexion hors provider (callback OAuth GitHub) : la page émet `auth-change`
+  // après avoir stocké le JWT → on relit le stockage (Phase D3, aucun écouteur avant).
+  useEffect(() => {
+    const onAuthChange = () => setResolved({ user: getToken() ? getStoredUser() : null });
+    window.addEventListener("auth-change", onAuthChange);
+    return () => window.removeEventListener("auth-change", onAuthChange);
+  }, []);
+
+  // ── Dérivation ──────────────────────────────────────────────
+  const user = resolved ? resolved.user : storage?.hasToken ? storage.cached : null;
+  const loading = !storage || (storage.hasToken && resolved === null);
+  const setUser = useCallback((u: AuthActor | null) => setResolved({ user: u }), []);
 
   const login = useCallback(async (email: string, password: string) => {
     const result = await apiLogin({ email, password });
     setToken(result.token);
     setStoredUser(result.actor);
     setUser(result.actor);
-  }, []);
+  }, [setUser]);
 
   const register = useCallback(
     async (data: {
@@ -100,13 +120,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setStoredUser(result.actor);
       setUser(result.actor);
     },
-    []
+    [setUser]
   );
 
   const logout = useCallback(() => {
     clearToken();
     setUser(null);
-  }, []);
+  }, [setUser]);
 
   const refresh = useCallback(async () => {
     try {
@@ -117,7 +137,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       clearToken();
       setUser(null);
     }
-  }, []);
+  }, [setUser]);
 
   return (
     <AuthContext.Provider value={{ user, loading, login, register, logout, refresh }}>

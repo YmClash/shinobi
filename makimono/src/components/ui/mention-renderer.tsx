@@ -57,11 +57,12 @@ export function MentionRenderer({ text, className, validatedMentions }: MentionR
   const parts: React.ReactNode[] = [];
   let lastIndex = 0;
 
-  // Reset regex state
-  MENTION_RE.lastIndex = 0;
+  // Regex locale (Phase D3) : la regex globale exportée est partagée — on ne
+  // modifie jamais son `lastIndex` pendant le rendu.
+  const mentionRe = new RegExp(MENTION_RE.source, MENTION_RE.flags);
 
   let match: RegExpExecArray | null;
-  while ((match = MENTION_RE.exec(text)) !== null) {
+  while ((match = mentionRe.exec(text)) !== null) {
     const fullMatch = match[0];
     const mentionWithAt = match[1]; // "@handle" ou "@user@domain"
     const rawHandle = match[2]; // "handle" ou "user@domain"
