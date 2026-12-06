@@ -16,7 +16,6 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import {
   Search,
-  Download,
   GitBranch,
   History,
   BrainCircuit,
@@ -247,7 +246,7 @@ git checkout -b main`}</pre>
                   <span className="ex-step-label">Authentification (PAT)</span>
                 </div>
                 <p className="ex-step-desc">
-                  Créez un <a href="/settings/tokens" className="ex-step-link">Personal Access Token</a> puis configurez Git :
+                  Créez un <Link href="/settings/tokens" className="ex-step-link">Personal Access Token</Link> puis configurez Git :
                 </p>
                 <div className="ex-code-block">
                   <pre>{`# Option A : Git credential store (persistant)

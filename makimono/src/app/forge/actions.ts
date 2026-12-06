@@ -8,8 +8,6 @@
 // serveur depuis le token — jamais envoyé par le client.
 // ═══════════════════════════════════════════════════════════════
 
-import { cookies } from "next/headers";
-
 const TAIJUTSU_URL = process.env.TAIJUTSU_URL || "http://localhost:3000";
 
 export interface ForgeRepoResult {

@@ -1,7 +1,6 @@
 "use client";
 
 import { useState, useCallback } from "react";
-import { Badge } from "@/components/ui/badge";
 
 // ═══════════════════════════════════════════════════════════════
 // CreateRepoForm — Inline form for creating a new repository

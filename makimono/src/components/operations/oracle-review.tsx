@@ -5,7 +5,6 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useOperationReviews } from "@/hooks/use-api";
-import type { Review } from "@/lib/api";
 
 // ── Types ───────────────────────────────────────────────────
 

@@ -6,7 +6,7 @@
 // Uses @floating-ui for rock-solid positioning.
 // ═══════════════════════════════════════════════════════════════
 
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useRef, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import {
   useFloating,

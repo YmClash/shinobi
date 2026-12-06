@@ -14,9 +14,7 @@ import {
   useTransition,
 } from "react";
 import {
-  type MergeRequest,
   type MrDetail,
-  type MrReview,
   type MrStatus,
   type MrVerdict,
   type MergeStrategy,

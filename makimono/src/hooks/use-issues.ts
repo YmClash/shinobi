@@ -7,7 +7,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  type Issue, type IssueDetail, type IssueStatus, type IssueLabel,
+  type IssueDetail, type IssueStatus, type IssueLabel,
   type IssueListResponse,
   listIssues, getIssue, listLabels,
 } from "@/lib/issue-api";

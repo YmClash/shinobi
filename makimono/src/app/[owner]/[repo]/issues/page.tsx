@@ -6,7 +6,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { useState } from "react";
-import { useParams, useRouter } from "next/navigation";
+import { useParams } from "next/navigation";
 import Link from "next/link";
 import { useIssues } from "@/hooks/use-issues";
 import { IssueStatusBadge } from "@/components/issue/issue-status-badge";
@@ -16,7 +16,6 @@ type Tab = "open" | "closed" | "all";
 
 export default function IssuesPage() {
   const params = useParams<{ owner: string; repo: string }>();
-  const router = useRouter();
   const [tab, setTab] = useState<Tab>("open");
 
   const statusFilter: IssueStatus | undefined =

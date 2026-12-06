@@ -2,7 +2,6 @@ import { notFound } from "next/navigation";
 import { Metadata } from "next";
 import Link from "next/link";
 import { getActorProfile, listRepositories, type ActorProfile } from "@/lib/api";
-import { getBaseUrl } from "@/lib/api";
 import { RepoCard } from "@/components/forge/repo-card";
 import { ProfileTimeline } from "@/components/profile/profile-timeline";
 
@@ -104,9 +103,12 @@ export default async function ProfilePage({ params }: ProfilePageProps) {
           <div className="flex items-end gap-4 mb-4">
             {/* Avatar */}
             {profile.actor.avatar_url ? (
+              // eslint-disable-next-line @next/next/no-img-element -- avatar fédéré (domaine arbitraire) : incompatible avec les remotePatterns de next/image
               <img
                 src={profile.actor.avatar_url}
                 alt={profile.actor.display_name}
+                loading="lazy"
+                referrerPolicy="no-referrer"
                 className="w-20 h-20 rounded-2xl border-4 border-card shadow-lg object-cover"
               />
             ) : (

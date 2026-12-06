@@ -8,6 +8,7 @@
 
 import { useEffect, useState, useRef } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
+import Link from "next/link";
 import { Suspense } from "react";
 import {
   exchangeGitHubCode,
@@ -81,13 +82,14 @@ function GitHubCallbackInner() {
               <span>{error}</span>
             </div>
             <div className="auth-footer" style={{ marginTop: "1.5rem", display: "flex", flexDirection: "column", gap: "0.75rem", alignItems: "center" }}>
-              <a href="/login" className="auth-link">
+              {/* Lien client : on est en erreur, aucun JWT n'a été stocké → aucun contexte d'auth à rafraîchir. */}
+              <Link href="/login" className="auth-link">
                 ← Retour à la connexion
-              </a>
+              </Link>
               <button
                 onClick={() => {
-                  // Retry: get a new OAuth URL and redirect
-                  window.location.href = "/login";
+                  // Retry: get a new OAuth URL and redirect (rechargement complet volontaire)
+                  window.location.assign(new URL("/login", window.location.origin));
                 }}
                 className="auth-link"
                 style={{ cursor: "pointer", background: "none", border: "none", font: "inherit" }}

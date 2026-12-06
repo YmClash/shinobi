@@ -9,7 +9,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type Notification,
   type NotificationsResponse,
-  type UnreadCountResponse,
   fetchNotifications,
   fetchUnreadCount,
   markNotificationRead,

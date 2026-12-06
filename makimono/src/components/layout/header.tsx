@@ -54,9 +54,12 @@ export function Header() {
                   title="Voir mon profil"
                 >
                   {user.avatar_url ? (
+                    // eslint-disable-next-line @next/next/no-img-element -- avatar fédéré (domaine arbitraire) : incompatible avec les remotePatterns de next/image
                     <img
                       src={user.avatar_url}
                       alt={user.handle}
+                      loading="lazy"
+                      referrerPolicy="no-referrer"
                       className="header-user-avatar-img"
                     />
                   ) : (

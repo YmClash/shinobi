@@ -275,7 +275,7 @@ export function renderContent(text: string): ReactNode {
 }
 
 export function simpleMarkdownToHtml(md: string): string {
-  let html = md
+  const html = md
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
     .replace(/```(\w*)\n([\s\S]*?)```/g, '<pre class="md-code-block"><code>$2</code></pre>')
     .replace(/^#### (.+)$/gm, '<h4 class="md-h">$1</h4>')
