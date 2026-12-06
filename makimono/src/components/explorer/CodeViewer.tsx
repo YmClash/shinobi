@@ -4,6 +4,8 @@
 // CodeViewer — Vue fichier style GitHub × SHINOBI
 // Header : nom + langage + taille + boutons Copy/Raw/Tensai
 // Corps  : numéros de ligne + Shiki (lazy) ou fallback plain
+// Phase D8-fix : fichiers Markdown (README.md…) affichés en APERÇU par défaut
+//   via <SafeMarkdown /> (aucun HTML brut), bascule « Code » pour la source.
 // ═══════════════════════════════════════════════════════════════
 
 import React, { useEffect, useState } from "react";
@@ -14,8 +16,15 @@ import {
   FileCode,
   Sparkles,
   Code,
+  Eye,
 } from "lucide-react";
 import { decodeBase64 } from "@/lib/explorer-api";
+import { SafeMarkdown } from "@/components/ui/safe-markdown";
+
+/** Fichier Markdown (aperçu rendu disponible). */
+function isMarkdownFile(path: string, language: string | null): boolean {
+  return language === "markdown" || /\.(md|markdown|mdx)$/i.test(path);
+}
 
 interface CodeViewerProps {
   path: string;
@@ -38,6 +47,9 @@ export default function CodeViewer({
   const [highlightedHtml, setHighlightedHtml] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [rawMode, setRawMode] = useState(false);
+  const isMarkdown = isMarkdownFile(path, language);
+  const [showSource, setShowSource] = useState(false);
+  const previewing = isMarkdown && !showSource;
 
   const content = isText ? decodeBase64(contentB64) : null;
   const filename = path.split("/").pop() ?? path;
@@ -45,7 +57,7 @@ export default function CodeViewer({
 
   // ── Shiki lazy-load (dual-theme via CSS variables) ────────────
   useEffect(() => {
-    if (!content || !isText || rawMode) return;
+    if (!content || !isText || rawMode || previewing) return;
     let cancelled = false;
     (async () => {
       try {
@@ -57,7 +69,7 @@ export default function CodeViewer({
       }
     })();
     return () => { cancelled = true; };
-  }, [content, language, isText, rawMode]);
+  }, [content, language, isText, rawMode, previewing]);
 
   // ── Helpers ──────────────────────────────────────────────────
   const formatSize = (b: number) => {
@@ -117,15 +129,29 @@ export default function CodeViewer({
             {copied ? <Check size={15} /> : <Copy size={15} />}
           </button>
 
+          {/* Aperçu / Code (Markdown uniquement) */}
+          {isMarkdown && (
+            <button
+              className={`cv-btn ${previewing ? "cv-btn-active" : ""}`}
+              onClick={() => setShowSource((s) => !s)}
+              title={previewing ? "Afficher la source" : "Afficher l'aperçu"}
+            >
+              {previewing ? <Code size={14} /> : <Eye size={14} />}
+              <span>{previewing ? "Code" : "Aperçu"}</span>
+            </button>
+          )}
+
           {/* Raw / Highlighted toggle */}
-          <button
-            className={`cv-btn cv-btn-raw ${rawMode ? "cv-btn-active" : ""}`}
-            onClick={() => setRawMode((r) => !r)}
-            title="Affichage brut"
-          >
-            <Code size={14} />
-            <span>Raw</span>
-          </button>
+          {!previewing && (
+            <button
+              className={`cv-btn cv-btn-raw ${rawMode ? "cv-btn-active" : ""}`}
+              onClick={() => setRawMode((r) => !r)}
+              title="Affichage brut"
+            >
+              <Code size={14} />
+              <span>Raw</span>
+            </button>
+          )}
 
           {/* Tensai IA */}
           <button
@@ -141,10 +167,15 @@ export default function CodeViewer({
 
       {/* ── Corps du code ──────────────────────────── */}
       <div className="cv-body">
-        {!rawMode && highlightedHtml ? (
+        {previewing ? (
+          // Aperçu Markdown sécurisé — CodeViewer sert aussi aux artefacts IA (IPFS) :
+          // images distantes NON chargées (lien 🖼️ explicite), anti-exfiltration.
+          <SafeMarkdown text={content ?? ""} className="cv-markdown" />
+        ) : !rawMode && highlightedHtml ? (
           // Shiki rendu
           <div
             className="cv-shiki"
+            // eslint-disable-next-line react/no-danger -- Phase D8 : HTML généré par Shiki `codeToHtml` (code échappé, aucun transformer), jamais issu de Markdown ni d'un LLM
             dangerouslySetInnerHTML={{ __html: highlightedHtml }}
           />
         ) : (

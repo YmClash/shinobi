@@ -17,6 +17,7 @@
 
 import React, { useState, useRef, useEffect, useCallback } from "react";
 import { createPortal } from "react-dom";
+import { SafeMarkdown, type SafeMarkdownClassNames } from "@/components/ui/safe-markdown";
 import {
   X,
   Sparkles,
@@ -428,12 +429,9 @@ export default function SenseiPanel({
                         </div>
                       );
                     })()}
-                    <div
-                      className="sensei-msg-md"
-                      dangerouslySetInnerHTML={{
-                        __html: simpleMarkdown(msg.content),
-                      }}
-                    />
+                    {/* Phase D8 — Markdown sécurisé (aucun HTML brut, pas d'image distante) ;
+                        SafeMarkdown est mémoïsé : seule la bulle en streaming est re-parsée. */}
+                    <SafeMarkdown text={msg.content} className="sensei-msg-md" classNames={SENSEI_MD_CLASSES} />
                     {msg.isStreaming && (
                       <span className="sensei-cursor" />
                     )}
@@ -550,17 +548,10 @@ export default function SenseiPanel({
   );
 }
 
-// ── Simple Markdown → HTML (inline, no deps) ─────────────────
-function simpleMarkdown(text: string): string {
-  return text
-    .replace(
-      /```(\w+)?\n([\s\S]*?)```/g,
-      '<pre class="sensei-code-block"><code>$2</code></pre>',
-    )
-    .replace(/`([^`]+)`/g, '<code class="sensei-inline-code">$1</code>')
-    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/\*([^*]+)\*/g, "<em>$1</em>")
-    .replace(/## (.+)/g, '<h4 class="sensei-md-h2">$1</h4>')
-    .replace(/### (.+)/g, '<h5 class="sensei-md-h3">$1</h5>')
-    .replace(/\n/g, "<br/>");
-}
+// ── Markdown des réponses (Phase D8) — constante de module (mémoïsation) ──
+const SENSEI_MD_CLASSES: SafeMarkdownClassNames = {
+  h2: "sensei-md-h2",
+  h3: "sensei-md-h3",
+  pre: "sensei-code-block",
+  code: "sensei-inline-code",
+};

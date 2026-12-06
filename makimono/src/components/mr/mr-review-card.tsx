@@ -5,8 +5,7 @@
 // Phase 43 — verdict 💬 comment, handle, badge 🐝 Swarm, corps Markdown
 // ═══════════════════════════════════════════════════════════════
 
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { SafeMarkdown } from "@/components/ui/safe-markdown";
 import type { MrReview } from "@/lib/mr-api";
 import { judgeByHandle } from "@/lib/swarm-api";
 
@@ -64,9 +63,8 @@ export function MrReviewCard({ review }: MrReviewCardProps) {
       </div>
       {review.body &&
         (isBot ? (
-          <div className="mr-review-body mr-review-markdown">
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>{review.body}</ReactMarkdown>
-          </div>
+          // Phase D8 — sortie LLM : Markdown sécurisé, aucune image distante chargée.
+          <SafeMarkdown text={review.body} className="mr-review-body mr-review-markdown" />
         ) : (
           <div className="mr-review-body">{review.body}</div>
         ))}

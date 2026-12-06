@@ -10,15 +10,19 @@
 // - seuls les handles validés par le backend (AST Rust) deviennent des liens ;
 // - `@user@domain` (que GFM transforme en lien mailto) est récupéré.
 //
-// Sécurité : PAS de `rehype-raw` → le HTML brut n'est jamais interprété ;
-// `urlTransform` par défaut de react-markdown (bloque `javascript:`).
+// Sécurité (Phase D8) : rendu délégué à <SafeMarkdown /> — pas de
+// `rehype-raw`, `urlTransform` en liste blanche, politique de liens fixe.
+// Images autorisées ici (contenu d'auteur humain : descriptions, commentaires).
 // ═══════════════════════════════════════════════════════════════
 
-import Link from "next/link";
-import ReactMarkdown, { type Components, type Options } from "react-markdown";
-import remarkBreaks from "remark-breaks";
-import remarkGfm from "remark-gfm";
-import { MENTION_RE } from "@/components/ui/mention-renderer";
+import { useMemo } from "react";
+import type { Options } from "react-markdown";
+import { SafeMarkdown } from "@/components/ui/safe-markdown";
+
+// Regex JS côté client — miroir du parseur Rust
+// Capture @handle ou @user@domain.tld
+// Phase D8 — déplacée depuis l'ancien MentionRenderer (supprimé, code mort).
+export const MENTION_RE = /(?:^|[\s(\[{])(@([a-zA-Z0-9_-]+(?:@[a-zA-Z0-9][a-zA-Z0-9._-]+)?))/g;
 
 // ── Plugin remark : mentions validées ────────────────────────
 
@@ -112,27 +116,6 @@ function remarkValidatedMentions(options: { validated: Set<string> }) {
   };
 }
 
-// ── Rendu des liens ──────────────────────────────────────────
-
-const components: Components = {
-  // `node` (AST hast) est retiré pour ne pas finir en attribut DOM.
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  a({ node: _node, href, children, ...rest }) {
-    if (href && href.startsWith("/") && !href.startsWith("//")) {
-      return (
-        <Link href={href} {...rest}>
-          {children}
-        </Link>
-      );
-    }
-    return (
-      <a href={href} target="_blank" rel="noopener noreferrer nofollow" {...rest}>
-        {children}
-      </a>
-    );
-  },
-};
-
 // ── Composant ────────────────────────────────────────────────
 
 interface MarkdownWithMentionsProps {
@@ -145,18 +128,12 @@ interface MarkdownWithMentionsProps {
 }
 
 export function MarkdownWithMentions({ text, validatedMentions, className }: MarkdownWithMentionsProps) {
-  if (!text) return null;
-  const validated = new Set(validatedMentions ?? []);
-  const plugins: RemarkPlugin[] = [
-    remarkGfm,
-    remarkBreaks,
-    [remarkValidatedMentions, { validated }] as unknown as RemarkPlugin,
-  ];
-  return (
-    <div className={`shinobi-markdown${className ? ` ${className}` : ""}`}>
-      <ReactMarkdown remarkPlugins={plugins} components={components}>
-        {text}
-      </ReactMarkdown>
-    </div>
-  );
+  // Plugin mémoïsé sur le contenu de la liste (pas sur l'identité du tableau).
+  const key = (validatedMentions ?? []).join("\u0000");
+  const plugins = useMemo<RemarkPlugin[]>(() => {
+    const validated = new Set(key ? key.split("\u0000") : []);
+    return [[remarkValidatedMentions, { validated }] as unknown as RemarkPlugin];
+  }, [key]);
+
+  return <SafeMarkdown text={text} className={className} allowImages extraRemarkPlugins={plugins} />;
 }

@@ -8,6 +8,7 @@
 
 import React, { useState, useRef, useEffect } from "react";
 import { createPortal } from "react-dom";
+import { SafeMarkdown, type SafeMarkdownClassNames } from "@/components/ui/safe-markdown";
 import {
   X,
   Sparkles,
@@ -213,12 +214,8 @@ export default function TensaiPanel({
                 ) : msg.role === "system" ? (
                   <p className="tensai-msg-error">{msg.content}</p>
                 ) : (
-                  <div
-                    className="tensai-msg-md"
-                    dangerouslySetInnerHTML={{
-                      __html: simpleMarkdown(msg.content),
-                    }}
-                  />
+                  // Phase D8 — Markdown sécurisé (aucun HTML brut, pas d'image distante)
+                  <SafeMarkdown text={msg.content} className="tensai-msg-md" classNames={TENSAI_MD_CLASSES} />
                 )}
               </div>
               <span className="tensai-msg-time">
@@ -269,12 +266,8 @@ export default function TensaiPanel({
   );
 }
 
-// ── Simple Markdown → HTML (inline, no deps) ─────────────────
-function simpleMarkdown(text: string): string {
-  return text
-    .replace(/```(\w+)?\n([\s\S]*?)```/g, '<pre class="tensai-code-block"><code>$2</code></pre>')
-    .replace(/`([^`]+)`/g, '<code class="tensai-inline-code">$1</code>')
-    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/\*([^*]+)\*/g, "<em>$1</em>")
-    .replace(/\n/g, "<br/>");
-}
+// ── Markdown des réponses (Phase D8) — constante de module (mémoïsation) ──
+const TENSAI_MD_CLASSES: SafeMarkdownClassNames = {
+  pre: "tensai-code-block",
+  code: "tensai-inline-code",
+};

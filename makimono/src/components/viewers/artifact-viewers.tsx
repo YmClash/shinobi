@@ -1,6 +1,7 @@
 "use client";
 
 import { type ReactNode } from "react";
+import { SafeMarkdown, type SafeMarkdownClassNames } from "@/components/ui/safe-markdown";
 
 // ── Types ────────────────────────────────────────────────────────────────
 
@@ -85,15 +86,28 @@ export function ChatBubbleViewer({ messages, filename }: { messages: ChatMessage
 
 // ── Markdown Viewer ──────────────────────────────────────────────────────
 
+// Phase D8 — artefacts produits par des agents IA : Markdown sécurisé, aucune
+// image distante chargée ; classes md-* conservées (thèmes).
+const ARTIFACT_MD_CLASSES: SafeMarkdownClassNames = {
+  h1: "md-h",
+  h2: "md-h",
+  h3: "md-h",
+  h4: "md-h",
+  p: "md-p",
+  li: "md-li",
+  pre: "md-code-block",
+  code: "md-inline-code",
+  hr: "md-hr",
+};
+
 export function MarkdownViewer({ content, filename }: { content: string; filename: string }) {
-  const html = simpleMarkdownToHtml(content);
   return (
     <div className="md-viewer">
       <div className="md-viewer-header">
         <span className="md-viewer-header-icon">📝</span>
         <span>{filename}</span>
       </div>
-      <div className="md-viewer-body" dangerouslySetInnerHTML={{ __html: html }} />
+      <SafeMarkdown text={content} className="md-viewer-body" classNames={ARTIFACT_MD_CLASSES} />
     </div>
   );
 }
@@ -272,24 +286,6 @@ export function renderContent(text: string): ReactNode {
       </span>
     );
   });
-}
-
-export function simpleMarkdownToHtml(md: string): string {
-  const html = md
-    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-    .replace(/```(\w*)\n([\s\S]*?)```/g, '<pre class="md-code-block"><code>$2</code></pre>')
-    .replace(/^#### (.+)$/gm, '<h4 class="md-h">$1</h4>')
-    .replace(/^### (.+)$/gm, '<h3 class="md-h">$1</h3>')
-    .replace(/^## (.+)$/gm, '<h2 class="md-h">$1</h2>')
-    .replace(/^# (.+)$/gm, '<h1 class="md-h">$1</h1>')
-    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-    .replace(/\*(.+?)\*/g, "<em>$1</em>")
-    .replace(/`([^`]+)`/g, '<code class="md-inline-code">$1</code>')
-    .replace(/^- (.+)$/gm, '<li class="md-li">$1</li>')
-    .replace(/^---$/gm, '<hr class="md-hr" />')
-    .replace(/\n\n/g, '</p><p class="md-p">')
-    .replace(/\n/g, "<br />");
-  return `<p class="md-p">${html}</p>`;
 }
 
 const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp"]);

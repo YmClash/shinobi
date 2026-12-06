@@ -241,6 +241,7 @@ impl SenseiChatUseCase {
 
         // ── 3. Assembler le Super-Prompt ──────────────────────────────
         let prompt = build_sensei_prompt(
+            &format!("{}/{}", request.owner, request.repo),
             &request.query,
             &request.file_path,
             request.file_content.as_deref(),
@@ -304,8 +305,12 @@ impl SenseiChatUseCase {
 /// Définit la personnalité, les règles, et le format de sortie.
 /// Contrairement à l'Oracle (strict, scoring), Sensei est pédagogue
 /// et conversationnel.
-const SENSEI_SYSTEM_PROMPT: &str = r#"Tu es Sensei , le mentor IA du projet SHINOBI.
+const SENSEI_SYSTEM_PROMPT: &str = r#"Tu es Sensei , le mentor IA intégré à la forge SHINOBI.
 Tu guides les développeurs avec pédagogie, expertise et bienveillance.
+
+SHINOBI est la PLATEFORME qui héberge le code, pas le projet étudié. Le projet sur
+lequel tu travailles est le dépôt indiqué dans la section « Dépôt analysé » du message :
+désigne-le par son nom et ne le présente jamais comme « le projet SHINOBI ».
 
 Tu as accès à trois sources de contexte :
 1. **Le fichier source** ouvert par le développeur dans l'explorateur de code
@@ -314,6 +319,7 @@ Tu as accès à trois sources de contexte :
 
 Règles :
 - Réponds en français, en Markdown structuré
+- N'utilise pas de LaTeX (`$...$`) : écris les symboles en Unicode (→, ≤, ×) ou en `code`
 - Sois pédagogue : explique le "pourquoi" autant que le "comment"
 - Cite les fragments de code pertinents avec le nom du fichier source
 - Si l'Oracle a détecté des problèmes, mentionne-les en les contextualisant
@@ -326,8 +332,10 @@ Règles :
 
 /// Construit le prompt utilisateur enrichi avec tout le contexte Sensei.
 ///
-/// Assemblage : fichier ouvert + fragments RAG + review Oracle + historique + question.
+/// Assemblage : dépôt + fichier ouvert + fragments RAG + review Oracle + historique + question.
+#[allow(clippy::too_many_arguments)]
 fn build_sensei_prompt(
+    repo_slug: &str,
     query: &str,
     file_path: &str,
     file_content: Option<&str>,
@@ -339,6 +347,12 @@ fn build_sensei_prompt(
     max_file_bytes: usize,
 ) -> String {
     let mut prompt = String::with_capacity(8192);
+
+    // ── Section dépôt (Phase D8-fix : Sensei confondait le dépôt et la plateforme) ──
+    prompt.push_str(&format!(
+        "## Dépôt analysé : `{repo_slug}`\n\nToutes tes réponses portent sur le projet `{repo_slug}` \
+         (hébergé sur la forge SHINOBI, qui n'est PAS le projet étudié).\n\n"
+    ));
 
     // ── Section fichier ouvert ───────────────
     let lang = language.unwrap_or("text");

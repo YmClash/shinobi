@@ -2025,6 +2025,13 @@ html * {
   display: flex;
 }
 
+/* Phase D8-fix — aperçu Markdown (README.md…) via <SafeMarkdown /> */
+.cv-markdown {
+  padding: 1.25rem 1.5rem;
+  max-width: 980px;
+  font-size: 0.9rem;
+}
+
 .cv-gutter {
   display: flex;
   flex-direction: column;

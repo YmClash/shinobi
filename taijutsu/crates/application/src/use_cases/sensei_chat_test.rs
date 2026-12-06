@@ -18,7 +18,7 @@ use domain::ports::llm_service::LlmStreamChunk;
 use domain::ports::repository::OperationRepository;
 use domain::ports::review_repository::{OperationReview, ReviewRepository, ScorePoint};
 
-use super::{SenseiChatRequest, SenseiChatUseCase, SENSEI_PRIVACY_DENIED};
+use super::{SenseiChatRequest, SenseiChatUseCase, SENSEI_PRIVACY_DENIED, SENSEI_SYSTEM_PROMPT};
 use crate::use_cases::llm_privacy::test_support::{as_dyn, SpyLlm};
 use crate::use_cases::llm_privacy::PrivacyMode;
 use crate::use_cases::search_chunks::SearchChunksUseCase;
@@ -267,7 +267,7 @@ async fn missing_oracle_review_degrades_gracefully() {
 
 #[test]
 fn prompt_omits_oracle_section_when_no_review() {
-    let prompt = super::build_sensei_prompt("Q ?", "src/lib.rs", None, Some("rust"), &[], None, None, &[], 12_000);
+    let prompt = super::build_sensei_prompt("naruto/kunai-calc", "Q ?", "src/lib.rs", None, Some("rust"), &[], None, None, &[], 12_000);
     assert!(!prompt.contains("Évaluation de l'Oracle"));
     assert!(prompt.contains("Question du développeur"));
 }
@@ -277,7 +277,7 @@ fn prompt_omits_oracle_section_when_no_review() {
 fn prompt_truncates_file_on_char_boundary() {
     let content = format!("{}🥷{}", "a".repeat(11_998), "b".repeat(100));
     let prompt = super::build_sensei_prompt(
-        "Q ?", "src/lib.rs", Some(&content), Some("rust"), &[], None, None, &[], 12_000,
+        "naruto/kunai-calc", "Q ?", "src/lib.rs", Some(&content), Some("rust"), &[], None, None, &[], 12_000,
     );
     assert!(prompt.contains("[tronqué"));
 }
@@ -299,7 +299,27 @@ fn prompt_truncates_rag_chunk_on_char_boundary() {
         similarity: 0.8,
     };
     let prompt = super::build_sensei_prompt(
-        "Q ?", "src/lib.rs", None, Some("rust"), &[similar], None, None, &[], 12_000,
+        "naruto/kunai-calc", "Q ?", "src/lib.rs", None, Some("rust"), &[similar], None, None, &[], 12_000,
     );
     assert!(prompt.contains(&format!("{}...", "a".repeat(499))));
+}
+
+/// Phase D8-fix — Sensei présentait le dépôt comme « le projet SHINOBI » :
+/// le prompt nomme désormais le dépôt analysé.
+#[test]
+fn prompt_names_the_current_repository() {
+    let prompt = super::build_sensei_prompt(
+        "naruto/kunai-calc", "Q ?", "README.md", None, Some("markdown"), &[], None, None, &[], 12_000,
+    );
+    assert!(prompt.starts_with("## Dépôt analysé : `naruto/kunai-calc`"));
+    assert!(prompt.contains("n'est PAS le projet étudié"));
+}
+
+/// Phase D8-fix — le prompt système distingue la plateforme du projet étudié
+/// et proscrit le LaTeX (non rendu par Makimono).
+#[test]
+fn system_prompt_distinguishes_platform_from_repository() {
+    assert!(!SENSEI_SYSTEM_PROMPT.contains("mentor IA du projet SHINOBI"));
+    assert!(SENSEI_SYSTEM_PROMPT.contains("Dépôt analysé"));
+    assert!(SENSEI_SYSTEM_PROMPT.contains("LaTeX"));
 }

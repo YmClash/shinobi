@@ -1,75 +1,84 @@
 /* ═══════════════════════════════════════════════════════════════
    Phase 43-D — Markdown partagé (descriptions MR/issue, commentaires) 📝
-   Utilisé par <MarkdownWithMentions /> — aucun HTML brut n'est rendu.
+   Utilisé par <SafeMarkdown /> (Phase D8) — aucun HTML brut n'est rendu.
+   :where() → spécificité nulle : les classes dédiées (sensei-*, tensai-*,
+   oracle-md-*, md-*) passées via classNames gardent toujours la main.
    ═══════════════════════════════════════════════════════════════ */
 
-.shinobi-markdown { line-height: 1.6; overflow-wrap: anywhere; }
-.shinobi-markdown > :first-child { margin-top: 0; }
-.shinobi-markdown > :last-child { margin-bottom: 0; }
+:where(.shinobi-markdown) { line-height: 1.6; overflow-wrap: anywhere; }
+:where(.shinobi-markdown) > :first-child { margin-top: 0; }
+:where(.shinobi-markdown) > :last-child { margin-bottom: 0; }
 
-.shinobi-markdown h1,
-.shinobi-markdown h2,
-.shinobi-markdown h3,
-.shinobi-markdown h4 {
+:where(.shinobi-markdown) h1,
+:where(.shinobi-markdown) h2,
+:where(.shinobi-markdown) h3,
+:where(.shinobi-markdown) h4 {
   color: var(--foreground); font-weight: 700; line-height: 1.3;
   margin: 1rem 0 0.45rem;
 }
-.shinobi-markdown h1 { font-size: 1.15rem; }
-.shinobi-markdown h2 {
+:where(.shinobi-markdown) h1 { font-size: 1.15rem; }
+:where(.shinobi-markdown) h2 {
   font-size: 1.02rem; padding-bottom: 0.3rem;
   border-bottom: 1px solid oklch(from var(--border) l c h / 70%);
 }
-.shinobi-markdown h3 { font-size: 0.92rem; }
-.shinobi-markdown h4 { font-size: 0.85rem; color: var(--muted-foreground); }
+:where(.shinobi-markdown) h3 { font-size: 0.92rem; }
+:where(.shinobi-markdown) h4 { font-size: 0.85rem; color: var(--muted-foreground); }
 
-.shinobi-markdown p { margin: 0.45rem 0; }
-.shinobi-markdown strong { color: var(--foreground); font-weight: 650; }
+:where(.shinobi-markdown) p { margin: 0.45rem 0; }
+:where(.shinobi-markdown) strong { color: var(--foreground); font-weight: 650; }
 
-.shinobi-markdown ul,
-.shinobi-markdown ol { margin: 0.4rem 0; padding-left: 1.35rem; }
-.shinobi-markdown ul { list-style: disc; }
-.shinobi-markdown ol { list-style: decimal; }
-.shinobi-markdown li { margin: 0.15rem 0; }
-.shinobi-markdown li::marker { color: oklch(0.65 0.15 280); }
+:where(.shinobi-markdown) ul,
+:where(.shinobi-markdown) ol { margin: 0.4rem 0; padding-left: 1.35rem; }
+:where(.shinobi-markdown) ul { list-style: disc; }
+:where(.shinobi-markdown) ol { list-style: decimal; }
+:where(.shinobi-markdown) li { margin: 0.15rem 0; }
+:where(.shinobi-markdown) li::marker { color: oklch(0.65 0.15 280); }
 /* Task-lists GFM */
-.shinobi-markdown li:has(> input[type="checkbox"]) { list-style: none; margin-left: -1.2rem; }
-.shinobi-markdown input[type="checkbox"] { margin-right: 0.4rem; accent-color: oklch(0.6 0.2 280); }
+:where(.shinobi-markdown) li:has(> input[type="checkbox"]) { list-style: none; margin-left: -1.2rem; }
+:where(.shinobi-markdown) input[type="checkbox"] { margin-right: 0.4rem; accent-color: oklch(0.6 0.2 280); }
 
-.shinobi-markdown a { color: oklch(0.68 0.16 250); text-decoration: underline; text-underline-offset: 2px; }
-.shinobi-markdown a:hover { color: oklch(0.76 0.16 250); }
+:where(.shinobi-markdown) a { color: oklch(0.68 0.16 250); text-decoration: underline; text-underline-offset: 2px; }
+:where(.shinobi-markdown) a:hover { color: oklch(0.76 0.16 250); }
 /* Les mentions gardent leur style dédié (mention-link-*) */
-.shinobi-markdown a.mention-link { text-decoration: none; }
+:where(.shinobi-markdown) a.mention-link { text-decoration: none; }
 
-.shinobi-markdown code {
+:where(.shinobi-markdown) code {
   font-family: var(--font-mono); font-size: 0.85em;
   padding: 0.08rem 0.35rem; border-radius: 4px;
   background: oklch(from var(--foreground) l c h / 7%);
 }
-.shinobi-markdown pre {
+:where(.shinobi-markdown) pre {
   margin: 0.6rem 0; padding: 0.75rem 0.9rem; border-radius: 8px; overflow-x: auto;
   background: oklch(0.16 0.02 260); border: 1px solid var(--border);
 }
-.shinobi-markdown pre code { padding: 0; background: none; font-size: 0.78rem; color: oklch(0.9 0.02 260); }
+:where(.shinobi-markdown) pre code { padding: 0; background: none; font-size: 0.78rem; color: oklch(0.9 0.02 260); }
 
-.shinobi-markdown blockquote {
+:where(.shinobi-markdown) blockquote {
   margin: 0.6rem 0; padding: 0.35rem 0.8rem; border-radius: 0 6px 6px 0;
   border-left: 3px solid oklch(0.6 0.18 280);
   background: oklch(0.6 0.18 280 / 7%);
   color: var(--muted-foreground);
 }
-.shinobi-markdown blockquote p { margin: 0.2rem 0; }
+:where(.shinobi-markdown) blockquote p { margin: 0.2rem 0; }
 
-.shinobi-markdown hr {
+:where(.shinobi-markdown) hr {
   border: none; height: 1px; margin: 0.9rem 0;
   background: linear-gradient(90deg, transparent, var(--border), transparent);
 }
 
-.shinobi-markdown table {
+:where(.shinobi-markdown) table {
   width: 100%; margin: 0.6rem 0; border-collapse: collapse; font-size: 0.85em;
   display: block; overflow-x: auto;
 }
-.shinobi-markdown th,
-.shinobi-markdown td { padding: 0.35rem 0.6rem; border: 1px solid var(--border); text-align: left; vertical-align: top; }
-.shinobi-markdown th { background: oklch(from var(--foreground) l c h / 5%); font-weight: 650; }
+:where(.shinobi-markdown) th,
+:where(.shinobi-markdown) td { padding: 0.35rem 0.6rem; border: 1px solid var(--border); text-align: left; vertical-align: top; }
+:where(.shinobi-markdown) th { background: oklch(from var(--foreground) l c h / 5%); font-weight: 650; }
 
-.shinobi-markdown img { max-width: 100%; border-radius: 6px; }
+:where(.shinobi-markdown) img { max-width: 100%; border-radius: 6px; }
+
+/* Phase D8 — image distante NON chargée (anti-exfiltration) : lien explicite */
+:where(.shinobi-markdown) .safe-md-img-link {
+  display: inline-flex; align-items: center; gap: 0.25rem;
+  padding: 0.05rem 0.4rem; border-radius: 4px; font-size: 0.85em;
+  border: 1px dashed var(--border); color: var(--muted-foreground); text-decoration: none;
+}
