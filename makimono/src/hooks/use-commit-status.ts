@@ -51,9 +51,9 @@ export function useCombinedStatus(
     `commit-status:${owner}/${repo}:${commitId}`,
     () => getCombinedStatus(owner, repo, commitId),
     CacheTTL.SHORT,
-    // Polling intelligent (10s) uniquement si le statut est "pending" ;
-    // sinon pas de polling — le build est terminé (Phase D3 : un seul hook).
-    (data) => (data?.state === "pending" ? 10_000 : undefined),
+    // Polling intelligent (10s) uniquement si au moins un statut existe ET
+    // l'état combiné est "pending" (total_count === 0 renvoie "pending" sans CI).
+    (data) => (data && data.total_count > 0 && data.state === "pending" ? 10_000 : undefined),
     enabled,
   );
 }

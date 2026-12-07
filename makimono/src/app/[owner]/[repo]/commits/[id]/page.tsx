@@ -8,6 +8,7 @@ import {
   type Checkpoint,
 } from "@/lib/api";
 import { useOperation, useCommitDiff } from "@/hooks/use-api";
+import { CommitStatusBadge } from "@/components/infrastructure/commit-status-badge";
 import { UnifiedDiffViewer } from "@/components/operations/unified-diff-viewer";
 import {
   type Manifest,
@@ -207,6 +208,14 @@ export default function CommitDetailPage() {
               <span className="commit-date">{formatDate(op.created_at)}</span>
             </div>
             <div className="commit-detail-meta-right">
+              {/* Phase 39 / D9 : badge CI/CD combiné avec label et détail par contexte */}
+              <CommitStatusBadge
+                owner={owner}
+                repo={repo}
+                commitId={op.content_id}
+                showLabel
+                size="md"
+              />
               <div className="commit-sha-group">
                 <span className="commit-sha-label">commit</span>
                 <code className="commit-sha-full">{op.content_id}</code>

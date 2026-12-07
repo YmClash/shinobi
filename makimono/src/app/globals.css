@@ -4168,7 +4168,8 @@ html * {
   flex-direction: column;
   border: 1px solid var(--border);
   border-radius: 8px;
-  overflow: hidden;
+  /* Phase D9 : laisser les tooltips CommitStatusBadge dépasser au-dessus de la 1re ligne */
+  overflow: visible;
 }
 
 .commit-row {
@@ -4183,8 +4184,15 @@ html * {
   gap: 1rem;
 }
 
+.commit-row:first-child {
+  border-top-left-radius: 7px;
+  border-top-right-radius: 7px;
+}
+
 .commit-row:last-child {
   border-bottom: none;
+  border-bottom-left-radius: 7px;
+  border-bottom-right-radius: 7px;
 }
 
 .commit-row:hover {

@@ -6,8 +6,11 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { useRouter } from "next/navigation";
+import { useAuth } from "@/hooks/use-auth";
 import { useCombinedStatus } from "@/hooks/use-commit-status";
 import type { CommitStatusState } from "@/lib/commit-status-api";
+
+const SAFE_STATUS_URL = /^https?:\/\//i;
 
 // ── Props ────────────────────────────────────────────────────
 
@@ -57,9 +60,12 @@ export function CommitStatusBadge({
   size = "sm",
 }: CommitStatusBadgeProps) {
   const router = useRouter();
-  const { data, loading, error } = useCombinedStatus(owner, repo, commitId);
+  const { user } = useAuth();
+  // Phase D9 : éviter des 401 en rafale pour un visiteur anonyme (/statuses est authentifié)
+  const { data, loading, error } = useCombinedStatus(owner, repo, commitId, Boolean(user));
 
-  // Pas de statut → ne rien afficher (pas de CI configuré)
+  // Pas connecté ou pas de statut → ne rien afficher (pas de CI configuré)
+  if (!user) return null;
   if (!data && !loading) return null;
   if (error && !data) return null;
 
@@ -72,7 +78,8 @@ export function CommitStatusBadge({
     );
   }
 
-  if (!data) return null;
+  // Phase D9 : total_count === 0 renvoie state="pending" côté API → ne rien afficher
+  if (!data || data.total_count === 0) return null;
 
   const { state, total_count, statuses } = data;
   const config = STATE_CONFIG[state];
@@ -89,7 +96,7 @@ export function CommitStatusBadge({
     }
     // Phase D9 — Défense en profondeur : n'ouvrir que des URLs http(s)://
     const firstWithUrl = statuses.find(
-      (s) => s.target_url && /^https?:\/\//i.test(s.target_url),
+      (s) => s.target_url && SAFE_STATUS_URL.test(s.target_url),
     );
     if (firstWithUrl?.target_url) {
       window.open(firstWithUrl.target_url, "_blank", "noopener,noreferrer");
@@ -124,21 +131,38 @@ export function CommitStatusBadge({
           <div className="commit-status-tooltip__header">
             {config.icon} {config.label} — {total_count} check{total_count !== 1 ? "s" : ""}
           </div>
-          {statuses.map((s) => (
-            <div key={s.id} className="commit-status-tooltip__row">
-              <span
-                className={`commit-status-dot commit-status-dot--${s.state}`}
-                style={{ width: 8, height: 8 }}
-              />
-              <span className="commit-status-tooltip__context">{s.context}</span>
-              <span className={`commit-status-tooltip__state commit-status-tooltip__state--${s.state}`}>
-                {s.state}
-              </span>
-              {s.description && (
-                <span className="commit-status-tooltip__description">{s.description}</span>
-              )}
-            </div>
-          ))}
+          {statuses.map((s) => {
+            const safeUrl = s.target_url && SAFE_STATUS_URL.test(s.target_url) ? s.target_url : null;
+            return (
+              <div key={s.id} className="commit-status-tooltip__item">
+                <div className="commit-status-tooltip__row">
+                  <span
+                    className={`commit-status-dot commit-status-dot--${s.state}`}
+                    style={{ width: 8, height: 8 }}
+                  />
+                  <span className="commit-status-tooltip__context">{s.context}</span>
+                  <span className={`commit-status-tooltip__state commit-status-tooltip__state--${s.state}`}>
+                    {s.state}
+                  </span>
+                  {safeUrl && (
+                    <a
+                      href={safeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="commit-status-tooltip__link"
+                      onClick={(e) => e.stopPropagation()}
+                      title={`Ouvrir ${safeUrl}`}
+                    >
+                      ↗
+                    </a>
+                  )}
+                </div>
+                {s.description && (
+                  <div className="commit-status-tooltip__description">{s.description}</div>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
     </span>
