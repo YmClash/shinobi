@@ -45,6 +45,8 @@ export default function ExplorerFileClient({
         isText={isText}
         size={size}
         onTensaiClick={() => setIsSenseiOpen(true)}
+        // Phase D8 (Q2) : fichiers du dépôt = contenu d'auteur humain → images chargées
+        allowMarkdownImages
       />
       <SenseiPanel
         isOpen={isSenseiOpen}

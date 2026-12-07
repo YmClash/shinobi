@@ -6,6 +6,8 @@
 // Corps  : numéros de ligne + Shiki (lazy) ou fallback plain
 // Phase D8-fix : fichiers Markdown (README.md…) affichés en APERÇU par défaut
 //   via <SafeMarkdown /> (aucun HTML brut), bascule « Code » pour la source.
+// Phase D8 (Q1/Q2) : formules KaTeX dans l'aperçu ; images chargées seulement
+//   sur opt-in `allowMarkdownImages` (fichiers du dépôt, ExplorerFileClient).
 // ═══════════════════════════════════════════════════════════════
 
 import React, { useEffect, useState } from "react";
@@ -20,6 +22,7 @@ import {
 } from "lucide-react";
 import { decodeBase64 } from "@/lib/explorer-api";
 import { SafeMarkdown } from "@/components/ui/safe-markdown";
+import "katex/dist/katex.min.css";
 
 /** Fichier Markdown (aperçu rendu disponible). */
 function isMarkdownFile(path: string, language: string | null): boolean {
@@ -34,6 +37,12 @@ interface CodeViewerProps {
   size: number;
   /** Callback pour ouvrir le panneau Tensai (Phase 14). */
   onTensaiClick?: () => void;
+  /**
+   * Phase D8 (Q2) : charger les images de l'aperçu Markdown (`lazy` +
+   * `no-referrer`). Défaut : non. À n'activer que pour du contenu d'auteur
+   * humain (fichiers du dépôt), jamais pour du contenu généré par un LLM.
+   */
+  allowMarkdownImages?: boolean;
 }
 
 export default function CodeViewer({
@@ -43,6 +52,7 @@ export default function CodeViewer({
   isText,
   size,
   onTensaiClick,
+  allowMarkdownImages = false,
 }: CodeViewerProps) {
   const [highlightedHtml, setHighlightedHtml] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -168,9 +178,11 @@ export default function CodeViewer({
       {/* ── Corps du code ──────────────────────────── */}
       <div className="cv-body">
         {previewing ? (
-          // Aperçu Markdown sécurisé — CodeViewer sert aussi aux artefacts IA (IPFS) :
-          // images distantes NON chargées (lien 🖼️ explicite), anti-exfiltration.
-          <SafeMarkdown text={content ?? ""} className="cv-markdown" />
+          // Aperçu Markdown sécurisé (formules KaTeX). Images : chargées seulement si
+          // `allowMarkdownImages` (fichiers du dépôt) ; sinon lien 🖼️ explicite
+          // (anti-exfiltration). Les artefacts IA (IPFS) passent par
+          // `search/code-viewer` (Shiki, aucun rendu Markdown).
+          <SafeMarkdown text={content ?? ""} className="cv-markdown" allowImages={allowMarkdownImages} math />
         ) : !rawMode && highlightedHtml ? (
           // Shiki rendu
           <div
