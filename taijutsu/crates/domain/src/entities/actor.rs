@@ -24,6 +24,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::errors::DomainError;
+
 // ── Noms Réservés (Phase 25 — Bouclier Anti-Usurpation) ──────────────
 
 /// Handles réservés par le système SHINOBI.
@@ -256,6 +258,51 @@ impl Actor {
     }
 }
 
+// ── Phase D9 — Héritage RBAC plafonné des Service Accounts ────────────
+
+/// Calcule le rôle effectif d'un acteur sur un dépôt (Phase D9).
+///
+/// Règles pures :
+/// 1. Un rôle **direct** (table `collaborators` ou `owner_id`) prime toujours —
+///    y compris un rôle `viewer` explicitement attribué à un bot (session Fellow),
+///    qui **restreint** alors ses droits plutôt que d'hériter du parent.
+/// 2. Sans rôle direct, un Service Account (`is_ai_agent == true`) hérite du rôle
+///    de son parent humain, **plafonné à `contributor`** : un agent IA n'hérite
+///    jamais du rôle `owner` (ni `maintainer`) pour préserver l'inviolabilité des
+///    Merge Guards, Settings et protections de branche (Phase D2).
+/// 3. Un parent `viewer` transmet `viewer` (lecture seule sur dépôt privé).
+pub fn effective_repo_role<'a>(
+    direct_role: Option<&'a str>,
+    is_ai_agent: bool,
+    parent_role: Option<&str>,
+) -> Option<&'a str> {
+    if direct_role.is_some() {
+        return direct_role;
+    }
+    if !is_ai_agent {
+        return None;
+    }
+    match parent_role {
+        Some("owner" | "maintainer" | "contributor") => Some("contributor"),
+        Some("viewer") => Some("viewer"),
+        _ => None,
+    }
+}
+
+/// Phase D9 — Garde de lecture sur un dépôt (public, ou acteur avec un rôle effectif).
+pub fn check_repo_read_access(
+    is_public: bool,
+    effective_role: Option<&str>,
+) -> Result<(), DomainError> {
+    if is_public || effective_role.is_some() {
+        Ok(())
+    } else {
+        Err(DomainError::Forbidden(
+            "Accès refusé : ce dépôt est privé".to_string(),
+        ))
+    }
+}
+
 // ── Tests unitaires ───────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -359,5 +406,60 @@ mod tests {
         assert!(is_reserved_handle("admin"));
         assert!(!is_reserved_handle("alice"));
         assert!(!is_reserved_handle("ymclash-oracle-bot"));
+    }
+
+    // ── Phase D9 — Héritage RBAC plafonné & lecture privée ──
+
+    #[test]
+    fn effective_role_direct_always_wins() {
+        assert_eq!(effective_repo_role(Some("owner"), false, None), Some("owner"));
+        // Bot explicitement restreint en viewer (Fellow) : ne doit PAS hériter de son parent owner
+        assert_eq!(
+            effective_repo_role(Some("viewer"), true, Some("owner")),
+            Some("viewer")
+        );
+        // Bot explicitement collaborateur sur le dépôt d'un tiers
+        assert_eq!(
+            effective_repo_role(Some("contributor"), true, None),
+            Some("contributor")
+        );
+    }
+
+    #[test]
+    fn effective_role_service_account_inherits_capped_to_contributor() {
+        assert_eq!(
+            effective_repo_role(None, true, Some("owner")),
+            Some("contributor")
+        );
+        assert_eq!(
+            effective_repo_role(None, true, Some("maintainer")),
+            Some("contributor")
+        );
+        assert_eq!(
+            effective_repo_role(None, true, Some("contributor")),
+            Some("contributor")
+        );
+        assert_eq!(
+            effective_repo_role(None, true, Some("viewer")),
+            Some("viewer")
+        );
+        assert_eq!(effective_repo_role(None, true, None), None);
+        assert_eq!(effective_repo_role(None, true, Some("unknown")), None);
+    }
+
+    #[test]
+    fn effective_role_human_never_inherits() {
+        assert_eq!(effective_repo_role(None, false, Some("owner")), None);
+    }
+
+    #[test]
+    fn read_access_allows_public_and_any_role_denies_stranger_on_private() {
+        assert!(check_repo_read_access(true, None).is_ok());
+        assert!(check_repo_read_access(false, Some("viewer")).is_ok());
+        assert!(check_repo_read_access(false, Some("contributor")).is_ok());
+        assert!(matches!(
+            check_repo_read_access(false, None),
+            Err(DomainError::Forbidden(_))
+        ));
     }
 }

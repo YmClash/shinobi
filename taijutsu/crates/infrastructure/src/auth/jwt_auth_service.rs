@@ -5,7 +5,7 @@
 //! - **HS256 + jsonwebtoken** pour les JWT (7 jours V1)
 //! - **SHA-256** pour les Personal Access Tokens (PAT)
 
-use domain::entities::session::AuthClaims;
+use domain::entities::session::{AuthClaims, PAT_PREFIX};
 use domain::errors::DomainError;
 use domain::ports::auth_service::AuthService;
 
@@ -96,7 +96,7 @@ impl AuthService for JwtAuthService {
     fn generate_pat(&self) -> (String, String) {
         // Générer 32 bytes aléatoires → format hex (64 chars)
         let bytes: [u8; 32] = rand::random();
-        let raw_token = format!("shb_{}", hex::encode(bytes));
+        let raw_token = format!("{PAT_PREFIX}{}", hex::encode(bytes));
 
         // Hash SHA-256 pour le stockage
         let mut hasher = Sha256::new();

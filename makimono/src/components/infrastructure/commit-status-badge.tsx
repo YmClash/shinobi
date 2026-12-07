@@ -87,7 +87,10 @@ export function CommitStatusBadge({
       router.push(`/${owner}/${repo}/jutsus`);
       return;
     }
-    const firstWithUrl = statuses.find((s) => s.target_url);
+    // Phase D9 — Défense en profondeur : n'ouvrir que des URLs http(s)://
+    const firstWithUrl = statuses.find(
+      (s) => s.target_url && /^https?:\/\//i.test(s.target_url),
+    );
     if (firstWithUrl?.target_url) {
       window.open(firstWithUrl.target_url, "_blank", "noopener,noreferrer");
     }

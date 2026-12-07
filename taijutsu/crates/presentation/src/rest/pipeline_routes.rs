@@ -206,10 +206,15 @@ pub(crate) async fn trigger_pipeline_handler(
 
     let repository = state.resolve_repo.execute(&owner, &repo).await?;
 
-    // Phase D1 — même garde de rôle que l'écriture de statuts (Phase 43-D) :
-    // owner | maintainer | contributor (403 sinon). ⚠️ Changement de
-    // comportement : auparavant, tout utilisateur connecté pouvait déclencher.
-    let role = state.repo_repo.get_role(&auth.0.actor_id(), &repository.id).await?;
+    // Phase D1 / D9 — même garde de rôle que l'écriture de statuts (héritage
+    // plafonné `contributor` pour les Service Accounts, 403 sinon).
+    let role = application::use_cases::manage_commit_statuses::resolve_effective_repo_role(
+        state.actor_repo.as_ref(),
+        state.repo_repo.as_ref(),
+        &auth.0.actor_id(),
+        &repository,
+    )
+    .await?;
     application::use_cases::manage_commit_statuses::check_repo_write_role(
         role.as_deref(),
         "déclencher un pipeline",
