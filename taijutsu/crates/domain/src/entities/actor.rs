@@ -258,6 +258,68 @@ impl Actor {
     }
 }
 
+/// Longueur maximale d'un handle de Service Account préfixé (`{parent}-{nom}`, Phase D9-fix).
+pub const MAX_BOT_HANDLE_LEN: usize = 64;
+
+/// Valide un nom court de bot (1..=39 car., `[a-z0-9-_]`, sans tiret en bordure).
+pub fn validate_bot_name(name: &str) -> Result<(), DomainError> {
+    if name.is_empty() || name.len() > 39 {
+        return Err(DomainError::BusinessRule(
+            "Le nom du bot doit contenir entre 1 et 39 caractères".to_string(),
+        ));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    {
+        return Err(DomainError::BusinessRule(
+            "Le nom du bot ne peut contenir que des lettres minuscules, chiffres, tirets et underscores"
+                .to_string(),
+        ));
+    }
+    if name.starts_with('-') || name.ends_with('-') {
+        return Err(DomainError::BusinessRule(
+            "Le nom du bot ne peut pas commencer ou finir par un tiret".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Phase D9-fix — Construit le handle global unique d'un Service Account scopé
+/// par son créateur humain : `{parent_handle}-{nom}`.
+///
+/// - Deux comptes distincts peuvent créer chacun un bot `ci-bot` sans collision
+///   (`@naruto-ci-bot` vs `@ymclash-ci-bot`) ;
+/// - Un tiers ne peut plus squatter le préfixe d'un autre humain (`@ymclash`
+///   saisissant `naruto-ci-bot` obtient `@ymclash-naruto-ci-bot`) ;
+/// - Compatibilité API : si le créateur passe déjà `{parent}-{nom}`, le préfixe
+///   n'est pas doublé (`naruto-ci-bot` reste `naruto-ci-bot`).
+pub fn scope_service_account_handle(
+    parent_handle: &str,
+    raw_name: &str,
+) -> Result<String, DomainError> {
+    validate_bot_name(raw_name)?;
+
+    let prefix = format!("{}-", parent_handle.to_ascii_lowercase());
+    let short_name = match raw_name.strip_prefix(&prefix) {
+        Some(rest) if !rest.is_empty() && !rest.starts_with('-') => rest,
+        _ => raw_name,
+    };
+
+    let scoped = format!("{prefix}{short_name}");
+    if scoped.len() > MAX_BOT_HANDLE_LEN {
+        return Err(DomainError::BusinessRule(format!(
+            "Le handle complet '{scoped}' dépasse la limite de {MAX_BOT_HANDLE_LEN} caractères"
+        )));
+    }
+    if is_reserved_handle(&scoped) {
+        return Err(DomainError::BusinessRule(format!(
+            "Le handle '{scoped}' est réservé par le système SHINOBI et ne peut pas être utilisé"
+        )));
+    }
+    Ok(scoped)
+}
+
 // ── Phase D9 — Héritage RBAC plafonné des Service Accounts ────────────
 
 /// Calcule le rôle effectif d'un acteur sur un dépôt (Phase D9).
@@ -461,5 +523,44 @@ mod tests {
             check_repo_read_access(false, None),
             Err(DomainError::Forbidden(_))
         ));
+    }
+
+    // ── Phase D9-fix — Handles de Service Accounts scopés par parent ──
+
+    #[test]
+    fn scope_service_account_isolates_accounts_and_prevents_squatting() {
+        assert_eq!(
+            scope_service_account_handle("naruto", "ci-bot").unwrap(),
+            "naruto-ci-bot"
+        );
+        assert_eq!(
+            scope_service_account_handle("ymclash", "ci-bot").unwrap(),
+            "ymclash-ci-bot"
+        );
+        // Un autre compte qui tente "naruto-ci-bot" reste confiné à son propre préfixe
+        assert_eq!(
+            scope_service_account_handle("ymclash", "naruto-ci-bot").unwrap(),
+            "ymclash-naruto-ci-bot"
+        );
+        // Compatibilité API : le créateur qui passe déjà son préfixe ne le double pas
+        assert_eq!(
+            scope_service_account_handle("naruto", "naruto-ci-bot").unwrap(),
+            "naruto-ci-bot"
+        );
+        // Nom court identique au parent → naruto-naruto (valide, sans strip abusif)
+        assert_eq!(
+            scope_service_account_handle("naruto", "naruto").unwrap(),
+            "naruto-naruto"
+        );
+    }
+
+    #[test]
+    fn scope_service_account_rejects_invalid_names_and_overflow() {
+        for bad in ["", "-bad", "bad-", "BAD", "has space", "a.b"] {
+            assert!(scope_service_account_handle("naruto", bad).is_err());
+        }
+        let long_parent = "a".repeat(35);
+        let long_bot = "b".repeat(35);
+        assert!(scope_service_account_handle(&long_parent, &long_bot).is_err());
     }
 }

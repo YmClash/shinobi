@@ -6788,6 +6788,57 @@ html * {
   gap: 0.75rem;
 }
 
+/* Phase D9-fix — champ handle scopé avec préfixe fixe @{user}- */
+.bot-handle-field {
+  display: flex;
+  align-items: stretch;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--background);
+  overflow: hidden;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.bot-handle-field:focus-within {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px oklch(from var(--primary) l c h / 15%);
+}
+
+.bot-handle-prefix {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 0.65rem;
+  font-size: 0.8rem;
+  font-family: var(--font-mono);
+  color: var(--muted-foreground);
+  background: var(--muted);
+  border-right: 1px solid var(--border);
+  white-space: nowrap;
+  user-select: none;
+}
+
+.bot-handle-input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.55rem 0.75rem;
+  border: none;
+  background: transparent;
+  color: var(--foreground);
+  font-size: 0.82rem;
+  font-family: var(--font-sans);
+  outline: none;
+}
+
+.bot-handle-input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.bot-handle-input::placeholder {
+  color: var(--muted-foreground);
+  opacity: 0.5;
+}
+
 @media (max-width: 640px) {
   .bot-form-row {
     grid-template-columns: 1fr;
