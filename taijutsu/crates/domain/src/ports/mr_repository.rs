@@ -90,6 +90,16 @@ pub trait MrRepository: Send + Sync {
         source_branch: &str,
     ) -> Result<Vec<MergeRequest>, DomainError>;
 
+    /// Phase D6 — MR cross-repo **ouvertes** ciblant `target_repo_id`
+    /// (`repository_id = target_repo_id AND source_repository_id IS NOT NULL`).
+    ///
+    /// Utilisé par le Swarm en `after_stages` quand un pipeline réussit sur le
+    /// dépôt cible pour un commit dont la branche source vit dans un fork.
+    async fn list_open_cross_repo_by_target(
+        &self,
+        target_repo_id: &Uuid,
+    ) -> Result<Vec<MergeRequest>, DomainError>;
+
     // ── Reviews ─────────────────────────────────────────────────────────
 
     /// Persiste une review.

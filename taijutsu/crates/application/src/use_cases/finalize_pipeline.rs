@@ -202,9 +202,9 @@ impl FinalizePipelineUseCase {
 
         self.announce(&finalized, &stages, by).await;
 
-        // Phase 43 — `auto_trigger: after_stages` : pipeline vert → Tribunal.
-        // Le consumer retrouve les MR dont la tête est ce commit et vérifie
-        // jutsu.yml de leur branche cible (sinon : rien ne se passe).
+        // Phase 43 / D6 — `auto_trigger: after_stages` : pipeline vert → Tribunal.
+        // Le consumer retrouve les MR dont la tête est ce commit (intra-repo ou
+        // cross-repo depuis un fork) et vérifie jutsu.yml de leur branche cible.
         // Frontière hermétique (Tweak 2) : le Swarm ne relance jamais de pipeline.
         if status == PipelineStatus::Success {
             super::swarm_review::request_swarm_fire_and_forget(
@@ -213,7 +213,7 @@ impl FinalizePipelineUseCase {
                     repository_id: finalized.repository_id,
                     mr_id: None,
                     commit_sha: Some(finalized.commit_id.clone()),
-                    source_branch: None,
+                    source_branch: finalized.ref_name.clone(),
                     trigger: domain::entities::swarm::SwarmTrigger::AfterStages,
                     force: false,
                 },
@@ -585,5 +585,41 @@ mod tests {
         assert_eq!(commit_state_for(&PipelineStatus::Running), "pending");
         assert_eq!(commit_state_for(&PipelineStatus::Failure), "failure");
         assert_eq!(commit_state_for(&PipelineStatus::Error), "error");
+    }
+
+    #[tokio::test]
+    async fn success_publishes_swarm_after_stages_with_ref_name() {
+        let repo = Arc::new(InMemoryPipelineRepo::default());
+        let reporter = Arc::new(RecordingReporter::default());
+        let publisher = Arc::new(RecordingPublisher::default());
+
+        let mut p = Pipeline::new(
+            Uuid::new_v4(),
+            "deadbeef".into(),
+            TriggerEvent::Push,
+            Some("ci".into()),
+            None,
+        )
+        .with_ref_name(Some("refs/heads/feat/fork"));
+        p.status = PipelineStatus::Running;
+        repo.create(&p).await.unwrap();
+
+        let uc = FinalizePipelineUseCase::new(
+            repo.clone(),
+            reporter,
+            Some(publisher.clone() as Arc<dyn EventPublisher>),
+        );
+        assert!(uc.complete(&p.id, PipelineStatus::Success, FinalizedBy::Runner).await.unwrap());
+
+        // `request_swarm_fire_and_forget` tourne dans un `tokio::spawn`.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let reqs = publisher.swarm_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].repository_id, p.repository_id);
+        assert_eq!(reqs[0].commit_sha.as_deref(), Some("deadbeef"));
+        assert_eq!(reqs[0].source_branch.as_deref(), Some("feat/fork"));
+        assert_eq!(reqs[0].trigger, domain::entities::swarm::SwarmTrigger::AfterStages);
     }
 }

@@ -39,10 +39,14 @@ impl IntoResponse for AppError {
             DomainError::Persistence(_)
             | DomainError::VcsError(_)
             | DomainError::StorageError(_)
-            | DomainError::Internal(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Erreur interne du serveur".to_string(),
-            ),
+            | DomainError::Internal(_) => {
+                // Phase D6-fix : ne jamais avaler une 500 silencieusement dans les logs serveur.
+                tracing::error!(error = %self.0, "❌ Erreur interne HTTP 500");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Erreur interne du serveur".to_string(),
+                )
+            }
         };
 
         let body = serde_json::json!({
@@ -84,6 +88,9 @@ pub fn domain_error_to_status(err: DomainError) -> tonic::Status {
         DomainError::Persistence(_)
         | DomainError::VcsError(_)
         | DomainError::StorageError(_)
-        | DomainError::Internal(_) => tonic::Status::internal("Erreur interne du serveur"),
+        | DomainError::Internal(_) => {
+            tracing::error!(error = %err, "❌ Erreur interne gRPC");
+            tonic::Status::internal("Erreur interne du serveur")
+        }
     }
 }

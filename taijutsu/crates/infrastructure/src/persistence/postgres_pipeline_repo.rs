@@ -525,6 +525,31 @@ impl PipelineRepository for PostgresPipelineRepo {
 
         Ok(result.rows_affected() == 1)
     }
+
+    // ── Phase D6 — Rattrapage Swarm `after_stages` ──────────────────────
+
+    async fn has_successful_pipeline(
+        &self,
+        repository_id: &Uuid,
+        commit_id: &str,
+    ) -> Result<bool, DomainError> {
+        // Couvert par idx_pipelines_repo_commit (029).
+        let exists: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (
+                SELECT 1 FROM pipelines
+                WHERE repository_id = $1 AND commit_id = $2 AND status = 'success'
+            )
+            "#,
+        )
+        .bind(repository_id)
+        .bind(commit_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| DomainError::Persistence(format!("pipeline has_successful_pipeline: {e}")))?;
+
+        Ok(exists)
+    }
 }
 
 // ── Row Mappers ───────────────────────────────────────────────────────

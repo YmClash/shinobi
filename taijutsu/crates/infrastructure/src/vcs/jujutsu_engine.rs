@@ -2468,21 +2468,55 @@ impl VcsEngine for JujutsuEngine {
                 gix::remote::fetch::Tags::All,
             );
 
-            match add_result {
+            let remote_added = match add_result {
                 Ok(()) => {
                     info!(remote = %remote_name_str, "🕳️ Remote ajouté via jj-lib");
+                    true
                 }
                 Err(e) => {
                     let err_msg = format!("{e}");
                     if err_msg.contains("already exists") || err_msg.contains("AlreadyExists") {
                         info!(remote = %remote_name_str, "🕳️ Remote existant — skip add");
+                        false
                     } else {
                         return Err(DomainError::VcsError(format!(
                             "jj_lib::git::add_remote failed: {e}"
                         )));
                     }
                 }
-            }
+            };
+
+            // Phase D6-fix : `GitBackend::git_repo()` renvoie un clone du
+            // `gix::ThreadSafeRepository` chargé à l'ouverture — sa config Git
+            // en mémoire ne voit pas le remote que `add_remote()` vient
+            // d'écrire dans `.git/config` (`NoSuchRemote` au 1er appel).
+            // On commite l'enregistrement du remote puis on recharge le loader
+            // pour que `load_default_fetch_bookmarks` et `GitFetch` le voient.
+            let reloaded_repo = if remote_added {
+                pollster::block_on(tx.commit(format!(
+                    "SHINOBI: add fork remote fork-{src_id} in {par_id} (Phase D6-fix)"
+                )))
+                .map_err(|e| DomainError::VcsError(format!(
+                    "fetch_fork_refs add_remote tx.commit failed: {e}"
+                )))?;
+
+                let refreshed_loader = jj_lib::repo::RepoLoader::init_from_file_system(
+                    &settings,
+                    &jj_repo_path,
+                    &store_factories,
+                )
+                .map_err(|e| DomainError::VcsError(format!(
+                    "RepoLoader reload after add_remote failed: {e}"
+                )))?;
+                pollster::block_on(refreshed_loader.load_at_head())
+                    .map_err(|e| DomainError::VcsError(format!(
+                        "reload load_at_head after add_remote failed: {e}"
+                    )))?
+            } else {
+                drop(tx);
+                reloaded_repo
+            };
+            let mut tx = reloaded_repo.start_transaction();
 
             // ── Étape 2 : jj_lib::git::GitFetch — fetch + import_refs ──
             // C'est LA bonne façon de faire un fetch dans jj :
@@ -3521,4 +3555,75 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_fetch_fork_refs_first_call_succeeds_and_is_idempotent() {
+        let tmp = short_temp_dir();
+        let engine = JujutsuEngine::new(tmp.path());
+        let parent_owner = test_owner_id();
+        let fork_owner = Uuid::new_v4();
+        let parent_id = test_repo_id();
+        let fork_id = Uuid::new_v4();
+
+        // 1. Initialiser le parent avec un commit sur `refs/heads/main`.
+        engine.init_workspace(&parent_owner, &parent_id).await.unwrap();
+        let base_cid = engine
+            .create_operation(
+                &parent_id,
+                "Initial commit",
+                &[],
+                &[("src/calc.rs".to_string(), b"pub fn add(a: i32, b: i32) -> i32 { a + b }\n".to_vec())],
+            )
+            .await
+            .unwrap();
+        let parent_git = engine.git_repo_path(&parent_id);
+        let status = std::process::Command::new("git")
+            .args(["--git-dir", parent_git.to_str().unwrap(), "update-ref", "refs/heads/main", base_cid.as_str()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "git update-ref main failed");
+
+        // 2. Forker puis créer un commit sur `refs/heads/feat/d6-test` dans le fork.
+        engine
+            .clone_workspace(&parent_owner, &parent_id, &fork_owner, &fork_id)
+            .await
+            .unwrap();
+        let fork_cid = engine
+            .create_operation(
+                &fork_id,
+                "Add radians",
+                &[base_cid.as_str().to_string()],
+                &[(
+                    "src/calc.rs".to_string(),
+                    b"pub fn add(a: i32, b: i32) -> i32 { a + b }\npub fn to_rad(d: f64) -> f64 { d.to_radians() }\n".to_vec(),
+                )],
+            )
+            .await
+            .unwrap();
+        let fork_git = engine.git_repo_path(&fork_id);
+        let status = std::process::Command::new("git")
+            .args(["--git-dir", fork_git.to_str().unwrap(), "update-ref", "refs/heads/feat/d6-test", fork_cid.as_str()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "git update-ref feat/d6-test failed");
+
+        // 3. Premier appel : le remote n'existe pas encore — doit réussir du 1er coup (Phase D6-fix).
+        engine
+            .fetch_fork_refs(&parent_id, &fork_id)
+            .await
+            .expect("first fetch_fork_refs must succeed after add_remote");
+
+        // 4. Vérifier que le diff cross-repo est immédiatement calculable dans le parent.
+        let diffs = engine
+            .diff_merge_base(&parent_id, &format!("fork-{fork_id}/feat/d6-test"), "main")
+            .await
+            .expect("diff_merge_base after first fetch_fork_refs");
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].path, "src/calc.rs");
+
+        // 5. Second appel (remote déjà existant) : idempotent.
+        engine
+            .fetch_fork_refs(&parent_id, &fork_id)
+            .await
+            .expect("second fetch_fork_refs must be idempotent");
+    }
 }

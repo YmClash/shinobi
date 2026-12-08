@@ -205,5 +205,19 @@ pub trait PipelineRepository: Send + Sync {
         finished_at: DateTime<Utc>,
         duration_ms: Option<i32>,
     ) -> Result<bool, DomainError>;
+
+    // ── Phase D6 — Rattrapage Swarm `after_stages` ──────────────
+
+    /// Indique s'il existe déjà au moins un pipeline réussi (`status = 'success'`)
+    /// pour `(repository_id, commit_id)`.
+    ///
+    /// Utilisé par le Swarm en mode `auto_trigger: after_stages` lors de
+    /// l'ouverture d'une MR (`MrOpened`), si la CI du commit est déjà passée
+    /// au vert avant la création de la MR.
+    async fn has_successful_pipeline(
+        &self,
+        repository_id: &Uuid,
+        commit_id: &str,
+    ) -> Result<bool, DomainError>;
 }
 

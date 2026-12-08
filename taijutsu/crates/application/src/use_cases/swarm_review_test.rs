@@ -3,7 +3,7 @@
 //! Mocks manuels en mémoire : MR, dépôt, VCS (refs + blobs par révision +
 //! diff), SwarmRepository (claim CAS fidèle) et reporter de commit status.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -30,7 +30,9 @@ use domain::ports::vcs_engine::{
 
 use super::{SwarmJudge, SwarmOutcome, SwarmReviewUseCase};
 use crate::use_cases::llm_privacy::test_support::{as_dyn, SpyLlm};
-use crate::use_cases::pipeline_test_support::RecordingReporter;
+use crate::use_cases::pipeline_test_support::{InMemoryPipelineRepo, RecordingReporter};
+use domain::entities::pipeline::{Pipeline, PipelineStatus, TriggerEvent};
+use domain::ports::pipeline_repository::PipelineRepository;
 
 const HEAD: &str = "1111111111111111111111111111111111111111";
 
@@ -78,7 +80,14 @@ impl MrRepository for MockMrRepo {
     async fn count_by_repo(&self, _: &Uuid, _: Option<MrStatus>) -> Result<i64, DomainError> { Ok(0) }
     async fn list_open_by_source(&self, repo_id: &Uuid, branch: &str) -> Result<Vec<MergeRequest>, DomainError> {
         let m = &self.mr;
-        let hit = m.is_open() && m.source_branch == branch && m.repository_id == *repo_id;
+        let same_source = (m.repository_id == *repo_id && m.source_repository_id.is_none())
+            || m.source_repository_id == Some(*repo_id);
+        let hit = m.is_open() && m.source_branch == branch && same_source;
+        Ok(if hit { vec![m.clone()] } else { vec![] })
+    }
+    async fn list_open_cross_repo_by_target(&self, target_repo_id: &Uuid) -> Result<Vec<MergeRequest>, DomainError> {
+        let m = &self.mr;
+        let hit = m.is_open() && m.repository_id == *target_repo_id && m.source_repository_id.is_some();
         Ok(if hit { vec![m.clone()] } else { vec![] })
     }
     async fn save_review(&self, review: &MrReview) -> Result<(), DomainError> {
@@ -105,14 +114,22 @@ impl MrRepository for MockMrRepo {
 }
 
 struct MockRepoRepo {
-    repo: Repository,
+    repos: HashMap<Uuid, Repository>,
+}
+
+impl MockRepoRepo {
+    fn single(repo: Repository) -> Self {
+        let mut repos = HashMap::new();
+        repos.insert(repo.id, repo);
+        Self { repos }
+    }
 }
 
 #[async_trait]
 impl RepoRepository for MockRepoRepo {
     async fn save(&self, _: &Repository) -> Result<(), DomainError> { unimplemented!() }
-    async fn find_by_id(&self, _: &Uuid) -> Result<Option<Repository>, DomainError> {
-        Ok(Some(self.repo.clone()))
+    async fn find_by_id(&self, id: &Uuid) -> Result<Option<Repository>, DomainError> {
+        Ok(self.repos.get(id).cloned())
     }
     async fn find_by_owner_and_name(&self, _: &Uuid, _: &str) -> Result<Option<Repository>, DomainError> { unimplemented!() }
     async fn list_by_owner(&self, _: &Uuid) -> Result<Vec<Repository>, DomainError> { unimplemented!() }
@@ -131,42 +148,88 @@ impl RepoRepository for MockRepoRepo {
 }
 
 struct MockVcs {
-    head: String,
-    /// (révision, chemin) → contenu.
+    /// Refs par dépôt (si `None`, repli sur `default_refs`).
+    refs_by_repo: HashMap<Uuid, Vec<RefInfo>>,
+    default_refs: Vec<RefInfo>,
+    /// (repo_id optionnel, révision, chemin) → contenu.
+    blobs_by_repo: HashMap<(Uuid, String, String), Vec<u8>>,
     blobs: HashMap<(String, String), Vec<u8>>,
     diffs: Vec<FileDiff>,
+    /// Phase D6 — si `true`, toute opération VCS échoue tant que `init_workspace`
+    /// n'a pas été appelé pour ce dépôt (fidèle à `JujutsuEngine::get_handle`).
+    require_init: bool,
+    initialized: Mutex<HashSet<Uuid>>,
+    fetched_forks: Mutex<Vec<(Uuid, Uuid)>>,
+}
+
+impl MockVcs {
+    fn simple(head: &str, blobs: HashMap<(String, String), Vec<u8>>, diffs: Vec<FileDiff>) -> Self {
+        Self {
+            refs_by_repo: HashMap::new(),
+            default_refs: vec![
+                RefInfo { name: "main".into(), target: "0".repeat(40), kind: RefKind::Branch },
+                RefInfo { name: "feat/div".into(), target: head.into(), kind: RefKind::Branch },
+            ],
+            blobs_by_repo: HashMap::new(),
+            blobs,
+            diffs,
+            require_init: false,
+            initialized: Mutex::new(HashSet::new()),
+            fetched_forks: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn check_init(&self, repo_id: &Uuid) -> Result<(), DomainError> {
+        if self.require_init && !self.initialized.lock().unwrap().contains(repo_id) {
+            return Err(DomainError::VcsError(format!(
+                "workspace not initialized for repo {repo_id}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl VcsEngine for MockVcs {
-    async fn init_workspace(&self, _: &Uuid, _: &Uuid) -> Result<(), DomainError> { Ok(()) }
+    async fn init_workspace(&self, _: &Uuid, repo_id: &Uuid) -> Result<(), DomainError> {
+        self.initialized.lock().unwrap().insert(*repo_id);
+        Ok(())
+    }
     async fn create_operation(&self, _: &Uuid, _: &str, _: &[String], _: &[(String, Vec<u8>)]) -> Result<ContentId, DomainError> {
         Ok(ContentId::new("x"))
     }
     async fn resolve_head(&self, _: &Uuid) -> Result<Option<ContentId>, DomainError> { Ok(None) }
     async fn diff_since(&self, _: &Uuid, _: &ContentId) -> Result<Vec<String>, DomainError> { Ok(vec![]) }
     async fn list_tree(&self, _: &Uuid, _: &str, _: &str) -> Result<Vec<TreeEntry>, DomainError> { Ok(vec![]) }
-    async fn read_blob(&self, _: &Uuid, revision: &str, path: &str) -> Result<Vec<u8>, DomainError> {
+    async fn read_blob(&self, repo_id: &Uuid, revision: &str, path: &str) -> Result<Vec<u8>, DomainError> {
+        self.check_init(repo_id)?;
+        if let Some(b) = self.blobs_by_repo.get(&(*repo_id, revision.to_string(), path.to_string())) {
+            return Ok(b.clone());
+        }
         self.blobs
             .get(&(revision.to_string(), path.to_string()))
             .cloned()
             .ok_or_else(|| DomainError::VcsError(format!("{revision}:{path} absent")))
     }
-    async fn list_refs(&self, _: &Uuid) -> Result<Vec<RefInfo>, DomainError> {
-        Ok(vec![
-            RefInfo { name: "main".into(), target: "0".repeat(40), kind: RefKind::Branch },
-            RefInfo { name: "feat/div".into(), target: self.head.clone(), kind: RefKind::Branch },
-        ])
+    async fn list_refs(&self, repo_id: &Uuid) -> Result<Vec<RefInfo>, DomainError> {
+        self.check_init(repo_id)?;
+        Ok(self.refs_by_repo.get(repo_id).cloned().unwrap_or_else(|| self.default_refs.clone()))
     }
     async fn diff_content(&self, _: &Uuid, _: &ContentId) -> Result<Vec<FileDiff>, DomainError> { Ok(vec![]) }
     async fn can_fast_forward(&self, _: &Uuid, _: &str, _: &str) -> Result<bool, DomainError> { Ok(true) }
     async fn merge_fast_forward(&self, _: &Uuid, _: &str, _: &str) -> Result<ContentId, DomainError> { Ok(ContentId::new("x")) }
     async fn squash_merge(&self, _: &Uuid, _: &str, _: &str, _: &str) -> Result<ContentId, DomainError> { Ok(ContentId::new("x")) }
     async fn clone_workspace(&self, _: &Uuid, _: &Uuid, _: &Uuid, _: &Uuid) -> Result<(), DomainError> { Ok(()) }
-    async fn diff_merge_base(&self, _: &Uuid, _: &str, _: &str) -> Result<Vec<FileDiff>, DomainError> {
+    async fn diff_merge_base(&self, repo_id: &Uuid, _: &str, _: &str) -> Result<Vec<FileDiff>, DomainError> {
+        self.check_init(repo_id)?;
         Ok(self.diffs.clone())
     }
-    async fn fetch_fork_refs(&self, _: &Uuid, _: &Uuid) -> Result<(), DomainError> { Ok(()) }
+    async fn fetch_fork_refs(&self, parent_id: &Uuid, fork_id: &Uuid) -> Result<(), DomainError> {
+        self.check_init(parent_id)?;
+        self.check_init(fork_id)?;
+        self.fetched_forks.lock().unwrap().push((*parent_id, *fork_id));
+        Ok(())
+    }
     async fn cleanup_fork_remote(&self, _: &Uuid, _: &Uuid) -> Result<(), DomainError> { Ok(()) }
 }
 
@@ -322,7 +385,7 @@ fn harness(
         blobs.insert(("feat/div".to_string(), "jutsu.yml".to_string()), y.as_bytes().to_vec());
     }
     blobs.insert((HEAD.to_string(), "src/calc.rs".to_string()), b"pub mod calc;\npub fn div(a: i32, b: i32) -> i32 { a / b }\n".to_vec());
-    let vcs = Arc::new(MockVcs { head: HEAD.into(), blobs, diffs: vec![calc_diff()] });
+    let vcs = Arc::new(MockVcs::simple(HEAD, blobs, vec![calc_diff()]));
 
     let llms: Vec<Arc<SpyLlm>> = responses
         .iter()
@@ -338,7 +401,7 @@ fn harness(
     let reporter = Arc::new(RecordingReporter::default());
     let uc = SwarmReviewUseCase::new(
         mr_repo.clone(),
-        Arc::new(MockRepoRepo { repo }),
+        Arc::new(MockRepoRepo::single(repo)),
         vcs,
         swarm.clone(),
         reporter.clone(),
@@ -587,4 +650,255 @@ async fn watchdog_expires_active_runs_and_reports_error() {
         .unwrap();
     assert_eq!(n, 0);
     assert_eq!(reporter.states().len(), 1);
+}
+
+// ── Phase D6 — Cross-repo `after_stages` + double saisine D1 ──────────
+
+struct CrossRepoHarness {
+    uc: SwarmReviewUseCase,
+    parent_id: Uuid,
+    fork_id: Uuid,
+    mr: MergeRequest,
+    vcs: Arc<MockVcs>,
+    pipelines: Arc<InMemoryPipelineRepo>,
+    swarm: Arc<MemSwarmRepo>,
+    mr_repo: Arc<MockMrRepo>,
+    llms: Vec<Arc<SpyLlm>>,
+}
+
+impl CrossRepoHarness {
+    fn calls(&self) -> usize {
+        self.llms.iter().map(|l| l.calls()).sum()
+    }
+}
+
+/// Harnais cross-repo strict (`require_init = true`) : `parent` a `parent_yaml`
+/// sur `main`, `fork` tente de mettre `YAML_OFF` sur sa branche `feat/fork`.
+fn cross_repo_harness(parent_yaml: &str) -> CrossRepoHarness {
+    let parent_owner = Uuid::new_v4();
+    let fork_owner = Uuid::new_v4();
+    let parent = Repository::new(parent_owner, "kunai-calc", "Kunai Calc");
+    let mut fork = Repository::new(fork_owner, "kunai-calc", "Kunai Calc Fork");
+    fork.forked_from_id = Some(parent.id);
+    let (parent_id, fork_id) = (parent.id, fork.id);
+
+    let mr = MergeRequest::new_cross_repo(
+        parent_id,
+        fork_id,
+        fork_owner,
+        14,
+        "Fix depuis fork".into(),
+        None,
+        "feat/fork".into(),
+        "main".into(),
+    );
+    let mr_repo = Arc::new(MockMrRepo {
+        mr: mr.clone(),
+        reviews: Mutex::new(vec![]),
+        events: Mutex::new(vec![]),
+        purged: Mutex::new(vec![]),
+    });
+
+    let mut repos = HashMap::new();
+    repos.insert(parent_id, parent);
+    repos.insert(fork_id, fork);
+
+    // Parent n'a que `main` (pas la branche du fork) ; le fork a `feat/fork → HEAD`.
+    let mut refs_by_repo = HashMap::new();
+    refs_by_repo.insert(
+        parent_id,
+        vec![RefInfo { name: "main".into(), target: "0".repeat(40), kind: RefKind::Branch }],
+    );
+    refs_by_repo.insert(
+        fork_id,
+        vec![
+            RefInfo { name: "main".into(), target: "0".repeat(40), kind: RefKind::Branch },
+            RefInfo { name: "feat/fork".into(), target: HEAD.into(), kind: RefKind::Branch },
+        ],
+    );
+
+    let mut blobs_by_repo = HashMap::new();
+    blobs_by_repo.insert(
+        (parent_id, "main".to_string(), "jutsu.yml".to_string()),
+        parent_yaml.as_bytes().to_vec(),
+    );
+    // Le fork tente de désactiver le Swarm : la loi du parent doit l'emporter.
+    blobs_by_repo.insert(
+        (fork_id, "main".to_string(), "jutsu.yml".to_string()),
+        YAML_OFF.as_bytes().to_vec(),
+    );
+    blobs_by_repo.insert(
+        (fork_id, HEAD.to_string(), "jutsu.yml".to_string()),
+        YAML_OFF.as_bytes().to_vec(),
+    );
+    // Après fetch_fork_refs, le commit du fork est lisible dans le store du parent.
+    blobs_by_repo.insert(
+        (parent_id, HEAD.to_string(), "src/calc.rs".to_string()),
+        b"pub mod calc;\npub fn div(a: i32, b: i32) -> i32 { a / b }\n".to_vec(),
+    );
+
+    let vcs = Arc::new(MockVcs {
+        refs_by_repo,
+        default_refs: vec![],
+        blobs_by_repo,
+        blobs: HashMap::new(),
+        diffs: vec![calc_diff()],
+        require_init: true,
+        initialized: Mutex::new(HashSet::new()),
+        fetched_forks: Mutex::new(Vec::new()),
+    });
+
+    let llms: Vec<Arc<SpyLlm>> = [APPROVE, APPROVE, APPROVE]
+        .iter()
+        .map(|r| SpyLlm::with_response("ollama", "judge-model", r))
+        .collect();
+    let judges = SwarmAgent::ALL
+        .iter()
+        .zip(&llms)
+        .map(|(agent, llm)| SwarmJudge { agent: *agent, llm: as_dyn(llm) })
+        .collect();
+
+    let pipelines = Arc::new(InMemoryPipelineRepo::default());
+    let swarm = Arc::new(MemSwarmRepo::default());
+    let reporter = Arc::new(RecordingReporter::default());
+    let uc = SwarmReviewUseCase::new(
+        mr_repo.clone(),
+        Arc::new(MockRepoRepo { repos }),
+        vcs.clone(),
+        swarm.clone(),
+        reporter,
+        judges,
+        None::<Arc<dyn LlmService>>,
+    )
+    .with_pipeline_repo(pipelines.clone());
+
+    CrossRepoHarness { uc, parent_id, fork_id, mr, vcs, pipelines, swarm, mr_repo, llms }
+}
+
+#[tokio::test]
+async fn d6_cross_repo_after_stages_from_fork_initializes_parent_and_judges() {
+    let h = cross_repo_harness(YAML_AFTER_STAGES);
+
+    // Le pipeline a tourné sur le FORK (push → CI) et porte `ref_name`.
+    // Aucun workspace n'est pré-initialisé (simule un redémarrage ou seul le fork chargé).
+    let req = SwarmRequest {
+        repository_id: h.fork_id,
+        mr_id: None,
+        commit_sha: Some(HEAD.into()),
+        source_branch: Some("feat/fork".into()),
+        trigger: SwarmTrigger::AfterStages,
+        force: false,
+    };
+    let out = h.uc.execute(&req).await.unwrap();
+    assert!(matches!(&out[0], SwarmOutcome::Judged { verdict, .. } if verdict == "approved"));
+    assert_eq!(h.swarm.only().repository_id, h.parent_id);
+    assert_eq!(h.calls(), 3);
+    // Parent et fork ont tous deux été initialisés avant fetch_fork_refs.
+    assert!(h.vcs.initialized.lock().unwrap().contains(&h.parent_id));
+    assert!(h.vcs.initialized.lock().unwrap().contains(&h.fork_id));
+    assert_eq!(*h.vcs.fetched_forks.lock().unwrap(), vec![(h.parent_id, h.fork_id)]);
+}
+
+#[tokio::test]
+async fn d6_cross_repo_after_stages_from_fork_without_branch_resolves_via_refs() {
+    let h = cross_repo_harness(YAML_AFTER_STAGES);
+
+    // Pipeline manuel sur le fork sans `ref_name` (`source_branch: None`).
+    let req = SwarmRequest {
+        repository_id: h.fork_id,
+        mr_id: None,
+        commit_sha: Some(HEAD.into()),
+        source_branch: None,
+        trigger: SwarmTrigger::AfterStages,
+        force: false,
+    };
+    let out = h.uc.execute(&req).await.unwrap();
+    assert!(matches!(&out[0], SwarmOutcome::Judged { .. }));
+    assert_eq!(h.swarm.only().repository_id, h.parent_id);
+}
+
+#[tokio::test]
+async fn d6_cross_repo_after_stages_from_target_pipeline_finds_fork_mr() {
+    let h = cross_repo_harness(YAML_AFTER_STAGES);
+
+    // Pipeline exécuté sur le dépôt PARENT (cible) pour le SHA du fork :
+    // `refs/heads/*` du parent ne contient pas `feat/fork`, mais
+    // `list_open_cross_repo_by_target` retrouve la MR et vérifie sa tête dans le fork.
+    let req = SwarmRequest {
+        repository_id: h.parent_id,
+        mr_id: None,
+        commit_sha: Some(HEAD.into()),
+        source_branch: None,
+        trigger: SwarmTrigger::AfterStages,
+        force: false,
+    };
+    let out = h.uc.execute(&req).await.unwrap();
+    assert!(matches!(&out[0], SwarmOutcome::Judged { verdict, .. } if verdict == "approved"));
+    assert_eq!(h.swarm.only().repository_id, h.parent_id);
+    assert_eq!(h.calls(), 3);
+}
+
+#[tokio::test]
+async fn d6_after_stages_mr_opened_catches_up_when_fork_pipeline_already_green() {
+    let h = cross_repo_harness(YAML_AFTER_STAGES);
+    let open_req = SwarmRequest::for_mr(h.parent_id, h.mr.id, SwarmTrigger::MrOpened);
+
+    // 1. Aucun pipeline vert encore → ignoré.
+    let out = h.uc.execute(&open_req).await.unwrap();
+    assert!(matches!(out[0], SwarmOutcome::NotTriggered { .. }));
+
+    // 2. Un pipeline en échec ne suffit pas → ignoré.
+    let mut failed = Pipeline::new(h.fork_id, HEAD.into(), TriggerEvent::Push, Some("ci".into()), None);
+    failed.status = PipelineStatus::Failure;
+    h.pipelines.create(&failed).await.unwrap();
+    let out = h.uc.execute(&open_req).await.unwrap();
+    assert!(matches!(out[0], SwarmOutcome::NotTriggered { .. }));
+
+    // 3. Un pipeline `success` sur le fork existe avant l'ouverture de la MR → jugé !
+    let mut ok_pipe = Pipeline::new(h.fork_id, HEAD.into(), TriggerEvent::Push, Some("ci".into()), None);
+    ok_pipe.status = PipelineStatus::Success;
+    h.pipelines.create(&ok_pipe).await.unwrap();
+    let out = h.uc.execute(&open_req).await.unwrap();
+    assert!(matches!(out[0], SwarmOutcome::Judged { .. }));
+    assert_eq!(h.calls(), 3);
+}
+
+#[tokio::test]
+async fn d6_d1_mr_opened_and_after_stages_deduplicate_in_both_modes() {
+    // 1. Mode `on_mr` : `MrOpened` juge, `AfterStages` du pipeline shadow est ignoré.
+    let h_on_mr = cross_repo_harness(YAML_STRICT);
+    let open = SwarmRequest::for_mr(h_on_mr.parent_id, h_on_mr.mr.id, SwarmTrigger::MrOpened);
+    let after = SwarmRequest {
+        repository_id: h_on_mr.fork_id,
+        mr_id: None,
+        commit_sha: Some(HEAD.into()),
+        source_branch: Some("feat/fork".into()),
+        trigger: SwarmTrigger::AfterStages,
+        force: false,
+    };
+    assert!(matches!(h_on_mr.uc.execute(&open).await.unwrap()[0], SwarmOutcome::Judged { .. }));
+    assert!(matches!(h_on_mr.uc.execute(&after).await.unwrap()[0], SwarmOutcome::NotTriggered { .. }));
+    assert_eq!(h_on_mr.calls(), 3);
+    assert_eq!(h_on_mr.mr_repo.reviews.lock().unwrap().len(), 3);
+
+    // 2. Mode `after_stages` avec pipeline déjà vert (course D1) :
+    // `MrOpened` juge via rattrapage, `AfterStages` qui arrive ensuite est dédupliqué (Duplicate).
+    let h_after = cross_repo_harness(YAML_AFTER_STAGES);
+    let mut ok_pipe = Pipeline::new(h_after.fork_id, HEAD.into(), TriggerEvent::KageBunshin, Some("ci".into()), None);
+    ok_pipe.status = PipelineStatus::Success;
+    h_after.pipelines.create(&ok_pipe).await.unwrap();
+
+    let open = SwarmRequest::for_mr(h_after.parent_id, h_after.mr.id, SwarmTrigger::MrOpened);
+    let after = SwarmRequest {
+        repository_id: h_after.fork_id,
+        mr_id: None,
+        commit_sha: Some(HEAD.into()),
+        source_branch: Some("feat/fork".into()),
+        trigger: SwarmTrigger::AfterStages,
+        force: false,
+    };
+    assert!(matches!(h_after.uc.execute(&open).await.unwrap()[0], SwarmOutcome::Judged { .. }));
+    assert!(matches!(h_after.uc.execute(&after).await.unwrap()[0], SwarmOutcome::Duplicate { .. }));
+    assert_eq!(h_after.calls(), 3);
+    assert_eq!(h_after.mr_repo.reviews.lock().unwrap().len(), 3);
 }

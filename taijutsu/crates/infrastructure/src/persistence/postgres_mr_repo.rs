@@ -364,6 +364,30 @@ impl MrRepository for PostgresMrRepository {
         rows.into_iter().map(row_to_mr).collect()
     }
 
+    #[instrument(skip(self))]
+    async fn list_open_cross_repo_by_target(
+        &self,
+        target_repo_id: &Uuid,
+    ) -> Result<Vec<MergeRequest>, DomainError> {
+        // Phase D6 — MR cross-repo ouvertes entrant vers `target_repo_id`.
+        // Couvert par idx_mr_repo_status (013).
+        let rows = sqlx::query(
+            "SELECT id, repository_id, author_id, number, title, description, \
+             source_branch, target_branch, status::text, merged_by, merged_at, \
+             closed_at, created_at, updated_at, source_repository_id \
+             FROM merge_requests \
+             WHERE repository_id = $1 AND status = 'open' \
+               AND source_repository_id IS NOT NULL \
+             ORDER BY number ASC",
+        )
+        .bind(target_repo_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::Persistence(e.to_string()))?;
+
+        rows.into_iter().map(row_to_mr).collect()
+    }
+
     // ── Reviews ─────────────────────────────────────────────────────────
 
     #[instrument(skip(self, review), fields(review_id = %review.id, mr_id = %review.mr_id))]

@@ -43,6 +43,7 @@ use domain::entities::swarm::{
 use domain::errors::DomainError;
 use domain::ports::llm_service::LlmService;
 use domain::ports::mr_repository::MrRepository;
+use domain::ports::pipeline_repository::PipelineRepository;
 use domain::ports::repo_repository::RepoRepository;
 use domain::ports::swarm_repository::{ClaimOutcome, SwarmRepository};
 use domain::ports::vcs_engine::{FileDiff, RefKind, VcsEngine};
@@ -104,6 +105,9 @@ pub struct SwarmReviewUseCase {
     agent_timeout: Duration,
     /// Sérialise les appels Ollama (un seul modèle local chargé à la fois).
     local_gate: Arc<Semaphore>,
+    /// Phase D6 — lookup de pipelines réussis pour le rattrapage `after_stages`
+    /// quand une MR est ouverte après que la CI de son commit est déjà verte.
+    pipeline_repo: Option<Arc<dyn PipelineRepository>>,
 }
 
 impl SwarmReviewUseCase {
@@ -126,12 +130,20 @@ impl SwarmReviewUseCase {
             local_llm,
             agent_timeout: DEFAULT_AGENT_TIMEOUT,
             local_gate: Arc::new(Semaphore::new(1)),
+            pipeline_repo: None,
         }
     }
 
     /// Ajuste le délai maximal par juge.
     pub fn with_agent_timeout(mut self, timeout: Duration) -> Self {
         self.agent_timeout = timeout;
+        self
+    }
+
+    /// Phase D6 — Branche le repository de pipelines pour le rattrapage
+    /// `after_stages` à l'ouverture d'une MR (`MrOpened`).
+    pub fn with_pipeline_repo(mut self, pipeline_repo: Arc<dyn PipelineRepository>) -> Self {
+        self.pipeline_repo = Some(pipeline_repo);
         self
     }
 
@@ -148,6 +160,27 @@ impl SwarmReviewUseCase {
         Ok(outcomes)
     }
 
+    /// Phase D6 — S'assure que le workspace VCS d'un dépôt est chargé en mémoire.
+    ///
+    /// Indispensable en cross-repo (et après un redémarrage) : un push + pipeline
+    /// sur un fork n'initialise que le fork, pas le dépôt parent dont on doit
+    /// pourtant lire `jutsu.yml` et importer les refs (`fetch_fork_refs`).
+    async fn ensure_workspace(&self, repo_id: &Uuid) {
+        match self.repo_repo.find_by_id(repo_id).await {
+            Ok(Some(repo)) => {
+                if let Err(e) = self.vcs.init_workspace(&repo.owner_id, &repo.id).await {
+                    warn!(repo_id = %repo_id, error = %e, "🐝 Swarm — init_workspace échoué");
+                }
+            }
+            Ok(None) => {
+                warn!(repo_id = %repo_id, "🐝 Swarm — dépôt introuvable pour init_workspace");
+            }
+            Err(e) => {
+                warn!(repo_id = %repo_id, error = %e, "🐝 Swarm — lecture dépôt échouée pour init_workspace");
+            }
+        }
+    }
+
     /// MR ciblées par la demande (ouvertes uniquement).
     async fn resolve_mrs(&self, req: &SwarmRequest) -> Result<Vec<MergeRequest>, DomainError> {
         if let Some(mr_id) = req.mr_id {
@@ -159,24 +192,101 @@ impl SwarmReviewUseCase {
                 .into_iter()
                 .collect());
         }
-        match (&req.source_branch, &req.commit_sha) {
-            (Some(branch), _) => self.mr_repo.list_open_by_source(&req.repository_id, branch).await,
-            // after_stages : le pipeline ne connaît que son commit → branches
-            // qui le pointent, puis leurs MR ouvertes (intra ou depuis ce fork).
+
+        let mut mrs: Vec<MergeRequest> = match (&req.source_branch, &req.commit_sha) {
+            (Some(branch), _) => self.mr_repo.list_open_by_source(&req.repository_id, branch).await?,
+            // after_stages sans `source_branch` (ex. pipeline manuel) :
+            // on retrouve les branches qui pointent sur ce commit, puis leurs MR
+            // ouvertes (intra-repo ou cross-repo envoyées depuis ce fork).
             (None, Some(sha)) => {
+                self.ensure_workspace(&req.repository_id).await;
                 let refs = self.vcs.list_refs(&req.repository_id).await.unwrap_or_default();
-                let mut mrs: Vec<MergeRequest> = Vec::new();
+                let mut found: Vec<MergeRequest> = Vec::new();
                 for r in refs.iter().filter(|r| r.kind == RefKind::Branch && &r.target == sha) {
                     for mr in self.mr_repo.list_open_by_source(&req.repository_id, &r.name).await? {
-                        if !mrs.iter().any(|m| m.id == mr.id) {
-                            mrs.push(mr);
+                        if !found.iter().any(|m| m.id == mr.id) {
+                            found.push(mr);
                         }
                     }
                 }
-                Ok(mrs)
+                found
             }
-            (None, None) => Ok(Vec::new()),
+            (None, None) => return Ok(Vec::new()),
+        };
+
+        // Phase D6 — `after_stages` cross-repo sur le dépôt cible :
+        // si un pipeline réussit sur le dépôt parent pour un commit vivant sur
+        // un fork, `list_refs(&parent)` ne contient pas la branche du fork.
+        // On inspecte alors les MR cross-repo ouvertes ciblant `req.repository_id`.
+        if req.trigger == domain::entities::swarm::SwarmTrigger::AfterStages {
+            if let Some(sha) = req.commit_sha.as_deref() {
+                let incoming = self
+                    .mr_repo
+                    .list_open_cross_repo_by_target(&req.repository_id)
+                    .await?;
+                for mr in incoming {
+                    if mrs.iter().any(|m| m.id == mr.id) {
+                        continue;
+                    }
+                    if let Some(src) = mr.source_repository_id {
+                        self.ensure_workspace(&src).await;
+                    }
+                    if self.source_head(&mr).await.as_deref() == Some(sha) {
+                        mrs.push(mr);
+                    }
+                }
+            }
         }
+
+        Ok(mrs)
+    }
+
+    /// Phase D6 — Décide si le déclencheur convoque le Tribunal pour cette MR.
+    ///
+    /// 1. `cfg.accepts(trigger)` : règle directe (`on_mr`, `after_stages`, `manual`).
+    /// 2. Rattrapage `after_stages` sur `MrOpened` : si la CI du commit de tête
+    ///    est déjà passée `success` avant l'ouverture de la MR (sur la cible ou
+    ///    le fork source), le Tribunal est convoqué ; le claim CAS garantit
+    ///    toujours une seule délibération en cas de course.
+    async fn is_triggered(
+        &self,
+        mr: &MergeRequest,
+        cfg: &SwarmConfig,
+        trigger: domain::entities::swarm::SwarmTrigger,
+        commit_sha: &str,
+    ) -> Result<bool, DomainError> {
+        if cfg.accepts(trigger) {
+            return Ok(true);
+        }
+        if !cfg.accepts_when_pipeline_already_green(trigger) {
+            return Ok(false);
+        }
+        let Some(pipeline_repo) = &self.pipeline_repo else {
+            return Ok(false);
+        };
+        if pipeline_repo
+            .has_successful_pipeline(&mr.repository_id, commit_sha)
+            .await?
+        {
+            info!(
+                mr_id = %mr.id,
+                commit = %commit_sha,
+                "🐝 Swarm — pipeline cible déjà vert à l'ouverture de la MR (rattrapage after_stages)"
+            );
+            return Ok(true);
+        }
+        if let Some(src) = mr.source_repository_id.filter(|s| *s != mr.repository_id) {
+            if pipeline_repo.has_successful_pipeline(&src, commit_sha).await? {
+                info!(
+                    mr_id = %mr.id,
+                    source_repo = %src,
+                    commit = %commit_sha,
+                    "🐝 Swarm — pipeline du fork déjà vert à l'ouverture de la MR (rattrapage after_stages)"
+                );
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Tête de la branche source (SHA), dans le dépôt source (fork ou local).
@@ -214,6 +324,13 @@ impl SwarmReviewUseCase {
         mr: &MergeRequest,
         req: &SwarmRequest,
     ) -> Result<SwarmOutcome, DomainError> {
+        // Phase D6 — Charger/rafraîchir les workspaces VCS (cible + fork si
+        // cross-repo) avant `source_head`, `target_config` et `fetch_fork_refs`.
+        self.ensure_workspace(&mr.repository_id).await;
+        if let Some(src) = mr.source_repository_id.filter(|s| *s != mr.repository_id) {
+            self.ensure_workspace(&src).await;
+        }
+
         // 1. Commit jugé = tête actuelle de la MR (un vieux message est ignoré).
         let head = self.source_head(mr).await;
         let commit_sha = match (head, req.commit_sha.as_deref()) {
@@ -234,7 +351,7 @@ impl SwarmReviewUseCase {
                 return Ok(SwarmOutcome::Disabled { mr_id: mr.id, reason });
             }
         };
-        if !cfg.accepts(req.trigger) {
+        if !self.is_triggered(mr, &cfg, req.trigger, &commit_sha).await? {
             return Ok(SwarmOutcome::NotTriggered { mr_id: mr.id });
         }
 

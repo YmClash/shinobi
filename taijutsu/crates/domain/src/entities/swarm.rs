@@ -211,6 +211,17 @@ impl SwarmConfig {
             _ => false,
         }
     }
+
+    /// Phase D6 — En mode `after_stages`, une ouverture de MR (`MrOpened`)
+    /// vérifie si un pipeline `success` existe déjà pour le commit de tête.
+    ///
+    /// Couvre le workflow naturel « push → CI verte → ouverture de la MR »
+    /// (et l'éventuelle course où le pipeline shadow Kage Bunshin finit avant
+    /// la création de la MR). `Push` reste exclu : un nouveau push déclenche
+    /// son propre pipeline qui émettra `AfterStages` à sa fin.
+    pub fn accepts_when_pipeline_already_green(&self, trigger: SwarmTrigger) -> bool {
+        self.auto_trigger == AutoTrigger::AfterStages && trigger == SwarmTrigger::MrOpened
+    }
 }
 
 /// Valeur du champ `swarm:` de `jutsu.yml`.
@@ -940,6 +951,13 @@ mod tests {
         assert!(after.accepts(SwarmTrigger::Manual));
         assert!(!after.accepts(SwarmTrigger::MrOpened));
         assert!(!after.accepts(SwarmTrigger::Push));
+
+        // Phase D6 — rattrapage `after_stages` uniquement sur `MrOpened`.
+        assert!(after.accepts_when_pipeline_already_green(SwarmTrigger::MrOpened));
+        assert!(!after.accepts_when_pipeline_already_green(SwarmTrigger::Push));
+        assert!(!after.accepts_when_pipeline_already_green(SwarmTrigger::AfterStages));
+        assert!(!after.accepts_when_pipeline_already_green(SwarmTrigger::Manual));
+        assert!(!on_mr.accepts_when_pipeline_already_green(SwarmTrigger::MrOpened));
     }
 
     #[test]

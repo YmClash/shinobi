@@ -231,6 +231,18 @@ impl PipelineRepository for InMemoryPipelineRepo {
             _ => Ok(false),
         }
     }
+
+    async fn has_successful_pipeline(
+        &self,
+        repository_id: &Uuid,
+        commit_id: &str,
+    ) -> Result<bool, DomainError> {
+        Ok(self.pipelines.lock().unwrap().values().any(|p| {
+            p.repository_id == *repository_id
+                && p.commit_id == commit_id
+                && p.status == PipelineStatus::Success
+        }))
+    }
 }
 
 // ── CommitStatusReporter factice ─────────────────────────────────────
@@ -274,6 +286,8 @@ pub struct RecordingPublisher {
     pub webhooks: Mutex<Vec<WebhookEvent>>,
     /// stage_name des demandes Kage Bunshin publiées.
     pub heals: Mutex<Vec<String>>,
+    /// Phase D6 — demandes Swarm publiées (ex. `after_stages`).
+    pub swarm_requests: Mutex<Vec<domain::entities::swarm::SwarmRequest>>,
 }
 
 #[async_trait]
@@ -313,6 +327,14 @@ impl EventPublisher for RecordingPublisher {
         _commit_id: &str,
     ) -> Result<(), DomainError> {
         self.heals.lock().unwrap().push(stage_name.to_string());
+        Ok(())
+    }
+
+    async fn publish_swarm_requested(
+        &self,
+        request: &domain::entities::swarm::SwarmRequest,
+    ) -> Result<(), DomainError> {
+        self.swarm_requests.lock().unwrap().push(request.clone());
         Ok(())
     }
 }

@@ -757,7 +757,9 @@ async fn main() -> anyhow::Result<()> {
             swarm_status_reporter.clone(),
             swarm_judges.clone(),
             oracle_local_llm.clone(),
-        ),
+        )
+        // Phase D6 — rattrapage `after_stages` si la CI est déjà verte à l'ouverture de la MR.
+        .with_pipeline_repo(pipeline_repo.clone()),
     );
     if swarm_active {
         info!(
