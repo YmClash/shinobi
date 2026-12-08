@@ -38,14 +38,37 @@ use tracing::{info, warn};
 use domain::errors::DomainError;
 use domain::ports::llm_service::{LlmModelInfo, LlmResponse, LlmService, LlmStreamChunk};
 
+/// Taille de contexte par défaut pour Ollama en mode non-streaming (Phase D7-fix).
+///
+/// Alignée sur les budgets locaux `MAX_CONTEXT_BYTES_LOCAL` (24 ko, Swarm) et
+/// `MAX_FILE_BYTES_LOCAL` (12 ko/fichier, Oracle) ≈ 8k tokens. Sans `num_ctx`,
+/// Ollama tronque silencieusement à 2 048 tokens (coupant le prompt système).
+pub const DEFAULT_OLLAMA_NUM_CTX: u32 = 8192;
+
+/// Taille de contexte utilisée par Sensei sur Ollama #2 (`smollm2:1.7b`).
+pub const SENSEI_OLLAMA_NUM_CTX: u32 = 4096;
+
+/// Plancher de `num_ctx` accepté (évite une fenêtre trop petite qui coupe le prompt système).
+pub const MIN_OLLAMA_NUM_CTX: u32 = 1024;
+
+/// Plafond de `num_ctx` accepté (limite de sécurité mémoire).
+pub const MAX_OLLAMA_NUM_CTX: u32 = 131_072;
+
+/// Borne `num_ctx` dans `[MIN_OLLAMA_NUM_CTX, MAX_OLLAMA_NUM_CTX]`.
+pub fn clamp_ollama_num_ctx(num_ctx: u32) -> u32 {
+    num_ctx.clamp(MIN_OLLAMA_NUM_CTX, MAX_OLLAMA_NUM_CTX)
+}
+
 /// Client HTTP pour le serveur Ollama (LLM local).
 ///
 /// Encapsule un `reqwest::Client` configuré avec un timeout explicite
-/// de 120 secondes pour gérer les cold starts des modèles locaux.
+/// de 300 secondes pour gérer les cold starts et inférences CPU longues.
 pub struct OllamaService {
     client: reqwest::Client,
     base_url: String,
     model: String,
+    /// Fenêtre de contexte (`options.num_ctx`) envoyée sur `generate` / `generate_json`.
+    num_ctx: u32,
 }
 
 /// Corps de la requête POST /api/generate (mode non-streaming).
@@ -55,6 +78,10 @@ struct OllamaRequest<'a> {
     prompt: &'a str,
     system: &'a str,
     stream: bool,
+    /// Mode sortie structurée (`Some("json")` sur `generate_json()`, omis sinon).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<&'a str>,
+    options: OllamaOptions,
 }
 
 /// Corps de la requête POST /api/generate (mode streaming, Phase 15).
@@ -64,17 +91,17 @@ struct OllamaStreamRequest<'a> {
     prompt: &'a str,
     system: &'a str,
     stream: bool,
-    options: OllamaStreamOptions,
+    options: OllamaOptions,
 }
 
-/// Options Ollama pour le streaming (Phase 15).
+/// Options Ollama envoyées à `/api/generate`.
 ///
 /// `num_ctx` est CRUCIAL : par défaut Ollama limite à 2048 tokens.
-/// Sensei envoie ~4000-6000 tokens (fichier + RAG + Oracle + historique).
-/// Sans cette option, Ollama tronque le début du prompt, rendant
-/// Sensei amnésique (perd le System Prompt et le contexte RAG).
+/// Sensei envoie ~4000 tokens et le Swarm/Oracle jusqu'à ~6000 tokens (24 ko).
+/// Sans cette option, Ollama tronque le début du prompt, perdant le System
+/// Prompt (dont les consignes JSON strictes).
 #[derive(Debug, Serialize)]
-struct OllamaStreamOptions {
+struct OllamaOptions {
     num_ctx: u32,
 }
 
@@ -113,17 +140,23 @@ struct OllamaStreamLine {
 }
 
 impl OllamaService {
-    /// Crée un nouveau client Ollama.
+    /// Crée un nouveau client Ollama (avec `num_ctx` par défaut `8192`).
     ///
     /// # Arguments
     /// - `base_url` : URL du serveur Ollama (ex: `"http://localhost:11434"`)
     /// - `model` : nom du modèle à utiliser (ex: `"granite3.1-dense:2b"`)
     ///
     /// # Point critique
-    /// Le `reqwest::Client` est construit avec un timeout de **120 secondes**
-    /// pour gérer les cold starts. Sans ce timeout, un thread Tokio pourrait
-    /// être gelé indéfiniment si le LLM est lent à répondre.
+    /// Le `reqwest::Client` est construit avec un timeout de **300 secondes**
+    /// pour gérer les cold starts et inférences locales longues.
     pub fn new(base_url: &str, model: &str) -> Result<Self, DomainError> {
+        Self::with_num_ctx(base_url, model, DEFAULT_OLLAMA_NUM_CTX)
+    }
+
+    /// Crée un nouveau client Ollama avec une fenêtre de contexte explicite
+    /// (bornée à `[MIN_OLLAMA_NUM_CTX, MAX_OLLAMA_NUM_CTX]`) — Phase D7-fix.
+    pub fn with_num_ctx(base_url: &str, model: &str, num_ctx: u32) -> Result<Self, DomainError> {
+        let num_ctx = clamp_ollama_num_ctx(num_ctx);
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(300)) // 5 min — cold start + long streaming
             .connect_timeout(Duration::from_secs(30))
@@ -135,7 +168,8 @@ impl OllamaService {
         info!(
             base_url = %base_url,
             model = %model,
-            timeout_secs = 120,
+            num_ctx,
+            timeout_secs = 300,
             "🔮 OllamaService initialisé"
         );
 
@@ -143,7 +177,25 @@ impl OllamaService {
             client,
             base_url: base_url.trim_end_matches('/').to_string(),
             model: model.to_string(),
+            num_ctx,
         })
+    }
+
+    /// Construit le corps d'une requête non-streaming `/api/generate`.
+    fn build_request<'a>(
+        &'a self,
+        prompt: &'a str,
+        system: &'a str,
+        format: Option<&'a str>,
+    ) -> OllamaRequest<'a> {
+        OllamaRequest {
+            model: &self.model,
+            prompt,
+            system,
+            stream: false,
+            format,
+            options: OllamaOptions { num_ctx: self.num_ctx },
+        }
     }
 
     /// Appel interne à l'API Ollama avec gestion d'erreur (mode non-streaming).
@@ -151,14 +203,10 @@ impl OllamaService {
         &self,
         prompt: &str,
         system: &str,
+        format: Option<&str>,
     ) -> Result<OllamaApiResponse, DomainError> {
         let url = format!("{}/api/generate", self.base_url);
-        let body = OllamaRequest {
-            model: &self.model,
-            prompt,
-            system,
-            stream: false,
-        };
+        let body = self.build_request(prompt, system, format);
 
         let response = self
             .client
@@ -185,15 +233,18 @@ impl OllamaService {
             DomainError::Internal(format!("Ollama response deserialization failed: {e}"))
         })
     }
-}
 
-#[async_trait]
-impl LlmService for OllamaService {
-    async fn generate(&self, prompt: &str, system: &str) -> Result<LlmResponse, DomainError> {
+    /// Exécute un appel non-streaming avec retry 1× et métriques Prometheus.
+    async fn generate_with_format(
+        &self,
+        prompt: &str,
+        system: &str,
+        format: Option<&str>,
+    ) -> Result<LlmResponse, DomainError> {
         let start = Instant::now();
 
         // Premier essai.
-        let result = self.call_ollama(prompt, system).await;
+        let result = self.call_ollama(prompt, system, format).await;
 
         // Retry 1× en cas de timeout ou erreur transitoire.
         let api_response = match result {
@@ -201,12 +252,13 @@ impl LlmService for OllamaService {
             Err(e) => {
                 warn!(
                     model = %self.model,
+                    format = ?format,
                     error = %e,
                     "⚠️ Oracle — Premier appel Ollama échoué, retry en cours..."
                 );
                 // Attendre 2 secondes avant le retry.
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                self.call_ollama(prompt, system).await?
+                self.call_ollama(prompt, system, format).await?
             }
         };
 
@@ -222,6 +274,8 @@ impl LlmService for OllamaService {
 
         info!(
             model = %self.model,
+            num_ctx = self.num_ctx,
+            format = ?format,
             response_len = api_response.response.len(),
             duration_ms,
             "🔮 Oracle — Réponse LLM reçue"
@@ -232,6 +286,17 @@ impl LlmService for OllamaService {
             model: self.model.clone(),
             duration_ms,
         })
+    }
+}
+
+#[async_trait]
+impl LlmService for OllamaService {
+    async fn generate(&self, prompt: &str, system: &str) -> Result<LlmResponse, DomainError> {
+        self.generate_with_format(prompt, system, None).await
+    }
+
+    async fn generate_json(&self, prompt: &str, system: &str) -> Result<LlmResponse, DomainError> {
+        self.generate_with_format(prompt, system, Some("json")).await
     }
 
     /// Génère une complétion en streaming (Phase 15 — Sensei).
@@ -263,8 +328,8 @@ impl LlmService for OllamaService {
             prompt,
             system,
             stream: true,
-            options: OllamaStreamOptions {
-                num_ctx: 4096, // smollm2:1.7b — fenêtre native, réduit le cold-start
+            options: OllamaOptions {
+                num_ctx: SENSEI_OLLAMA_NUM_CTX, // smollm2:1.7b — fenêtre native, réduit le cold-start
             },
         };
 
@@ -476,5 +541,45 @@ impl LlmService for OllamaService {
             let text = resp.text().await.unwrap_or_default();
             Err(DomainError::Internal(format!("Warmup error (HTTP {status}): {text}")))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_omits_format_when_none_and_sends_num_ctx() {
+        let svc = OllamaService::with_num_ctx("http://localhost:11435/", "granite3-dense:2b", 8192)
+            .unwrap();
+        let json = serde_json::to_value(svc.build_request("diff…", "sys", None)).unwrap();
+
+        assert_eq!(json["model"], "granite3-dense:2b");
+        assert_eq!(json["stream"], false);
+        assert_eq!(json["options"]["num_ctx"], 8192);
+        // Jamais `"format": null` sur `generate()`.
+        assert!(json.get("format").is_none());
+    }
+
+    #[test]
+    fn request_includes_format_json_when_requested() {
+        let svc = OllamaService::with_num_ctx("http://localhost:11435", "granite3-dense:2b", 4096)
+            .unwrap();
+        let json = serde_json::to_value(svc.build_request("diff…", "sys", Some("json"))).unwrap();
+
+        assert_eq!(json["format"], "json");
+        assert_eq!(json["options"]["num_ctx"], 4096);
+    }
+
+    #[test]
+    fn num_ctx_is_clamped_to_safe_bounds() {
+        assert_eq!(clamp_ollama_num_ctx(0), MIN_OLLAMA_NUM_CTX);
+        assert_eq!(clamp_ollama_num_ctx(512), MIN_OLLAMA_NUM_CTX);
+        assert_eq!(clamp_ollama_num_ctx(4096), 4096);
+        assert_eq!(clamp_ollama_num_ctx(8192), 8192);
+        assert_eq!(clamp_ollama_num_ctx(u32::MAX), MAX_OLLAMA_NUM_CTX);
+
+        let svc = OllamaService::with_num_ctx("http://localhost:11435", "m", 100).unwrap();
+        assert_eq!(svc.num_ctx, MIN_OLLAMA_NUM_CTX);
     }
 }

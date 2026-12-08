@@ -80,6 +80,19 @@ pub trait LlmService: Send + Sync {
     /// Retourne une erreur si le LLM est inaccessible ou si la génération échoue.
     async fn generate(&self, prompt: &str, system: &str) -> Result<LlmResponse, DomainError>;
 
+    /// Génère une complétion au **format JSON strict** (Phase D7-fix).
+    ///
+    /// Utilisée par les agents à contrat JSON (Swarm, Kage Bunshin) ; les agents
+    /// en prose/Markdown (Oracle des commits) continuent d'appeler [`Self::generate`].
+    ///
+    /// Par défaut, délègue à [`Self::generate`] (rétro-compatible avec les mocks
+    /// et les fournisseurs OpenAI-compatibles hétérogènes). Tout décorateur réel
+    /// (ex. `FallbackLlmService`) doit surcharger cette méthode pour préserver
+    /// le mode JSON de bout en bout.
+    async fn generate_json(&self, prompt: &str, system: &str) -> Result<LlmResponse, DomainError> {
+        self.generate(prompt, system).await
+    }
+
     /// Génère une complétion en streaming (token par token).
     ///
     /// Phase 15 — Sensei : chaque token est émis via le canal `mpsc::Sender`.

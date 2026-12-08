@@ -694,7 +694,7 @@ async fn run_judge(
     };
     let start = Instant::now();
     let system = system_prompt(agent);
-    let call = tokio::time::timeout(timeout, llm.generate(&prompt, &system)).await;
+    let call = tokio::time::timeout(timeout, llm.generate_json(&prompt, &system)).await;
     let duration_ms = start.elapsed().as_millis() as u64;
 
     let mut result = match call {

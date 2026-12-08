@@ -71,6 +71,22 @@ impl LlmService for FallbackLlmService {
         }
     }
 
+    async fn generate_json(&self, prompt: &str, system: &str) -> Result<LlmResponse, DomainError> {
+        match self.primary.generate_json(prompt, system).await {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                warn!(
+                    primary = %self.primary.provider(),
+                    fallback = %self.fallback.provider(),
+                    error = %e,
+                    "⚠️ Hub LLM — primaire en échec (mode JSON), bascule sur le repli"
+                );
+                record_fallback(self.primary.provider(), self.fallback.provider());
+                self.fallback.generate_json(prompt, system).await
+            }
+        }
+    }
+
     async fn generate_stream(
         &self,
         prompt: &str,
@@ -157,11 +173,18 @@ mod tests {
         fail_generate: bool,
         stream: Vec<LlmStreamChunk>,
         calls: AtomicUsize,
+        json_calls: AtomicUsize,
     }
 
     impl Scripted {
         fn new(name: &'static str, fail_generate: bool, stream: Vec<LlmStreamChunk>) -> Arc<Self> {
-            Arc::new(Self { name, fail_generate, stream, calls: AtomicUsize::new(0) })
+            Arc::new(Self {
+                name,
+                fail_generate,
+                stream,
+                calls: AtomicUsize::new(0),
+                json_calls: AtomicUsize::new(0),
+            })
         }
     }
 
@@ -174,6 +197,10 @@ mod tests {
             } else {
                 Ok(LlmResponse { content: self.name.into(), model: self.name.into(), duration_ms: 1 })
             }
+        }
+        async fn generate_json(&self, p: &str, s: &str) -> Result<LlmResponse, DomainError> {
+            self.json_calls.fetch_add(1, Ordering::SeqCst);
+            self.generate(p, s).await
         }
         async fn generate_stream(
             &self,
@@ -232,6 +259,26 @@ mod tests {
         let f = Scripted::new("ollama", false, vec![]);
         let svc = FallbackLlmService::new(p, f);
         assert_eq!(svc.generate("x", "y").await.unwrap().model, "ollama");
+    }
+
+    #[tokio::test]
+    async fn generate_json_uses_primary_json_mode_when_ok() {
+        let p = Scripted::new("gemini", false, vec![]);
+        let f = Scripted::new("ollama", false, vec![]);
+        let svc = FallbackLlmService::new(p.clone(), f.clone());
+        assert_eq!(svc.generate_json("x", "y").await.unwrap().model, "gemini");
+        assert_eq!(p.json_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(f.json_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn generate_json_falls_back_in_json_mode_on_error() {
+        let p = Scripted::new("gemini", true, vec![]);
+        let f = Scripted::new("ollama", false, vec![]);
+        let svc = FallbackLlmService::new(p.clone(), f.clone());
+        assert_eq!(svc.generate_json("x", "y").await.unwrap().model, "ollama");
+        assert_eq!(p.json_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(f.json_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

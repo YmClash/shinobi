@@ -463,6 +463,8 @@ async fn strict_veto_produces_three_signed_reviews_and_failure_status() {
     assert_eq!(events.iter().filter(|e| e.event_type == MrEventType::Approved).count(), 2);
 
     assert_eq!(h.reporter.states(), vec!["pending", "failure"]);
+    // Phase D7-fix : chaque juge appelle `generate_json` (pas `generate`).
+    assert!(h.llms.iter().all(|l| l.json_calls() == 1));
     let reports = h.reporter.reports.lock().unwrap().clone();
     assert!(reports.iter().all(|r| r.1 == "jutsu/swarm"));
     assert!(reports[1].2.contains("veto : Oracle"));

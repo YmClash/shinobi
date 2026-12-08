@@ -94,6 +94,7 @@ pub(crate) mod test_support {
         pub model: &'static str,
         pub response: String,
         pub calls: AtomicUsize,
+        pub json_calls: AtomicUsize,
     }
 
     impl SpyLlm {
@@ -111,11 +112,16 @@ pub(crate) mod test_support {
                 model,
                 response: response.to_string(),
                 calls: AtomicUsize::new(0),
+                json_calls: AtomicUsize::new(0),
             })
         }
 
         pub(crate) fn calls(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn json_calls(&self) -> usize {
+            self.json_calls.load(Ordering::SeqCst)
         }
     }
 
@@ -128,6 +134,11 @@ pub(crate) mod test_support {
                 model: self.model.to_string(),
                 duration_ms: 1,
             })
+        }
+
+        async fn generate_json(&self, p: &str, s: &str) -> Result<LlmResponse, DomainError> {
+            self.json_calls.fetch_add(1, Ordering::SeqCst);
+            self.generate(p, s).await
         }
 
         async fn generate_stream(

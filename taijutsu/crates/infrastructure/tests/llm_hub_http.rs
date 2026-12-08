@@ -9,6 +9,7 @@ use std::time::Duration;
 use domain::ports::llm_service::{LlmService, LlmStreamChunk};
 use infrastructure::llm::fallback_service::FallbackLlmService;
 use infrastructure::llm::gemini_service::GeminiService;
+use infrastructure::llm::ollama_service::OllamaService;
 use infrastructure::llm::openai_compatible_service::OpenAiCompatibleService;
 use serde_json::json;
 use wiremock::matchers::{body_partial_json, header, method, path, query_param};
@@ -203,6 +204,77 @@ async fn gemini_blocked_prompt_is_an_error() {
 
     let err = gemini(&server).generate("p", "s").await.unwrap_err();
     assert!(err.to_string().contains("SAFETY"));
+}
+
+#[tokio::test]
+async fn gemini_generate_json_sends_response_mime_type() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/test-model:generateContent"))
+        .and(body_partial_json(json!({
+            "generationConfig": { "responseMimeType": "application/json" }
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "candidates": [{ "content": { "role": "model", "parts": [{ "text": "{\"ok\":true}" }] } }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let resp = gemini(&server).generate_json("review", "JSON strict").await.unwrap();
+    assert_eq!(resp.content, "{\"ok\":true}");
+}
+
+// ── Ollama (Phase D7-fix : format json + num_ctx) ────────────────────
+
+#[tokio::test]
+async fn ollama_generate_json_sends_format_and_num_ctx_while_generate_omits_format() {
+    let server = MockServer::start().await;
+
+    // 1. `generate_json` envoie `format: "json"` + `options.num_ctx`.
+    Mock::given(method("POST"))
+        .and(path("/api/generate"))
+        .and(body_partial_json(json!({
+            "model": "granite3-dense:2b",
+            "stream": false,
+            "format": "json",
+            "options": { "num_ctx": 8192 }
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "granite3-dense:2b",
+            "response": "{\"verdict\":\"approve\"}"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let svc = OllamaService::with_num_ctx(&server.uri(), "granite3-dense:2b", 8192).unwrap();
+    let resp = svc.generate_json("diff", "JSON strict").await.unwrap();
+    assert_eq!(resp.content, "{\"verdict\":\"approve\"}");
+
+    // 2. `generate` (Oracle Markdown) n'envoie PAS `format`, mais garde `options.num_ctx`.
+    let server2 = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/generate"))
+        .and(body_partial_json(json!({
+            "model": "granite3-dense:2b",
+            "stream": false,
+            "options": { "num_ctx": 4096 }
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "granite3-dense:2b",
+            "response": "Review OK\n<score>0.90</score>"
+        })))
+        .expect(1)
+        .mount(&server2)
+        .await;
+
+    let svc2 = OllamaService::with_num_ctx(&server2.uri(), "granite3-dense:2b", 4096).unwrap();
+    let resp2 = svc2.generate("diff", "Oracle Markdown").await.unwrap();
+    assert!(resp2.content.contains("<score>0.90</score>"));
+    let recorded = server2.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&recorded[0].body).unwrap();
+    assert!(body.get("format").is_none(), "generate() ne doit jamais envoyer format");
 }
 
 // ── Repli de bout en bout ────────────────────────────────────────────

@@ -68,12 +68,21 @@ struct Content<'a> {
     parts: Vec<Part<'a>>,
 }
 
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GenerationConfig<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_mime_type: Option<&'a str>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct GenerateRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     system_instruction: Option<SystemInstruction<'a>>,
     contents: Vec<Content<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation_config: Option<GenerationConfig<'a>>,
 }
 
 // ── Réponse ──────────────────────────────────────────────────────────
@@ -168,20 +177,43 @@ impl GeminiService {
     }
 
     /// Construit le corps — prompt système dans `systemInstruction` (champ séparé).
-    fn build_body<'a>(prompt: &'a str, system: &'a str) -> GenerateRequest<'a> {
+    ///
+    /// Si `base_config` est `None` et `json_mode == false`, le champ `generationConfig`
+    /// est totalement omis. En mode JSON, `responseMimeType` est fusionné dans
+    /// `GenerationConfig` sans écraser d'éventuels autres champs.
+    fn build_body<'a>(
+        prompt: &'a str,
+        system: &'a str,
+        base_config: Option<GenerationConfig<'a>>,
+        json_mode: bool,
+    ) -> GenerateRequest<'a> {
         let system_instruction = (!system.trim().is_empty()).then(|| SystemInstruction {
             parts: vec![Part { text: system }],
         });
+        let generation_config = if json_mode {
+            let mut cfg = base_config.unwrap_or_default();
+            cfg.response_mime_type = Some("application/json");
+            Some(cfg)
+        } else {
+            base_config
+        };
         GenerateRequest {
             system_instruction,
             contents: vec![Content {
                 role: "user",
                 parts: vec![Part { text: prompt }],
             }],
+            generation_config,
         }
     }
 
-    fn request(&self, method: &str, prompt: &str, system: &str) -> reqwest::RequestBuilder {
+    fn request(
+        &self,
+        method: &str,
+        prompt: &str,
+        system: &str,
+        json_mode: bool,
+    ) -> reqwest::RequestBuilder {
         let url = format!("{}/v1beta/models/{}:{method}", self.base_url, self.model);
         let mut key = reqwest::header::HeaderValue::from_str(&self.api_key)
             .unwrap_or_else(|_| reqwest::header::HeaderValue::from_static("invalid"));
@@ -189,12 +221,17 @@ impl GeminiService {
         self.client
             .post(url)
             .header("x-goog-api-key", key)
-            .json(&Self::build_body(prompt, system))
+            .json(&Self::build_body(prompt, system, None, json_mode))
     }
 
-    async fn call_once(&self, prompt: &str, system: &str) -> Result<String, CallError> {
+    async fn call_once(
+        &self,
+        prompt: &str,
+        system: &str,
+        json_mode: bool,
+    ) -> Result<String, CallError> {
         let response = self
-            .request("generateContent", prompt, system)
+            .request("generateContent", prompt, system, json_mode)
             .send()
             .await
             .map_err(|e| common::transport_error(PROVIDER, &self.model, e))?;
@@ -222,6 +259,33 @@ impl GeminiService {
         }
         Ok(parsed.text())
     }
+
+    async fn generate_inner(
+        &self,
+        prompt: &str,
+        system: &str,
+        json_mode: bool,
+    ) -> Result<LlmResponse, DomainError> {
+        let start = Instant::now();
+
+        let content = match self.call_once(prompt, system, json_mode).await {
+            Ok(c) => c,
+            Err(e) if e.retryable => {
+                warn!(provider = PROVIDER, error = %e.message, "⚠️ Hub LLM — retry en cours...");
+                tokio::time::sleep(common::RETRY_DELAY).await;
+                self.call_once(prompt, system, json_mode).await?
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        common::record_inference(PROVIDER, &self.model, start);
+
+        Ok(LlmResponse {
+            content,
+            model: self.model.clone(),
+            duration_ms: start.elapsed().as_millis() as u64,
+        })
+    }
 }
 
 /// Interprète un payload SSE Gemini (un `GenerateContentResponse` par événement).
@@ -237,25 +301,11 @@ fn parse_stream_payload(payload: &str) -> Result<SsePayload, String> {
 #[async_trait]
 impl LlmService for GeminiService {
     async fn generate(&self, prompt: &str, system: &str) -> Result<LlmResponse, DomainError> {
-        let start = Instant::now();
+        self.generate_inner(prompt, system, false).await
+    }
 
-        let content = match self.call_once(prompt, system).await {
-            Ok(c) => c,
-            Err(e) if e.retryable => {
-                warn!(provider = PROVIDER, error = %e.message, "⚠️ Hub LLM — retry en cours...");
-                tokio::time::sleep(common::RETRY_DELAY).await;
-                self.call_once(prompt, system).await?
-            }
-            Err(e) => return Err(e.into()),
-        };
-
-        common::record_inference(PROVIDER, &self.model, start);
-
-        Ok(LlmResponse {
-            content,
-            model: self.model.clone(),
-            duration_ms: start.elapsed().as_millis() as u64,
-        })
+    async fn generate_json(&self, prompt: &str, system: &str) -> Result<LlmResponse, DomainError> {
+        self.generate_inner(prompt, system, true).await
     }
 
     async fn generate_stream(
@@ -264,7 +314,7 @@ impl LlmService for GeminiService {
         system: &str,
     ) -> Result<mpsc::Receiver<LlmStreamChunk>, DomainError> {
         let request = self
-            .request("streamGenerateContent", prompt, system)
+            .request("streamGenerateContent", prompt, system, false)
             .query(&[("alt", "sse")]);
         let (tx, rx) = mpsc::channel::<LlmStreamChunk>(128);
         let model = self.model.clone();
@@ -317,7 +367,9 @@ mod tests {
 
     #[test]
     fn system_prompt_goes_to_system_instruction_not_contents() {
-        let json = serde_json::to_value(GeminiService::build_body("diff…", "You are Oracle")).unwrap();
+        let json =
+            serde_json::to_value(GeminiService::build_body("diff…", "You are Oracle", None, false))
+                .unwrap();
         assert_eq!(json["systemInstruction"]["parts"][0]["text"], "You are Oracle");
         let contents = json["contents"].as_array().unwrap();
         assert_eq!(contents.len(), 1);
@@ -329,8 +381,20 @@ mod tests {
 
     #[test]
     fn empty_system_prompt_omits_field() {
-        let json = serde_json::to_value(GeminiService::build_body("hi", "")).unwrap();
+        let json = serde_json::to_value(GeminiService::build_body("hi", "", None, false)).unwrap();
         assert!(json.get("systemInstruction").is_none());
+        assert!(json.get("generationConfig").is_none());
+    }
+
+    #[test]
+    fn generate_json_sets_response_mime_type_and_generate_omits_it() {
+        let plain =
+            serde_json::to_value(GeminiService::build_body("diff…", "sys", None, false)).unwrap();
+        assert!(plain.get("generationConfig").is_none());
+
+        let json_req =
+            serde_json::to_value(GeminiService::build_body("diff…", "sys", None, true)).unwrap();
+        assert_eq!(json_req["generationConfig"]["responseMimeType"], "application/json");
     }
 
     #[test]

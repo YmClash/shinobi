@@ -212,13 +212,31 @@ async fn main() -> anyhow::Result<()> {
         })
     };
 
-    // Oracle: Ollama LLM Service (Phase 9 — optionnel) = LLM local de l'Oracle.
+    // Oracle: Ollama LLM Service (Phase 9 — optionnel) = LLM local de l'Oracle + Swarm.
+    let effective_ollama_num_ctx =
+        infrastructure::llm::ollama_service::clamp_ollama_num_ctx(config.ollama_num_ctx);
+    if effective_ollama_num_ctx != config.ollama_num_ctx {
+        warn!(
+            raw = config.ollama_num_ctx,
+            clamped = effective_ollama_num_ctx,
+            "⚠️ OLLAMA_NUM_CTX={} hors bornes [{}, {}] — borné à {}",
+            config.ollama_num_ctx,
+            infrastructure::llm::ollama_service::MIN_OLLAMA_NUM_CTX,
+            infrastructure::llm::ollama_service::MAX_OLLAMA_NUM_CTX,
+            effective_ollama_num_ctx,
+        );
+    }
     let oracle_local_llm: Option<Arc<dyn domain::ports::llm_service::LlmService>> =
-        match OllamaService::new(&config.ollama_url, &config.ollama_model) {
+        match OllamaService::with_num_ctx(
+            &config.ollama_url,
+            &config.ollama_model,
+            effective_ollama_num_ctx,
+        ) {
             Ok(service) => {
                 info!(
                     url = %config.ollama_url,
                     model = %config.ollama_model,
+                    num_ctx = effective_ollama_num_ctx,
                     "✅ OllamaService initialisé (LLM local)"
                 );
                 Some(Arc::new(service))
@@ -365,11 +383,18 @@ async fn main() -> anyhow::Result<()> {
     // chaque tâche est ensuite routée indépendamment par le Hub d'Agents.
     let sensei_local_llm: Option<Arc<dyn domain::ports::llm_service::LlmService>> =
         if config.sensei_enabled {
-            match OllamaService::new(&config.sensei_ollama_url, &config.sensei_ollama_model) {
+            // Phase D7-fix : même `num_ctx` (4096) en streaming et non-streaming sur
+            // Ollama #2 (Sensei + Kage Bunshin) → évite tout rechargement de modèle.
+            match OllamaService::with_num_ctx(
+                &config.sensei_ollama_url,
+                &config.sensei_ollama_model,
+                infrastructure::llm::ollama_service::SENSEI_OLLAMA_NUM_CTX,
+            ) {
                 Ok(sensei_llm) => {
                     info!(
                         url = %config.sensei_ollama_url,
                         model = %config.sensei_ollama_model,
+                        num_ctx = infrastructure::llm::ollama_service::SENSEI_OLLAMA_NUM_CTX,
                         "🥷 Sensei LLM local — Initialisé (Ollama #2)"
                     );
                     Some(Arc::new(sensei_llm))

@@ -474,6 +474,8 @@ async fn privacy_external_denied_falls_back_to_local() {
     assert!(matches!(result, ReviewOutcome::Reviewed { .. }));
     assert_eq!(gemini.calls(), 0, "le code ne doit jamais atteindre le LLM externe");
     assert_eq!(ollama.calls(), 1);
+    // Phase D7-fix : Oracle commits attend du Markdown libre (jamais `generate_json`).
+    assert_eq!(ollama.json_calls(), 0);
     assert_eq!(reviews.saved.lock().await[0].model, "granite3-dense:2b");
 }
 

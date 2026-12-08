@@ -168,7 +168,7 @@ impl KageBunshinUseCase {
 
         let system = build_system_prompt();
 
-        let llm_response = llm.generate(&prompt, &system).await?;
+        let llm_response = llm.generate_json(&prompt, &system).await?;
         let llm_model = llm.model_name().to_string();
         let llm_duration_ms = llm_response.duration_ms as i32;
 
@@ -865,11 +865,16 @@ mod privacy_tests {
     struct FakeLlm {
         provider: &'static str,
         calls: AtomicUsize,
+        json_calls: AtomicUsize,
     }
 
     impl FakeLlm {
         fn arc(provider: &'static str) -> Arc<FakeLlm> {
-            Arc::new(FakeLlm { provider, calls: AtomicUsize::new(0) })
+            Arc::new(FakeLlm {
+                provider,
+                calls: AtomicUsize::new(0),
+                json_calls: AtomicUsize::new(0),
+            })
         }
     }
 
@@ -878,6 +883,10 @@ mod privacy_tests {
         async fn generate(&self, _: &str, _: &str) -> Result<LlmResponse, DomainError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(LlmResponse { content: "not json".into(), model: "m".into(), duration_ms: 1 })
+        }
+        async fn generate_json(&self, p: &str, s: &str) -> Result<LlmResponse, DomainError> {
+            self.json_calls.fetch_add(1, Ordering::SeqCst);
+            self.generate(p, s).await
         }
         async fn generate_stream(
             &self,
@@ -931,5 +940,38 @@ mod privacy_tests {
         assert!(matches!(result, HealResult::Skipped));
         // Le code ne doit JAMAIS avoir été envoyé au LLM externe.
         assert_eq!(external.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn attempt_heal_uses_generate_json() {
+        let local = FakeLlm::arc("ollama");
+        let uc = KageBunshinUseCase::new(
+            as_dyn(&local),
+            None,
+            Arc::new(InMemoryPipelineRepo::default()),
+            Arc::new(ScriptedRunner::default()),
+            Duration::from_secs(1),
+            0.5,
+        );
+
+        let result = uc
+            .attempt_heal(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                "Futon_Check",
+                "img",
+                &["cargo check".to_string()],
+                "error: boom",
+                Uuid::new_v4(),
+                "abc",
+                Path::new("."),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // FakeLlm renvoie "not json" → Failed propre, mais via `generate_json`.
+        assert!(matches!(result, HealResult::Failed { .. }));
+        assert_eq!(local.json_calls.load(Ordering::SeqCst), 1);
     }
 }

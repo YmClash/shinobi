@@ -61,6 +61,10 @@ pub struct Config {
     /// Modèle Ollama à utiliser (Oracle). Défaut: "granite3.1-dense:2b".
     pub ollama_model: String,
 
+    /// Fenêtre de contexte (`num_ctx`) pour Ollama #1 (Oracle + Swarm, Phase D7-fix).
+    /// Défaut : `8192` (aligné sur le budget local 24 ko ; borné à `[1024, 131_072]`).
+    pub ollama_num_ctx: u32,
+
     /// Activer/désactiver le consumer Oracle. Défaut: true.
     pub oracle_consumer_enabled: bool,
 
@@ -288,6 +292,12 @@ impl Config {
             embedding_dimensions: env_parse("EMBEDDING_DIMENSIONS", 256),
             ollama_url: env_or("OLLAMA_URL", "http://localhost:11435"),
             ollama_model: env_or("OLLAMA_MODEL", "granite3-dense:2b"),
+            // Phase D7-fix — parse défensif (absent/vide/invalide → défaut 8192).
+            ollama_num_ctx: parse_u32_with_default(
+                env_opt("OLLAMA_NUM_CTX").as_deref(),
+                "OLLAMA_NUM_CTX",
+                infrastructure::llm::ollama_service::DEFAULT_OLLAMA_NUM_CTX,
+            ),
             oracle_consumer_enabled: env_bool("ORACLE_CONSUMER_ENABLED", true),
             oracle_consumer_group: env_or("ORACLE_CONSUMER_GROUP", "shinobi-oracle-reviewer"),
             // ── Phase 15 — Sensei ────────────────────────
@@ -451,7 +461,12 @@ impl Config {
         };
         eprintln!("│ Kafka           : {} (max.poll.interval: {})", self.kafka_brokers, kafka_poll);
         eprintln!("│ IPFS            : {}", self.ipfs_api_url);
-        eprintln!("│ Ollama (Oracle) : {} ({})", self.ollama_url, self.ollama_model);
+        eprintln!(
+            "│ Ollama (Oracle) : {} ({}, num_ctx={})",
+            self.ollama_url,
+            self.ollama_model,
+            infrastructure::llm::ollama_service::clamp_ollama_num_ctx(self.ollama_num_ctx),
+        );
         eprintln!("│ Ollama (Sensei) : {} ({})", self.sensei_ollama_url, self.sensei_ollama_model);
         eprintln!("│ JWT secret      : {}...", &self.jwt_secret[..8.min(self.jwt_secret.len())]);
         eprintln!("│ Federation      : {} ({})", self.federation_domain, if self.federation_enabled { "enabled" } else { "disabled" });
@@ -545,6 +560,20 @@ fn parse_opt_u64(raw: Option<&str>, key: &str) -> Option<u64> {
         Err(_) => {
             eprintln!("⚠️  {key} invalide ({s:?}) — calcul automatique utilisé");
             None
+        }
+    }
+}
+
+/// Parse un `u32` optionnel avec défaut (absent/vide → défaut, invalide → warning + défaut).
+fn parse_u32_with_default(raw: Option<&str>, key: &str, default: u32) -> u32 {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default;
+    };
+    match s.parse::<u32>() {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("⚠️  {key} invalide ({s:?}) — défaut {default} utilisé");
+            default
         }
     }
 }
@@ -649,6 +678,16 @@ mod tests {
         assert_eq!(parse_opt_u64(Some(" 900000 "), "KAFKA_MAX_POLL_INTERVAL_MS"), Some(900_000));
         assert_eq!(parse_opt_u64(Some("auto"), "KAFKA_MAX_POLL_INTERVAL_MS"), None);
         assert_eq!(parse_opt_u64(Some("-10"), "KAFKA_MAX_POLL_INTERVAL_MS"), None);
+    }
+
+    #[test]
+    fn test_parse_u32_with_default_handles_empty_valid_and_invalid() {
+        assert_eq!(parse_u32_with_default(None, "OLLAMA_NUM_CTX", 8192), 8192);
+        assert_eq!(parse_u32_with_default(Some("  "), "OLLAMA_NUM_CTX", 8192), 8192);
+        assert_eq!(parse_u32_with_default(Some("4096"), "OLLAMA_NUM_CTX", 8192), 4096);
+        assert_eq!(parse_u32_with_default(Some(" 8192 "), "OLLAMA_NUM_CTX", 4096), 8192);
+        assert_eq!(parse_u32_with_default(Some("8k"), "OLLAMA_NUM_CTX", 8192), 8192);
+        assert_eq!(parse_u32_with_default(Some("-1"), "OLLAMA_NUM_CTX", 8192), 8192);
     }
 }
 
