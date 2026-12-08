@@ -35,6 +35,11 @@ pub struct Config {
     /// Topic dédié, séparé du topic VCS pour éviter la boucle infinie.
     pub kafka_analysis_topic: String,
 
+    /// Surcharge globale optionnelle de `max.poll.interval.ms` (en ms, borné à
+    /// `[300_000, 86_400_000]`) pour Swarm, Jutsu et Kage Bunshin (Phase D7).
+    /// `None` (vide) = calcul automatique à partir des timeouts métier.
+    pub kafka_max_poll_interval_ms: Option<u64>,
+
     /// URL de l'API RPC IPFS / Kubo (Genjutsu). Défaut: "http://127.0.0.1:5001".
     pub ipfs_api_url: String,
 
@@ -173,7 +178,9 @@ pub struct Config {
     pub swarm_consumer_group: String,
     /// Nombre de workers du Swarm. Défaut: 1.
     pub swarm_worker_count: usize,
-    /// Délai max d'une délibération avant expiration par le watchdog. Défaut: 600.
+    /// Délai maximal de réponse par juge en secondes (Phase D7). Défaut: 240.
+    pub swarm_agent_timeout_secs: u64,
+    /// Délai max d'inactivité d'une délibération avant expiration par le watchdog. Défaut: 600.
     pub swarm_run_timeout_secs: u64,
 
     // ── Phase 42-pre — Hub d'Agents (Mercenary Switch) 🧠🔌 ─────────
@@ -270,6 +277,10 @@ impl Config {
             kafka_brokers: env_or("KAFKA_BROKERS", "localhost:9092"),
             kafka_topic: env_or("KAFKA_TOPIC", "shinobi.vcs.operations"),
             kafka_analysis_topic: env_or("KAFKA_ANALYSIS_TOPIC", "shinobi.tensai.analysis-complete"),
+            kafka_max_poll_interval_ms: parse_opt_u64(
+                env_opt("KAFKA_MAX_POLL_INTERVAL_MS").as_deref(),
+                "KAFKA_MAX_POLL_INTERVAL_MS",
+            ),
             ipfs_api_url: env_or("IPFS_API_URL", "http://127.0.0.1:5001"),
             kafka_consumer_group: env_or("KAFKA_CONSUMER_GROUP", "shinobi-tensai-analyzer"),
             tensai_consumer_enabled: env_bool("TENSAI_CONSUMER_ENABLED", true),
@@ -325,6 +336,12 @@ impl Config {
             swarm_topic: env_or("SWARM_TOPIC", "shinobi.jutsu.swarm"),
             swarm_consumer_group: env_or("SWARM_CONSUMER_GROUP", "shinobi-swarm"),
             swarm_worker_count: env_parse("SWARM_WORKER_COUNT", 1),
+            // Phase D7 — défaut partagé avec le use case (source unique).
+            swarm_agent_timeout_secs: env_parse(
+                "SWARM_AGENT_TIMEOUT_SECS",
+                application::use_cases::swarm_review::DEFAULT_AGENT_TIMEOUT.as_secs(),
+            )
+            .max(1),
             swarm_run_timeout_secs: env_parse("SWARM_RUN_TIMEOUT_SECS", 600),
             // ── Phase 42-pre — Hub d'Agents 🧠🔌 ────────────────────
             gemini_api_key: env_opt("GEMINI_API_KEY").map(Secret),
@@ -428,7 +445,11 @@ impl Config {
         eprintln!("│ Database        : {}...{}", &self.database_url[..self.database_url.find('@').unwrap_or(20).min(20)], &self.database_url[self.database_url.rfind('/').unwrap_or(0)..]);
         eprintln!("│ Redis           : {}", self.redis_url);
         eprintln!("│ VCS root        : {}", self.vcs_workspace_root);
-        eprintln!("│ Kafka           : {}", self.kafka_brokers);
+        let kafka_poll = match self.kafka_max_poll_interval_ms {
+            Some(ms) => format!("{}ms (override)", domain::entities::poll_interval::clamp_poll_interval_ms(ms)),
+            None => "auto".to_string(),
+        };
+        eprintln!("│ Kafka           : {} (max.poll.interval: {})", self.kafka_brokers, kafka_poll);
         eprintln!("│ IPFS            : {}", self.ipfs_api_url);
         eprintln!("│ Ollama (Oracle) : {} ({})", self.ollama_url, self.ollama_model);
         eprintln!("│ Ollama (Sensei) : {} ({})", self.sensei_ollama_url, self.sensei_ollama_model);
@@ -455,7 +476,13 @@ impl Config {
             self.llm_route_sannin, self.llm_route_ronin,
             if self.llm_fallback_enabled { "on" } else { "off" }, self.llm_external_timeout_secs,
         );
-        eprintln!("│ Swarm           : {} ({}w, timeout:{}s)", if self.swarm_enabled { "enabled" } else { "disabled" }, self.swarm_worker_count, self.swarm_run_timeout_secs);
+        eprintln!(
+            "│ Swarm           : {} ({}w, agent:{}s, run_timeout:{}s)",
+            if self.swarm_enabled { "enabled" } else { "disabled" },
+            self.swarm_worker_count,
+            self.swarm_agent_timeout_secs,
+            self.swarm_run_timeout_secs,
+        );
         eprintln!("└───────────────────────────────────────────────────────────────────────────────");
     }
 }
@@ -504,6 +531,22 @@ fn env_opt(key: &str) -> Option<String> {
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
+}
+
+/// Parse un `u64` optionnel depuis une variable d'env (absent/vide → `None`,
+/// invalide → warning + `None` pour ne jamais bloquer le démarrage).
+fn parse_opt_u64(raw: Option<&str>, key: &str) -> Option<u64> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    match s.parse::<u64>() {
+        Ok(v) => Some(v),
+        Err(_) => {
+            eprintln!("⚠️  {key} invalide ({s:?}) — calcul automatique utilisé");
+            None
+        }
+    }
 }
 
 /// Lit et parse une variable d'environnement numérique avec valeur par défaut.
@@ -596,6 +639,16 @@ mod tests {
             sanitize_federation_domain("https://forge.shinobi.dev/"),
             "forge.shinobi.dev"
         );
+    }
+
+    #[test]
+    fn test_parse_opt_u64_handles_empty_valid_and_invalid() {
+        assert_eq!(parse_opt_u64(None, "KAFKA_MAX_POLL_INTERVAL_MS"), None);
+        assert_eq!(parse_opt_u64(Some("   "), "KAFKA_MAX_POLL_INTERVAL_MS"), None);
+        assert_eq!(parse_opt_u64(Some("1200000"), "KAFKA_MAX_POLL_INTERVAL_MS"), Some(1_200_000));
+        assert_eq!(parse_opt_u64(Some(" 900000 "), "KAFKA_MAX_POLL_INTERVAL_MS"), Some(900_000));
+        assert_eq!(parse_opt_u64(Some("auto"), "KAFKA_MAX_POLL_INTERVAL_MS"), None);
+        assert_eq!(parse_opt_u64(Some("-10"), "KAFKA_MAX_POLL_INTERVAL_MS"), None);
     }
 }
 

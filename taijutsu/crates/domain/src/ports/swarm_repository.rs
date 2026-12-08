@@ -46,6 +46,11 @@ pub trait SwarmRepository: Send + Sync {
     /// `queued → running`. Retourne `false` si le run n'était plus `queued`.
     async fn mark_running(&self, id: &Uuid) -> Result<bool, DomainError>;
 
+    /// Heartbeat (Phase D7) : rafraîchit `updated_at` d'un run `running` pour
+    /// prouver au watchdog que la délibération progresse (ex. 3 juges Ollama
+    /// sérialisés). Retourne `false` si le run n'est plus `running`.
+    async fn touch_running(&self, id: &Uuid) -> Result<bool, DomainError>;
+
     /// `running → completed` avec le verdict du Reduce.
     async fn complete(
         &self,

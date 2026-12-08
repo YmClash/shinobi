@@ -384,8 +384,14 @@ impl SwarmReviewUseCase {
             consensus = cfg.consensus.as_str(),
             "🐝⚖️ Le Tribunal est convoqué"
         );
+        if !self.swarm_repo.mark_running(&run.id).await? {
+            warn!(
+                run_id = %run.id,
+                "⏰🐝 Swarm — transition queued→running refusée (run déjà expiré/traité)"
+            );
+            return Ok(SwarmOutcome::Duplicate { mr_id: mr.id, run_id: run.id });
+        }
         self.report(mr, &commit_sha, "pending", "🐝 Le Tribunal délibère…").await;
-        self.swarm_repo.mark_running(&run.id).await?;
 
         // 4. Délibération — toute erreur inattendue finalise le run en échec.
         match self.deliberate(mr, &run, &cfg, &commit_sha).await {
@@ -393,8 +399,14 @@ impl SwarmReviewUseCase {
             Err(e) => {
                 let error = format!("Erreur du Tribunal : {e}");
                 warn!(run_id = %run.id, %error, "🐝 Swarm — échec");
-                self.swarm_repo.fail(&run.id, &error, &[]).await?;
-                self.report(mr, &commit_sha, "error", "⚠️ Le Tribunal n'a pas pu délibérer").await;
+                if self.swarm_repo.fail(&run.id, &error, &[]).await? {
+                    self.report(mr, &commit_sha, "error", "⚠️ Le Tribunal n'a pas pu délibérer").await;
+                } else {
+                    warn!(
+                        run_id = %run.id,
+                        "⏰🐝 Swarm — échec non publié : run déjà finalisé (watchdog ?)"
+                    );
+                }
                 Ok(SwarmOutcome::Failed { mr_id: mr.id, run_id: run.id, error })
             }
         }
@@ -428,8 +440,9 @@ impl SwarmReviewUseCase {
             }
         }
         if chosen.is_empty() {
-            self.swarm_repo.skip(&run.id, SWARM_PRIVACY_SKIP_REASON, &results).await?;
-            self.report(mr, commit_sha, "error", "🔒 Tribunal ignoré : aucun juge autorisé").await;
+            if self.swarm_repo.skip(&run.id, SWARM_PRIVACY_SKIP_REASON, &results).await? {
+                self.report(mr, commit_sha, "error", "🔒 Tribunal ignoré : aucun juge autorisé").await;
+            }
             return Ok(SwarmOutcome::Skipped {
                 mr_id: mr.id,
                 run_id: run.id,
@@ -451,8 +464,9 @@ impl SwarmReviewUseCase {
             .await?;
         if diffs.is_empty() {
             let reason = "Aucun changement à juger".to_string();
-            self.swarm_repo.skip(&run.id, &reason, &results).await?;
-            self.report(mr, commit_sha, "success", "🐝 Aucun changement à juger").await;
+            if self.swarm_repo.skip(&run.id, &reason, &results).await? {
+                self.report(mr, commit_sha, "success", "🐝 Aucun changement à juger").await;
+            }
             return Ok(SwarmOutcome::Skipped { mr_id: mr.id, run_id: run.id, reason });
         }
         let sources = self.read_sources(mr, commit_sha, &diffs).await;
@@ -484,6 +498,20 @@ impl SwarmReviewUseCase {
                 }
                 Err(e) => warn!(run_id = %run.id, error = %e, "🐝 Swarm — tâche de juge interrompue"),
             }
+            // Phase D7 — Heartbeat : rafraîchit `updated_at` à la fin de chaque juge
+            // pour prouver au watchdog que la délibération progresse (Ollama sérialisé).
+            match self.swarm_repo.touch_running(&run.id).await {
+                Ok(true) => {}
+                Ok(false) => warn!(
+                    run_id = %run.id,
+                    "⏰🐝 Swarm — heartbeat ignoré : le run n'est plus `running` (expiré par le watchdog ?)"
+                ),
+                Err(e) => warn!(
+                    run_id = %run.id,
+                    error = %e,
+                    "⚠️🐝 Swarm — heartbeat `touch_running` échoué (non fatal)"
+                ),
+            }
         }
         results.sort_by_key(|r| r.agent);
 
@@ -491,12 +519,38 @@ impl SwarmReviewUseCase {
         let outcome = compute_consensus(cfg.consensus, &results);
         let Some(verdict) = outcome.verdict else {
             let error = "Aucun juge n'a pu délibérer".to_string();
-            self.swarm_repo.fail(&run.id, &error, &results).await?;
-            self.report(mr, commit_sha, outcome.commit_state.as_str(), &outcome.description).await;
+            if self.swarm_repo.fail(&run.id, &error, &results).await? {
+                self.report(mr, commit_sha, outcome.commit_state.as_str(), &outcome.description).await;
+            } else {
+                warn!(
+                    run_id = %run.id,
+                    "⏰🐝 Swarm — CAS `fail` refusé (run déjà expiré/finalisé), statut commit ignoré"
+                );
+            }
             return Ok(SwarmOutcome::Failed { mr_id: mr.id, run_id: run.id, error });
         };
 
-        // e. Une review signée par juge ayant répondu.
+        // e. Finalisation CAS AVANT toute publication (Phase D7) :
+        // si le watchdog a expiré le run pendant la délibération, `complete()`
+        // retourne `false` (`WHERE status = 'running'`) → on n'écrit aucune
+        // `MrReview` / `MrEvent` et on n'écrase pas le statut commit `error`.
+        let won = self
+            .swarm_repo
+            .complete(&run.id, Some(verdict), outcome.combined_score, &results)
+            .await?;
+        if !won {
+            let error = "Délibération expirée avant finalisation (watchdog)".to_string();
+            warn!(
+                run_id = %run.id,
+                mr_id = %mr.id,
+                verdict = verdict.as_str(),
+                "⏰🐝 Swarm — CAS `complete` refusé (run déjà expiré/finalisé), reviews et statut commit ignorés"
+            );
+            return Ok(SwarmOutcome::Failed { mr_id: mr.id, run_id: run.id, error });
+        }
+
+        // f. Une review signée par juge ayant répondu (non fatal après CAS acquis :
+        // le statut commit final doit toujours être publié).
         let run_id_str = run.id.to_string();
         let advisory = cfg.consensus == ConsensusRule::Advisory;
         for r in results.iter().filter(|r| r.status == AgentStatus::Responded) {
@@ -513,7 +567,15 @@ impl SwarmReviewUseCase {
             let mr_verdict = review_verdict(agent_verdict, advisory);
             let bot = r.agent.actor_id();
             let review = MrReview::new(mr.id, bot, mr_verdict, Some(body)).with_swarm_run(run.id);
-            self.mr_repo.save_review(&review).await?;
+            if let Err(e) = self.mr_repo.save_review(&review).await {
+                warn!(
+                    run_id = %run.id,
+                    agent = r.agent.as_str(),
+                    error = %e,
+                    "🐝 Swarm — review non enregistrée"
+                );
+                continue;
+            }
             let event = MrEvent::new(
                 mr.id,
                 bot,
@@ -531,10 +593,7 @@ impl SwarmReviewUseCase {
             }
         }
 
-        // f. Verdict final.
-        self.swarm_repo
-            .complete(&run.id, Some(verdict), outcome.combined_score, &results)
-            .await?;
+        // g. Commit status final.
         self.report(mr, commit_sha, outcome.commit_state.as_str(), &outcome.description).await;
         info!(
             run_id = %run.id,

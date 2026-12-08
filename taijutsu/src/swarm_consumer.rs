@@ -36,6 +36,10 @@ use application::use_cases::finalize_pipeline::CommitStatusReporter;
 use application::use_cases::swarm_review::{
     expire_stale_swarm_runs, SwarmOutcome, SwarmReviewUseCase,
 };
+use domain::entities::poll_interval::{
+    channel_buffer_size, clamp_poll_interval_ms, effective_worker_count,
+    DEFAULT_SESSION_TIMEOUT_MS,
+};
 use domain::entities::swarm::SwarmRequest;
 use domain::ports::swarm_repository::SwarmRepository;
 
@@ -54,8 +58,10 @@ impl SwarmConsumer {
         brokers: &str,
         topic: &str,
         group: &str,
+        max_poll_interval_ms: u64,
         cancel_token: CancellationToken,
     ) -> Result<Self, domain::errors::DomainError> {
+        let max_poll_interval_ms = clamp_poll_interval_ms(max_poll_interval_ms);
         let consumer: StreamConsumer = ClientConfig::new()
             .set("bootstrap.servers", brokers)
             .set("group.id", group)
@@ -63,8 +69,10 @@ impl SwarmConsumer {
             // demandes. Les replays sont neutralisés par le claim CAS.
             .set("auto.offset.reset", "earliest")
             .set("enable.auto.commit", "false")
-            // 3 juges × 240 s max : laisser le temps au worker sans rebalance.
-            .set("max.poll.interval.ms", "900000")
+            // Phase D7 — session timeout uniforme + max.poll.interval dynamique
+            // (couvre la sérialisation Ollama et le sizing SWARM_WORKER_COUNT).
+            .set("session.timeout.ms", DEFAULT_SESSION_TIMEOUT_MS.to_string())
+            .set("max.poll.interval.ms", max_poll_interval_ms.to_string())
             .create()
             .map_err(|e| {
                 domain::errors::DomainError::Internal(format!(
@@ -80,6 +88,7 @@ impl SwarmConsumer {
             brokers = %brokers,
             topic = %topic,
             group = %group,
+            max_poll_interval_ms,
             "🐝 SwarmConsumer initialisé (file dédiée)"
         );
 
@@ -88,10 +97,12 @@ impl SwarmConsumer {
 
     /// Lance la boucle de consommation avec un pool de workers.
     pub async fn run(self, swarm_uc: Arc<SwarmReviewUseCase>, worker_count: usize) {
-        let (tx, rx) = tokio::sync::mpsc::channel::<SwarmRequest>(16);
+        let workers = effective_worker_count(worker_count);
+        let buffer_size = channel_buffer_size(16, workers);
+        let (tx, rx) = tokio::sync::mpsc::channel::<SwarmRequest>(buffer_size);
         let rx = Arc::new(tokio::sync::Mutex::new(rx));
 
-        for worker_id in 0..worker_count.max(1) {
+        for worker_id in 0..workers {
             let rx = rx.clone();
             let swarm_uc = swarm_uc.clone();
             tokio::spawn(async move {
@@ -109,7 +120,7 @@ impl SwarmConsumer {
             });
         }
 
-        info!(workers = worker_count.max(1), "🐝 Swarm Worker Pool démarré");
+        info!(workers, buffer_size, "🐝 Swarm Worker Pool démarré");
 
         use futures::StreamExt;
         let mut stream = self.consumer.stream();

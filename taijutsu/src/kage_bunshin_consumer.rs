@@ -59,6 +59,10 @@ use domain::ports::event_publisher::EventPublisher;
 use domain::entities::pipeline::PipelineStageStatus;
 // Phase D1 — CI du commit shadow + anti-boucle.
 use domain::entities::pipeline::{Pipeline, PipelineStatus, TriggerEvent};
+use domain::entities::poll_interval::{
+    channel_buffer_size, clamp_poll_interval_ms, effective_worker_count,
+    DEFAULT_SESSION_TIMEOUT_MS,
+};
 
 /// Message reçu depuis Kafka pour déclencher un Kage Bunshin.
 #[derive(Debug, Clone)]
@@ -92,8 +96,10 @@ impl KageBunshinConsumer {
         brokers: &str,
         topic: &str,
         group: &str,
+        max_poll_interval_ms: u64,
         cancel_token: CancellationToken,
     ) -> Result<Self, domain::errors::DomainError> {
+        let max_poll_interval_ms = clamp_poll_interval_ms(max_poll_interval_ms);
         let consumer: StreamConsumer = ClientConfig::new()
             .set("bootstrap.servers", brokers)
             .set("group.id", group)
@@ -103,6 +109,9 @@ impl KageBunshinConsumer {
             // claim atomique dans `process_request`.
             .set("auto.offset.reset", "earliest")
             .set("enable.auto.commit", "false")
+            // Phase D7 — éviter PollExceeded (300 s par défaut) sur les heals longs.
+            .set("session.timeout.ms", DEFAULT_SESSION_TIMEOUT_MS.to_string())
+            .set("max.poll.interval.ms", max_poll_interval_ms.to_string())
             .create()
             .map_err(|e| {
                 domain::errors::DomainError::Internal(format!(
@@ -122,6 +131,7 @@ impl KageBunshinConsumer {
             brokers = %brokers,
             topic = %topic,
             group = %group,
+            max_poll_interval_ms,
             "🥷 KageBunshinConsumer initialisé (file dédiée)"
         );
 
@@ -163,11 +173,13 @@ impl KageBunshinConsumer {
         workspace_root: PathBuf,
         worker_count: usize,
     ) {
-        let (tx, rx) = tokio::sync::mpsc::channel::<KageBunshinRequest>(8);
+        let workers = effective_worker_count(worker_count);
+        let buffer_size = channel_buffer_size(8, workers);
+        let (tx, rx) = tokio::sync::mpsc::channel::<KageBunshinRequest>(buffer_size);
         let rx = Arc::new(tokio::sync::Mutex::new(rx));
 
         // Spawner les workers
-        for worker_id in 0..worker_count {
+        for worker_id in 0..workers {
             let rx = rx.clone();
             let kage_bunshin_uc = kage_bunshin_uc.clone();
             let finalizer = finalizer.clone();
@@ -216,7 +228,7 @@ impl KageBunshinConsumer {
             });
         }
 
-        info!(workers = worker_count, "🥷 KageBunshin Worker Pool démarré");
+        info!(workers, buffer_size, "🥷 KageBunshin Worker Pool démarré");
 
         // Boucle de consommation Kafka
         use futures::StreamExt;

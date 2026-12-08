@@ -129,6 +129,17 @@ impl SwarmRepository for PostgresSwarmRepo {
         Ok(res.rows_affected() == 1)
     }
 
+    async fn touch_running(&self, id: &Uuid) -> Result<bool, DomainError> {
+        let res = sqlx::query(
+            "UPDATE swarm_runs SET updated_at = NOW() WHERE id = $1 AND status = 'running'",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| persist_err("touch_running", e))?;
+        Ok(res.rows_affected() == 1)
+    }
+
     async fn complete(
         &self,
         id: &Uuid,

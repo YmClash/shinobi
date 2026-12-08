@@ -237,6 +237,8 @@ impl VcsEngine for MockVcs {
 #[derive(Default)]
 struct MemSwarmRepo {
     runs: Mutex<HashMap<(Uuid, String), SwarmRun>>,
+    touches: Mutex<Vec<Uuid>>,
+    fail_touch: Mutex<bool>,
 }
 
 impl MemSwarmRepo {
@@ -244,6 +246,10 @@ impl MemSwarmRepo {
         let runs = self.runs.lock().unwrap();
         assert_eq!(runs.len(), 1, "un seul run attendu");
         runs.values().next().unwrap().clone()
+    }
+
+    fn touch_count(&self, id: &Uuid) -> usize {
+        self.touches.lock().unwrap().iter().filter(|t| *t == id).count()
     }
 
     fn update(&self, id: &Uuid, from: &[SwarmRunStatus], f: impl FnOnce(&mut SwarmRun)) -> bool {
@@ -279,6 +285,16 @@ impl SwarmRepository for MemSwarmRepo {
     }
     async fn mark_running(&self, id: &Uuid) -> Result<bool, DomainError> {
         Ok(self.update(id, &[SwarmRunStatus::Queued], |r| r.status = SwarmRunStatus::Running))
+    }
+    async fn touch_running(&self, id: &Uuid) -> Result<bool, DomainError> {
+        if *self.fail_touch.lock().unwrap() {
+            return Err(DomainError::Persistence("touch_running simulé en erreur".into()));
+        }
+        let ok = self.update(id, &[SwarmRunStatus::Running], |r| r.updated_at = Utc::now());
+        if ok {
+            self.touches.lock().unwrap().push(*id);
+        }
+        Ok(ok)
     }
     async fn complete(&self, id: &Uuid, verdict: Option<FinalVerdict>, score: Option<i16>, results: &[AgentResult]) -> Result<bool, DomainError> {
         Ok(self.update(id, &[SwarmRunStatus::Running], |r| {
@@ -901,4 +917,267 @@ async fn d6_d1_mr_opened_and_after_stages_deduplicate_in_both_modes() {
     assert!(matches!(h_after.uc.execute(&after).await.unwrap()[0], SwarmOutcome::Duplicate { .. }));
     assert_eq!(h_after.calls(), 3);
     assert_eq!(h_after.mr_repo.reviews.lock().unwrap().len(), 3);
+}
+
+// ── Phase D7 — Heartbeat `touch_running`, ordre CAS & timeout juge ────
+
+/// Mock LLM qui déclenche le watchdog pendant la délibération, puis renvoie
+/// une réponse normale (simule la course worker vs watchdog).
+struct WatchdogRacingLlm {
+    response: String,
+    swarm: Arc<MemSwarmRepo>,
+    reporter: Arc<RecordingReporter>,
+    fired: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl LlmService for WatchdogRacingLlm {
+    async fn generate(
+        &self,
+        _prompt: &str,
+        _system_prompt: &str,
+    ) -> Result<domain::ports::llm_service::LlmResponse, DomainError> {
+        if !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let _ = super::expire_stale_swarm_runs(
+                self.swarm.as_ref(),
+                self.reporter.as_ref(),
+                std::time::Duration::from_secs(1),
+            )
+            .await;
+        }
+        Ok(domain::ports::llm_service::LlmResponse {
+            content: self.response.clone(),
+            model: "judge-model".into(),
+            duration_ms: 10,
+        })
+    }
+
+    async fn generate_stream(
+        &self,
+        _prompt: &str,
+        _system_prompt: &str,
+    ) -> Result<tokio::sync::mpsc::Receiver<domain::ports::llm_service::LlmStreamChunk>, DomainError>
+    {
+        unimplemented!()
+    }
+
+    fn model_name(&self) -> &str {
+        "judge-model"
+    }
+
+    fn provider(&self) -> &str {
+        "ollama"
+    }
+}
+
+/// Mock LLM lent pour tester `with_agent_timeout`.
+struct SlowLlm(std::time::Duration);
+
+#[async_trait]
+impl LlmService for SlowLlm {
+    async fn generate(
+        &self,
+        _prompt: &str,
+        _system_prompt: &str,
+    ) -> Result<domain::ports::llm_service::LlmResponse, DomainError> {
+        tokio::time::sleep(self.0).await;
+        Ok(domain::ports::llm_service::LlmResponse {
+            content: APPROVE.into(),
+            model: "slow-model".into(),
+            duration_ms: self.0.as_millis() as u64,
+        })
+    }
+
+    async fn generate_stream(
+        &self,
+        _prompt: &str,
+        _system_prompt: &str,
+    ) -> Result<tokio::sync::mpsc::Receiver<domain::ports::llm_service::LlmStreamChunk>, DomainError>
+    {
+        unimplemented!()
+    }
+
+    fn model_name(&self) -> &str {
+        "slow-model"
+    }
+
+    fn provider(&self) -> &str {
+        "gemini"
+    }
+}
+
+#[tokio::test]
+async fn d7_deliberate_emits_heartbeat_after_each_judge() {
+    // 2 juges répondent, 1 échoue (JSON invalide) → 3 heartbeats émis malgré l'échec isolé.
+    let h = local([APPROVE, "invalide", APPROVE], YAML_STRICT);
+    let out = h.uc.execute(&mr_request(&h, SwarmTrigger::MrOpened)).await.unwrap();
+    assert!(matches!(out[0], SwarmOutcome::Judged { .. }));
+
+    let run = h.swarm.only();
+    assert_eq!(h.swarm.touch_count(&run.id), 3);
+}
+
+#[tokio::test]
+async fn d7_heartbeat_error_is_non_fatal() {
+    let h = local([APPROVE, APPROVE, APPROVE], YAML_STRICT);
+    *h.swarm.fail_touch.lock().unwrap() = true;
+
+    let out = h.uc.execute(&mr_request(&h, SwarmTrigger::MrOpened)).await.unwrap();
+    assert!(matches!(&out[0], SwarmOutcome::Judged { verdict, .. } if verdict == "approved"));
+    assert_eq!(h.swarm.only().status, SwarmRunStatus::Completed);
+    assert_eq!(h.mr_repo.reviews.lock().unwrap().len(), 3);
+    assert_eq!(h.reporter.states(), vec!["pending", "success"]);
+}
+
+#[tokio::test]
+async fn d7_cas_lost_to_watchdog_skips_reviews_events_and_final_status() {
+    let repo_id = Uuid::new_v4();
+    let mut repo = Repository::new(Uuid::new_v4(), "kunai-calc", "Kunai Calc");
+    repo.id = repo_id;
+    let mr = MergeRequest::new(repo_id, Uuid::new_v4(), 21, "Race watchdog".into(), None, "feat/div".into(), "main".into());
+    let mr_repo = Arc::new(MockMrRepo {
+        mr: mr.clone(),
+        reviews: Mutex::new(vec![]),
+        events: Mutex::new(vec![]),
+        purged: Mutex::new(vec![]),
+    });
+
+    let mut blobs = HashMap::new();
+    blobs.insert(("main".to_string(), "jutsu.yml".to_string()), YAML_STRICT.as_bytes().to_vec());
+    blobs.insert((HEAD.to_string(), "src/calc.rs".to_string()), b"pub fn div(a: i32, b: i32) -> i32 { a / b }\n".to_vec());
+    let vcs = Arc::new(MockVcs::simple(HEAD, blobs, vec![calc_diff()]));
+
+    let swarm = Arc::new(MemSwarmRepo::default());
+    let reporter = Arc::new(RecordingReporter::default());
+    let racing_llm: Arc<dyn LlmService> = Arc::new(WatchdogRacingLlm {
+        response: APPROVE.into(),
+        swarm: swarm.clone(),
+        reporter: reporter.clone(),
+        fired: std::sync::atomic::AtomicBool::new(false),
+    });
+    let judges = SwarmAgent::ALL
+        .iter()
+        .map(|agent| SwarmJudge { agent: *agent, llm: racing_llm.clone() })
+        .collect();
+
+    let uc = SwarmReviewUseCase::new(
+        mr_repo.clone(),
+        Arc::new(MockRepoRepo::single(repo)),
+        vcs,
+        swarm.clone(),
+        reporter.clone(),
+        judges,
+        None,
+    );
+
+    let req = SwarmRequest::for_mr(mr.repository_id, mr.id, SwarmTrigger::MrOpened);
+    let out = uc.execute(&req).await.unwrap();
+
+    // Le watchdog a expiré le run pendant la délibération → complete() == false :
+    // aucune review, aucun event, et le statut commit `error` du watchdog est préservé.
+    assert!(matches!(&out[0], SwarmOutcome::Failed { error, .. } if error.contains("watchdog")));
+    assert_eq!(swarm.only().status, SwarmRunStatus::Failed);
+    assert!(mr_repo.reviews.lock().unwrap().is_empty(), "aucune review ne doit être écrite après expiration");
+    assert!(mr_repo.events.lock().unwrap().is_empty(), "aucun event ne doit être écrit après expiration");
+    assert_eq!(reporter.states(), vec!["pending", "error"]);
+}
+
+#[tokio::test]
+async fn d7_cas_lost_when_all_judges_fail_skips_duplicate_error_status() {
+    let repo_id = Uuid::new_v4();
+    let mut repo = Repository::new(Uuid::new_v4(), "kunai-calc", "Kunai Calc");
+    repo.id = repo_id;
+    let mr = MergeRequest::new(repo_id, Uuid::new_v4(), 22, "Race fail".into(), None, "feat/div".into(), "main".into());
+    let mr_repo = Arc::new(MockMrRepo {
+        mr: mr.clone(),
+        reviews: Mutex::new(vec![]),
+        events: Mutex::new(vec![]),
+        purged: Mutex::new(vec![]),
+    });
+
+    let mut blobs = HashMap::new();
+    blobs.insert(("main".to_string(), "jutsu.yml".to_string()), YAML_STRICT.as_bytes().to_vec());
+    blobs.insert((HEAD.to_string(), "src/calc.rs".to_string()), b"pub fn div(a: i32, b: i32) -> i32 { a / b }\n".to_vec());
+    let vcs = Arc::new(MockVcs::simple(HEAD, blobs, vec![calc_diff()]));
+
+    let swarm = Arc::new(MemSwarmRepo::default());
+    let reporter = Arc::new(RecordingReporter::default());
+    let racing_llm: Arc<dyn LlmService> = Arc::new(WatchdogRacingLlm {
+        response: "pas du json".into(),
+        swarm: swarm.clone(),
+        reporter: reporter.clone(),
+        fired: std::sync::atomic::AtomicBool::new(false),
+    });
+    let judges = SwarmAgent::ALL
+        .iter()
+        .map(|agent| SwarmJudge { agent: *agent, llm: racing_llm.clone() })
+        .collect();
+
+    let uc = SwarmReviewUseCase::new(
+        mr_repo.clone(),
+        Arc::new(MockRepoRepo::single(repo)),
+        vcs,
+        swarm.clone(),
+        reporter.clone(),
+        judges,
+        None,
+    );
+
+    let req = SwarmRequest::for_mr(mr.repository_id, mr.id, SwarmTrigger::MrOpened);
+    let out = uc.execute(&req).await.unwrap();
+
+    assert!(matches!(out[0], SwarmOutcome::Failed { .. }));
+    // Seulement `pending` + l'`error` du watchdog (pas de second `error` doublon).
+    assert_eq!(reporter.states(), vec!["pending", "error"]);
+}
+
+#[tokio::test]
+async fn d7_custom_agent_timeout_expires_slow_judge() {
+    let repo_id = Uuid::new_v4();
+    let mut repo = Repository::new(Uuid::new_v4(), "kunai-calc", "Kunai Calc");
+    repo.id = repo_id;
+    repo.allow_external_llm = true;
+    let mr = MergeRequest::new(repo_id, Uuid::new_v4(), 23, "Timeout juge".into(), None, "feat/div".into(), "main".into());
+    let mr_repo = Arc::new(MockMrRepo {
+        mr: mr.clone(),
+        reviews: Mutex::new(vec![]),
+        events: Mutex::new(vec![]),
+        purged: Mutex::new(vec![]),
+    });
+
+    let mut blobs = HashMap::new();
+    blobs.insert(("main".to_string(), "jutsu.yml".to_string()), YAML_STRICT.as_bytes().to_vec());
+    blobs.insert((HEAD.to_string(), "src/calc.rs".to_string()), b"pub fn div(a: i32, b: i32) -> i32 { a / b }\n".to_vec());
+    let vcs = Arc::new(MockVcs::simple(HEAD, blobs, vec![calc_diff()]));
+
+    let fast = SpyLlm::with_response("gemini", "fast-model", APPROVE);
+    let slow: Arc<dyn LlmService> = Arc::new(SlowLlm(std::time::Duration::from_millis(250)));
+    let judges = vec![
+        SwarmJudge { agent: SwarmAgent::Sannin, llm: as_dyn(&fast) },
+        SwarmJudge { agent: SwarmAgent::Oracle, llm: slow },
+        SwarmJudge { agent: SwarmAgent::Ronin, llm: as_dyn(&fast) },
+    ];
+
+    let swarm = Arc::new(MemSwarmRepo::default());
+    let reporter = Arc::new(RecordingReporter::default());
+    let uc = SwarmReviewUseCase::new(
+        mr_repo.clone(),
+        Arc::new(MockRepoRepo::single(repo)),
+        vcs,
+        swarm.clone(),
+        reporter.clone(),
+        judges,
+        None,
+    )
+    .with_agent_timeout(std::time::Duration::from_millis(40));
+
+    let req = SwarmRequest::for_mr(mr.repository_id, mr.id, SwarmTrigger::MrOpened);
+    let out = uc.execute(&req).await.unwrap();
+
+    assert!(matches!(&out[0], SwarmOutcome::Judged { verdict, .. } if verdict == "approved"));
+    let run = swarm.only();
+    let oracle = run.agent_results.iter().find(|r| r.agent == SwarmAgent::Oracle).unwrap();
+    assert_eq!(oracle.status, AgentStatus::Failed);
+    assert!(oracle.error.as_deref().unwrap_or("").contains("délai dépassé"));
+    assert_eq!(mr_repo.reviews.lock().unwrap().len(), 2);
 }

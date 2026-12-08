@@ -758,13 +758,66 @@ async fn main() -> anyhow::Result<()> {
             swarm_judges.clone(),
             oracle_local_llm.clone(),
         )
+        // Phase D7 — timeout par juge configurable (`SWARM_AGENT_TIMEOUT_SECS`).
+        .with_agent_timeout(std::time::Duration::from_secs(config.swarm_agent_timeout_secs))
         // Phase D6 — rattrapage `after_stages` si la CI est déjà verte à l'ouverture de la MR.
         .with_pipeline_repo(pipeline_repo.clone()),
     );
+    // Phase D7 — détection du goulot Ollama (route directe ou repli local Privacy Shield)
+    // et avertissements de configuration au démarrage.
+    let swarm_uses_direct_ollama = swarm_judges
+        .iter()
+        .any(|j| j.llm.provider() == application::use_cases::llm_privacy::LOCAL_PROVIDER);
+    let swarm_has_local_bottleneck = swarm_uses_direct_ollama || oracle_local_llm.is_some();
+    let swarm_workers = domain::entities::poll_interval::effective_worker_count(config.swarm_worker_count);
+
+    if let Some(raw_ms) = config.kafka_max_poll_interval_ms {
+        let clamped = domain::entities::poll_interval::clamp_poll_interval_ms(raw_ms);
+        if clamped != raw_ms {
+            warn!(
+                raw_ms,
+                clamped_ms = clamped,
+                "⚠️ KAFKA_MAX_POLL_INTERVAL_MS={}ms hors bornes librdkafka [{}, {}] — borné à {}ms",
+                raw_ms,
+                domain::entities::poll_interval::MIN_POLL_INTERVAL_MS,
+                domain::entities::poll_interval::MAX_POLL_INTERVAL_MS,
+                clamped,
+            );
+        }
+    }
+    if config.swarm_enabled && config.swarm_run_timeout_secs < config.swarm_agent_timeout_secs {
+        warn!(
+            swarm_run_timeout_secs = config.swarm_run_timeout_secs,
+            swarm_agent_timeout_secs = config.swarm_agent_timeout_secs,
+            "⚠️🐝 SWARM_RUN_TIMEOUT_SECS ({}s) < SWARM_AGENT_TIMEOUT_SECS ({}s) : le watchdog peut expirer \
+             un run avant qu'un seul juge n'atteigne son timeout (heartbeat émis après chaque juge).",
+            config.swarm_run_timeout_secs,
+            config.swarm_agent_timeout_secs,
+        );
+    }
+    if swarm_active && swarm_workers > 1 && swarm_has_local_bottleneck {
+        warn!(
+            workers = swarm_workers,
+            direct_ollama = swarm_uses_direct_ollama,
+            local_fallback = oracle_local_llm.is_some(),
+            "⚠️🐝 SWARM_WORKER_COUNT={} avec Ollama ({}) : les appels locaux sont sérialisés par Semaphore(1) — \
+             risque de contention et d'expiration watchdog sur SWARM_RUN_TIMEOUT_SECS ({}s). \
+             Gardez SWARM_WORKER_COUNT=1 en local ou augmentez SWARM_RUN_TIMEOUT_SECS.",
+            swarm_workers,
+            if swarm_uses_direct_ollama {
+                "juge routé Ollama"
+            } else {
+                "repli local / fallback Ollama"
+            },
+            config.swarm_run_timeout_secs,
+        );
+    }
     if swarm_active {
         info!(
             judges = swarm_judges.len(),
             topic = %config.swarm_topic,
+            agent_timeout_secs = config.swarm_agent_timeout_secs,
+            run_timeout_secs = config.swarm_run_timeout_secs,
             "🐝⚖️ Swarm initialisé (Phase 43 — Tribunal de Revue Multi-Agents)"
         );
     } else if config.swarm_enabled {
@@ -1162,15 +1215,21 @@ async fn main() -> anyhow::Result<()> {
     // ── Phase 40 : Jutsu Consumer (Kafka → Docker CI/CD) ───────────
     if config.jutsu_enabled {
         if let Some(run_pipeline_uc) = run_pipeline.clone() {
+            let jutsu_max_poll_ms = domain::entities::poll_interval::jutsu_max_poll_interval_ms(
+                config.jutsu_pipeline_timeout_secs,
+                config.kafka_max_poll_interval_ms,
+            );
+            let jutsu_workers =
+                domain::entities::poll_interval::effective_worker_count(config.jutsu_worker_count);
             match JutsuConsumer::new(
                 &config.kafka_brokers,
                 &config.jutsu_topic,
                 &config.jutsu_consumer_group,
+                jutsu_max_poll_ms,
                 cancel_token.clone(),
             ) {
                 Ok(consumer) => {
                     let workspace_root = std::path::PathBuf::from(&config.vcs_workspace_root);
-                    let worker_count = config.jutsu_worker_count;
                     let vcs_for_jutsu: Arc<dyn domain::ports::vcs_engine::VcsEngine> = vcs.clone();
 
                     tokio::spawn(consumer.run(
@@ -1181,11 +1240,14 @@ async fn main() -> anyhow::Result<()> {
                             as Arc<dyn domain::ports::repo_repository::RepoRepository>,
                         pipeline_repo.clone(), // Phase 42-pre-Fix : garde d'idempotence
                         workspace_root,
-                        worker_count,
+                        jutsu_workers,
                     ));
                     info!(
-                        "🥷 Jutsu Consumer démarré (Phase 40 — {} workers, topic: {})",
-                        config.jutsu_worker_count, config.jutsu_topic
+                        workers = jutsu_workers,
+                        max_poll_interval_ms = jutsu_max_poll_ms,
+                        topic = %config.jutsu_topic,
+                        "🥷 Jutsu Consumer démarré (Phase 40/D7 — {} workers, max.poll.interval.ms={}ms, topic: {})",
+                        jutsu_workers, jutsu_max_poll_ms, config.jutsu_topic
                     );
                 }
                 Err(e) => {
@@ -1210,11 +1272,19 @@ async fn main() -> anyhow::Result<()> {
                     config.kage_bunshin_confidence_threshold,
                 ),
             );
+            let kb_max_poll_ms = domain::entities::poll_interval::kage_bunshin_max_poll_interval_ms(
+                config.kage_bunshin_heal_timeout_secs,
+                config.kafka_max_poll_interval_ms,
+            );
+            let kb_workers = domain::entities::poll_interval::effective_worker_count(
+                config.kage_bunshin_worker_count,
+            );
 
             match kage_bunshin_consumer::KageBunshinConsumer::new(
                 &config.kafka_brokers,
                 &config.kage_bunshin_topic,
                 &config.kage_bunshin_consumer_group,
+                kb_max_poll_ms,
                 cancel_token.clone(),
             ) {
                 Ok(consumer) => {
@@ -1224,7 +1294,6 @@ async fn main() -> anyhow::Result<()> {
                         // Phase D1 — CI du commit shadow (MR auto-fix protégée par les Merge Guards).
                         .with_pipeline_publisher(event_publisher.clone());
                     let workspace_root = std::path::PathBuf::from(&config.vcs_workspace_root);
-                    let worker_count = config.kage_bunshin_worker_count;
                     let vcs_for_kb: Arc<dyn domain::ports::vcs_engine::VcsEngine> = vcs.clone();
 
                     tokio::spawn(consumer.run(
@@ -1238,11 +1307,14 @@ async fn main() -> anyhow::Result<()> {
                         actor_repo.clone(),
                         notification_repo.clone(), // Phase 42-pre-Fix — notif MR auto-fix
                         workspace_root,
-                        worker_count,
+                        kb_workers,
                     ));
                     info!(
-                        "🥷 Kage Bunshin Consumer démarré (Phase 41 — {} workers, topic: {})",
-                        config.kage_bunshin_worker_count, config.kage_bunshin_topic
+                        workers = kb_workers,
+                        max_poll_interval_ms = kb_max_poll_ms,
+                        topic = %config.kage_bunshin_topic,
+                        "🥷 Kage Bunshin Consumer démarré (Phase 41/D7 — {} workers, max.poll.interval.ms={}ms, topic: {})",
+                        kb_workers, kb_max_poll_ms, config.kage_bunshin_topic
                     );
                 }
                 Err(e) => {
@@ -1267,17 +1339,28 @@ async fn main() -> anyhow::Result<()> {
 
     // ── Phase 43 : Swarm Consumer + Watchdog (Kafka → Tribunal) 🐝 ───────
     if swarm_active {
+        let swarm_max_poll_ms = domain::entities::poll_interval::swarm_max_poll_interval_ms(
+            config.swarm_run_timeout_secs,
+            config.swarm_agent_timeout_secs,
+            swarm_workers,
+            swarm_has_local_bottleneck,
+            config.kafka_max_poll_interval_ms,
+        );
         match swarm_consumer::SwarmConsumer::new(
             &config.kafka_brokers,
             &config.swarm_topic,
             &config.swarm_consumer_group,
+            swarm_max_poll_ms,
             cancel_token.clone(),
         ) {
             Ok(consumer) => {
-                tokio::spawn(consumer.run(swarm_review.clone(), config.swarm_worker_count));
+                tokio::spawn(consumer.run(swarm_review.clone(), swarm_workers));
                 info!(
-                    "🐝 Swarm Consumer démarré (Phase 43 — {} workers, topic: {})",
-                    config.swarm_worker_count, config.swarm_topic
+                    workers = swarm_workers,
+                    max_poll_interval_ms = swarm_max_poll_ms,
+                    topic = %config.swarm_topic,
+                    "🐝 Swarm Consumer démarré (Phase 43/D7 — {} workers, max.poll.interval.ms={}ms, topic: {})",
+                    swarm_workers, swarm_max_poll_ms, config.swarm_topic
                 );
             }
             Err(e) => warn!("⚠️ Swarm Consumer non disponible: {e}"),

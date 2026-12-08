@@ -39,6 +39,10 @@ use uuid::Uuid;
 use application::use_cases::parse_jutsu_config::ParseJutsuConfigUseCase;
 use application::use_cases::run_pipeline::RunPipelineUseCase;
 use domain::entities::pipeline::{PipelineStatus, TriggerEvent};
+use domain::entities::poll_interval::{
+    channel_buffer_size, clamp_poll_interval_ms, effective_worker_count,
+    DEFAULT_SESSION_TIMEOUT_MS,
+};
 use domain::errors::DomainError;
 use domain::ports::pipeline_repository::PipelineRepository;
 use domain::ports::repo_repository::RepoRepository;
@@ -73,13 +77,16 @@ impl JutsuConsumer {
     /// - `brokers` : liste de brokers Kafka
     /// - `topic` : topic à écouter (ex: "shinobi.jutsu.pipeline")
     /// - `group` : consumer group (ex: "shinobi-jutsu-runner")
+    /// - `max_poll_interval_ms` : budget Kafka avant rebalance (Phase D7)
     /// - `cancel_token` : token de shutdown gracieux
     pub fn new(
         brokers: &str,
         topic: &str,
         group: &str,
+        max_poll_interval_ms: u64,
         cancel_token: CancellationToken,
     ) -> Result<Self, domain::errors::DomainError> {
+        let max_poll_interval_ms = clamp_poll_interval_ms(max_poll_interval_ms);
         let consumer: StreamConsumer = ClientConfig::new()
             .set("bootstrap.servers", brokers)
             .set("group.id", group)
@@ -87,6 +94,9 @@ impl JutsuConsumer {
             // les replays sont neutralisés par la garde d'idempotence.
             .set("auto.offset.reset", "earliest")
             .set("enable.auto.commit", "false")
+            // Phase D7 — éviter PollExceeded (300 s par défaut) sur les pipelines longs.
+            .set("session.timeout.ms", DEFAULT_SESSION_TIMEOUT_MS.to_string())
+            .set("max.poll.interval.ms", max_poll_interval_ms.to_string())
             .create()
             .map_err(|e| {
                 domain::errors::DomainError::Internal(format!(
@@ -102,6 +112,7 @@ impl JutsuConsumer {
             brokers = %brokers,
             topic = %topic,
             group = %group,
+            max_poll_interval_ms,
             "🥷 JutsuConsumer initialisé"
         );
 
@@ -126,11 +137,13 @@ impl JutsuConsumer {
         workspace_root: PathBuf,
         worker_count: usize,
     ) {
-        let (tx, rx) = mpsc::channel::<PipelineRequest>(16);
+        let workers = effective_worker_count(worker_count);
+        let buffer_size = channel_buffer_size(16, workers);
+        let (tx, rx) = mpsc::channel::<PipelineRequest>(buffer_size);
         let rx = Arc::new(tokio::sync::Mutex::new(rx));
 
         // Spawner les workers
-        for worker_id in 0..worker_count {
+        for worker_id in 0..workers {
             let rx = rx.clone();
             let run_pipeline = run_pipeline.clone();
             let parse_config = parse_config.clone();
@@ -169,7 +182,7 @@ impl JutsuConsumer {
             });
         }
 
-        info!(workers = worker_count, "🥷 Jutsu Worker Pool démarré");
+        info!(workers, buffer_size, "🥷 Jutsu Worker Pool démarré");
 
         // Boucle de consommation Kafka
         use futures::StreamExt;
