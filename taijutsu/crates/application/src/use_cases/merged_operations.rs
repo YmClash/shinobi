@@ -207,7 +207,14 @@ mod tests {
     #[async_trait]
     impl OperationRepository for MemOps {
         async fn save(&self, op: &Operation) -> Result<(), DomainError> {
-            self.ops.lock().unwrap().push(op.clone());
+            let mut ops = self.ops.lock().unwrap();
+            if ops
+                .iter()
+                .any(|o| o.repository_id == op.repository_id && o.content_id == op.content_id)
+            {
+                return Err(DomainError::Duplicate("duplicate (repo, content_id)".into()));
+            }
+            ops.push(op.clone());
             Ok(())
         }
         async fn find_by_id(&self, id: &Uuid) -> Result<Option<Operation>, DomainError> {
@@ -269,5 +276,35 @@ mod tests {
         let ops = MemOps::default();
         assert_eq!(record_merged_operations(&vcs, &ops, repo, Uuid::new_v4(), "c").await, 0);
         assert!(ops.ops.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cross_repo_same_sha_is_persisted_for_parent_even_if_present_in_fork() {
+        let parent = Uuid::new_v4();
+        let fork = Uuid::new_v4();
+        let vcs = GraphVcs {
+            commits: Some(HashMap::from([
+                ("e8d0fb1b".to_string(), meta("feat: cross-repo", &["4dede356"])),
+                ("4dede356".to_string(), meta("base", &[])),
+            ])),
+        };
+        let ops = MemOps::seeded(parent, "4dede356");
+        // Le fork possède déjà le commit `e8d0fb1b` dans `operations`.
+        ops.save(&Operation::new(
+            Uuid::new_v4(),
+            fork,
+            ContentId::new("e8d0fb1b".to_string()),
+            None,
+            "feat: cross-repo",
+            vec![],
+        ))
+        .await
+        .unwrap();
+
+        let n = record_merged_operations(&vcs, &ops, parent, Uuid::new_v4(), "e8d0fb1b").await;
+        assert_eq!(n, 1);
+        let parent_op = ops.find_by_content_id(&parent, "e8d0fb1b").await.unwrap();
+        assert!(parent_op.is_some());
+        assert_eq!(parent_op.unwrap().description, "feat: cross-repo");
     }
 }

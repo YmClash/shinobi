@@ -181,12 +181,23 @@ impl MergeMrUseCase {
 
         // La ref source effective : pour les MR cross-repo, c'est la ref du remote
         let effective_source_ref = if let Some(src_id) = source_repo_id {
+            // Phase D6-fix2 : s'assurer que les deux workspaces sont chargés en
+            // mémoire avant `fetch_fork_refs` (évite une 500 après redémarrage).
+            if let Ok(Some(parent_repo)) = self.repo_repo.find_by_id(&mr.repository_id).await {
+                self.vcs.init_workspace(&parent_repo.owner_id, &parent_repo.id).await?;
+            }
+            if let Ok(Some(fork_repo)) = self.repo_repo.find_by_id(&src_id).await {
+                self.vcs.init_workspace(&fork_repo.owner_id, &fork_repo.id).await?;
+            }
             // Phase 37E — Fetch des objets Git du fork dans le parent
             self.vcs.fetch_fork_refs(&mr.repository_id, &src_id).await?;
 
             // La branche source est accessible via le remote temporaire
             format!("fork-{}/{}", src_id, mr.source_branch)
         } else {
+            if let Ok(Some(parent_repo)) = self.repo_repo.find_by_id(&mr.repository_id).await {
+                self.vcs.init_workspace(&parent_repo.owner_id, &parent_repo.id).await?;
+            }
             mr.source_branch.clone()
         };
 

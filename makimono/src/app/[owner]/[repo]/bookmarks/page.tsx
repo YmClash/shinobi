@@ -4,7 +4,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { notFound } from "next/navigation";
-import { listRefs, type RefItem } from "@/lib/explorer-api";
+import { buildTreeUrl, listRefs, type RefItem } from "@/lib/explorer-api";
 import { getRepository } from "@/lib/api";
 import type { Metadata } from "next";
 import Link from "next/link";
@@ -126,7 +126,7 @@ interface BookmarkRowProps {
 }
 
 function BookmarkRow({ refItem, isDefault, owner, repo, kind }: BookmarkRowProps) {
-  const browseHref = `/${owner}/${repo}/tree/${encodeURIComponent(refItem.name)}`;
+  const browseHref = buildTreeUrl(owner, repo, refItem.name);
   const shortHash = refItem.target.slice(0, 10);
   const isBranch = kind === "branch";
 

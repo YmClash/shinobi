@@ -6,6 +6,7 @@
 
 import { getBaseUrl, buildRepoPrefix } from "./api";
 import { authHeaders } from "./auth";
+import { encodePathSegments } from "./explorer-api";
 
 /** Phase D1 — Mode de la protection CI (miroir de `CiGuardMode`). */
 export type CiGuardMode = "off" | "green_if_present" | "green_required";
@@ -81,7 +82,7 @@ export async function detectJutsuConfig(
     if (branches.length === 0) return "empty";
     if (!branches.some((b) => b.name === defaultBranch)) return "empty";
 
-    const treeRes = await fetch(`${prefix}/tree/${encodeURIComponent(defaultBranch)}`, {
+    const treeRes = await fetch(`${prefix}/tree/${encodePathSegments(defaultBranch)}`, {
       headers: authHeaders(),
       cache: "no-store",
     });

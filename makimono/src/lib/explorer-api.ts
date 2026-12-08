@@ -14,6 +14,11 @@ export interface TreeEntryItem {
   size: number | null;
 }
 
+export interface HeadCommitMeta {
+  sha: string;
+  description: string;
+}
+
 /** Response discriminante de l'API /tree/{revision} */
 export type ExplorerResponse =
   | {
@@ -22,6 +27,8 @@ export type ExplorerResponse =
       path: string;
       entries: TreeEntryItem[];
       count: number;
+      /** Phase D6-fix2 : métadonnées du commit pointé par `revision` (VCS). */
+      head_commit?: HeadCommitMeta | null;
     }
   | {
       kind: "file";
@@ -75,10 +82,10 @@ export async function exploreTree(
 ): Promise<ExplorerResponse> {
   const prefix = buildRepoPrefix(owner, repo);
   const pathParam = path ? `?path=${encodeURIComponent(path)}` : "";
-  const url = `${getBaseUrl()}${prefix}/tree/${encodeURIComponent(revision)}${pathParam}`;
+  const url = `${getBaseUrl()}${prefix}/tree/${encodePathSegments(revision)}${pathParam}`;
 
   const res = await fetch(url, {
-    next: { revalidate: 60, tags: [`tree:${owner}:${repo}:${revision}`] },
+    cache: "no-store",
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "Unknown error");
@@ -97,7 +104,7 @@ export async function listRefs(
   const prefix = buildRepoPrefix(owner, repo);
   const url = `${getBaseUrl()}${prefix}/refs`;
   const res = await fetch(url, {
-    next: { revalidate: 120, tags: [`refs:${owner}:${repo}`] },
+    cache: "no-store",
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "Unknown error");
@@ -109,11 +116,20 @@ export async function listRefs(
 
 // ── Helpers ──────────────────────────────────────────────────
 
+/** Encode chaque segment séparé par `/` sans encoder les slashes eux-mêmes. */
+export function encodePathSegments(value: string): string {
+  return value
+    .split("/")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+}
+
 /**
  * Résout la revision (branche/tag) et le chemin fichier à partir
  * des segments bruts du catch-all `[...tree]`.
  *
- * Algorithme : teste les segments cumulés du plus long au plus court
+ * Algorithme : normalise les segments (décodage `%2F` éventuel d'URLs
+ * legacy) puis teste les segments cumulés du plus long au plus court
  * contre la liste des refs connues. Le premier match est la branche,
  * le reste est le chemin fichier.
  *
@@ -126,20 +142,33 @@ export function resolveRevisionAndPath(
   treeSegments: string[],
   knownRefs: string[]
 ): { revision: string; path: string } {
+  // Normaliser les segments (ex. URL contenant `%2F` comme `feat%2Fd6-test`)
+  const normalizedSegments = treeSegments.flatMap((seg) => {
+    let decoded = seg;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      // Conserver tel quel si séquence `%` invalide
+    }
+    return decoded.split("/").filter(Boolean);
+  });
+  const segments =
+    normalizedSegments.length > 0 ? normalizedSegments : treeSegments;
+
   // Tester du plus long au plus court pour matcher la ref la plus spécifique
-  for (let i = treeSegments.length; i >= 1; i--) {
-    const candidate = treeSegments.slice(0, i).join("/");
+  for (let i = segments.length; i >= 1; i--) {
+    const candidate = segments.slice(0, i).join("/");
     if (knownRefs.includes(candidate)) {
       return {
         revision: candidate,
-        path: treeSegments.slice(i).join("/"),
+        path: segments.slice(i).join("/"),
       };
     }
   }
   // Fallback : premier segment = revision (comportement original)
   return {
-    revision: treeSegments[0],
-    path: treeSegments.slice(1).join("/"),
+    revision: segments[0],
+    path: segments.slice(1).join("/"),
   };
 }
 
@@ -151,8 +180,8 @@ export function buildTreeUrl(
   revision: string,
   path: string = ""
 ): string {
-  const base = `/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/tree/${revision}`;
-  const pathSuffix = path ? `/${path}` : "";
+  const base = `/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/tree/${encodePathSegments(revision)}`;
+  const pathSuffix = path ? `/${encodePathSegments(path)}` : "";
   return base + pathSuffix;
 }
 

@@ -5,6 +5,7 @@
 
 import { redirect } from "next/navigation";
 import { getRepository } from "@/lib/api";
+import { buildTreeUrl } from "@/lib/explorer-api";
 import type { Metadata } from "next";
 
 interface PageProps {
@@ -32,5 +33,5 @@ export default async function RepoHomePage({ params }: PageProps) {
     // Pas de méta → on tente "main" directement
   }
 
-  redirect(`/${owner}/${repo}/tree/${defaultBranch}`);
+  redirect(buildTreeUrl(owner, repo, defaultBranch));
 }

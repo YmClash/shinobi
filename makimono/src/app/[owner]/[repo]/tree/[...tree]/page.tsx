@@ -22,7 +22,7 @@ import {
   FileCode,
   ExternalLink,
 } from "lucide-react";
-import { exploreTree, listRefs, buildBreadcrumbs, resolveRevisionAndPath } from "@/lib/explorer-api";
+import { exploreTree, listRefs, buildBreadcrumbs, buildTreeUrl, resolveRevisionAndPath } from "@/lib/explorer-api";
 import { getRepository, listOperations, getOperationReviews, buildRepoPrefix, getGitCloneUrl } from "@/lib/api";
 import BreadcrumbNav from "@/components/explorer/BreadcrumbNav";
 import BranchSelector from "@/components/explorer/BranchSelector";
@@ -113,12 +113,24 @@ export default async function ExplorerPage({ params }: PageProps) {
   ];
   const { revision, path: filePath } = resolveRevisionAndPath(tree, knownRefs);
 
+  // ── Résolution SHA de la révision affichée (Phase D6-fix2) ──
+  const matchedRef =
+    refsData.branches.find((b) => b.name === revision) ??
+    refsData.tags.find((t) => t.name === revision);
+  const revisionSha =
+    matchedRef?.target ??
+    (/^[0-9a-f]{40}$/i.test(revision) ? revision : null);
+  const repoPrefix = buildRepoPrefix(owner, repo);
+
   // ── Fetch parallèle ──────────────────────────────────────────
-  const [explorerData, repoData, opsData] =
+  const [explorerData, repoData, opsData, revOpsData] =
     await Promise.allSettled([
       exploreTree(owner, repo, revision, filePath),
       getRepository(owner, repo),
-      listOperations(buildRepoPrefix(owner, repo), 1), // dernier commit
+      listOperations(repoPrefix, 1), // total_count + dernière opération du dépôt
+      revisionSha
+        ? listOperations(repoPrefix, 1, revisionSha)
+        : Promise.resolve(null),
     ]);
 
   // ── Refs ─────────────────────────────────────────────────────
@@ -128,21 +140,27 @@ export default async function ExplorerPage({ params }: PageProps) {
   const repoMeta =
     repoData.status === "fulfilled" ? repoData.value : null;
 
-  // ── Dernier commit (opération) ────────────────────────────────
-  const lastOp =
+  // ── Opération correspondant à la tête de `revision` (fallback: dépôt) ──
+  const repoLastOp =
     opsData.status === "fulfilled" && opsData.value.operations.length > 0
       ? opsData.value.operations[0]
       : null;
+  const revOp =
+    revOpsData.status === "fulfilled" &&
+    revOpsData.value &&
+    revOpsData.value.operations.length > 0
+      ? revOpsData.value.operations[0]
+      : null;
 
-  // ── Oracle Score — fetch reviews du dernier commit (Phase 14) ──
+  // ── Oracle Score — reviews du commit de la révision affichée (Phase 14 / D6-fix2) ──
+  const opForReview = revOp ?? (revisionSha ? null : repoLastOp);
   let oracleScore: number | null = null;
   let latestReviewSummary: string | null = null;
   let latestReviewModel: string | null = null;
 
-  if (lastOp) {
+  if (opForReview) {
     try {
-      const prefix = buildRepoPrefix(owner, repo);
-      const reviewsData = await getOperationReviews(prefix, lastOp.id);
+      const reviewsData = await getOperationReviews(repoPrefix, opForReview.id);
       if (reviewsData.reviews.length > 0) {
         const bestReview = reviewsData.reviews[0];
         oracleScore = bestReview.score !== null
@@ -156,15 +174,47 @@ export default async function ExplorerPage({ params }: PageProps) {
     }
   }
 
-  const latestCommit = lastOp
+  // Phase D6-fix2 : afficher le commit réel de la branche consultée (jamais celui
+  // d'une autre branche). Si aucune `Operation` n'existe encore en BDD pour ce SHA
+  // (ex. branche héritée d'un fork), utiliser `head_commit` lu depuis le VCS.
+  const vcsHeadCommit =
+    explorerData.status === "fulfilled" && explorerData.value.kind === "directory"
+      ? explorerData.value.head_commit ?? null
+      : null;
+
+  const latestCommit = revOp
     ? {
-      hash: lastOp.content_id,
-      message: lastOp.description,
-      author: lastOp.author_id.slice(0, 8), // short UUID as author
-      date: formatDate(lastOp.created_at),
-      oracleScore,
-    }
-    : undefined;
+        hash: revOp.content_id,
+        message: revOp.description,
+        author: revOp.author_id.slice(0, 8),
+        date: formatDate(revOp.created_at),
+        oracleScore,
+      }
+    : vcsHeadCommit
+      ? {
+          hash: vcsHeadCommit.sha,
+          message: vcsHeadCommit.description || `Commit ${vcsHeadCommit.sha.slice(0, 8)}`,
+          author: owner,
+          date: "",
+          oracleScore: null,
+        }
+      : revisionSha
+        ? {
+            hash: revisionSha,
+            message: `Branche ${revision}`,
+            author: owner,
+            date: "",
+            oracleScore: null,
+          }
+        : repoLastOp
+          ? {
+              hash: repoLastOp.content_id,
+              message: repoLastOp.description,
+              author: repoLastOp.author_id.slice(0, 8),
+              date: formatDate(repoLastOp.created_at),
+              oracleScore,
+            }
+          : undefined;
 
   // ── Breadcrumb ────────────────────────────────────────────────
   const crumbs = buildBreadcrumbs(owner, repo, revision, filePath);
@@ -441,7 +491,7 @@ git push -u origin main`}</pre>
               <li className="ex-sidebar-item">
                 <FileCode size={15} className="ex-sidebar-icon-code" />
                 <Link
-                  href={`/${owner}/${repo}/tree/${revision}/README.md`}
+                  href={buildTreeUrl(owner, repo, revision, "README.md")}
                   className="ex-sidebar-link"
                 >
                   README

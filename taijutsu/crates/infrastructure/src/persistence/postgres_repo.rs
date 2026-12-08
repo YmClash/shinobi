@@ -92,7 +92,20 @@ impl OperationRepository for PostgresOperationRepository {
         .bind(operation.created_at)
         .execute(&self.pool)
         .await
-        .map_err(|e| DomainError::Persistence(e.to_string()))?;
+        .map_err(|e| {
+            // Phase D6-fix2 : remonter une violation UNIQUE (23505) en Duplicate
+            // pour que `record_merged_operations` et les courses concurrentes
+            // puissent l'ignorer proprement.
+            if let sqlx::Error::Database(ref db_err) = e {
+                if db_err.code().as_deref() == Some("23505") {
+                    return DomainError::Duplicate(format!(
+                        "Operation already exists for content_id {}",
+                        operation.content_id
+                    ));
+                }
+            }
+            DomainError::Persistence(e.to_string())
+        })?;
 
         Ok(())
     }

@@ -75,6 +75,8 @@ pub struct ListOperationsQuery {
     /// Identifiant du dépôt (Phase 10B — multi-tenant).
     /// Défaut: DEFAULT_REPO_ID pour la rétro-compatibilité MVP.
     pub repository_id: Option<Uuid>,
+    /// Phase D6-fix2 — Filtrer par SHA exact de commit (résolution tête de branche).
+    pub content_id: Option<String>,
 }
 
 /// Paramètres de query pour GET /api/v1/operations/:id/chunks.
@@ -344,9 +346,9 @@ pub fn create_router(state: SharedState) -> Router {
             "/api/v1/repos/{owner}/{repo}/operations/{id}/diff-content",
             get(federated_get_diff_content),
         )
-        // Explorateur de Code (lecture seule)
+        // Explorateur de Code (lecture seule — {*revision} accepte les branches avec `/`, ex. feat/d6-test)
         .route(
-            "/api/v1/repos/{owner}/{repo}/tree/{revision}",
+            "/api/v1/repos/{owner}/{repo}/tree/{*revision}",
             get(explorer_tree_handler),
         )
         .route(
@@ -1182,16 +1184,29 @@ async fn federated_list_operations(
 
     let repository = resolve_repo_with_access_check(&state, &path.owner, &path.repo, &auth).await?;
 
-    let filter = if let Some(author_id) = params.author_id {
-        ListFilter::ByAuthor { author_id }
+    let operations = if let Some(sha) = params
+        .content_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        state
+            .operation_repo
+            .find_by_content_id(&repository.id, sha)
+            .await?
+            .into_iter()
+            .collect()
     } else {
-        ListFilter::Recent {
-            repo_id: repository.id,
-            limit: params.limit.unwrap_or(50),
-        }
+        let filter = if let Some(author_id) = params.author_id {
+            ListFilter::ByAuthor { author_id }
+        } else {
+            ListFilter::Recent {
+                repo_id: repository.id,
+                limit: params.limit.unwrap_or(50),
+            }
+        };
+        state.list_operations.execute(filter).await?
     };
-
-    let operations = state.list_operations.execute(filter).await?;
 
     // Phase 17 : total_count absolu via COUNT(*) — indépendant du limit
     let total_count = state.operation_repo.count_by_repo(&repository.id).await.unwrap_or(operations.len() as i64);
@@ -1404,7 +1419,7 @@ fn encode_base64(input: &[u8]) -> String {
     result
 }
 
-/// Explorateur unifié — `GET /api/v1/repos/{owner}/{repo}/tree/{revision}?path=`
+/// Explorateur unifié — `GET /api/v1/repos/{owner}/{repo}/tree/{*revision}?path=`
 ///
 /// Retourne une réponse JSON discriminante :
 /// - `kind: "directory"` → liste des entrées (dossiers + fichiers)
@@ -1417,23 +1432,24 @@ async fn explorer_tree_handler(
     Query(params): Query<ExplorerPathQuery>,
     auth: MaybeAuth,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    let revision = path.revision.trim_start_matches('/');
     info!(
         owner = %path.owner,
         repo = %path.repo,
-        revision = %path.revision,
+        revision = %revision,
         query_path = %params.path,
         "Phase 6: explorer_tree"
     );
 
     // Phase 23 : check visibilité
-    let _repository = resolve_repo_with_access_check(&state, &path.owner, &path.repo, &auth).await?;
+    let repository = resolve_repo_with_access_check(&state, &path.owner, &path.repo, &auth).await?;
 
     let file_path = params.path.trim_matches('/').to_string();
 
     // 1. Tenter le listing de répertoire
     match state
         .get_tree
-        .execute(&path.owner, &path.repo, &path.revision, &file_path)
+        .execute(&path.owner, &path.repo, revision, &file_path)
         .await
     {
         Ok(result) => {
@@ -1450,19 +1466,30 @@ async fn explorer_tree_handler(
                 })
                 .collect();
 
+            // Phase D6-fix2 — Métadonnées du commit pointé par `revision` (lu depuis le VCS)
+            // pour que `/tree/<branche>` affiche le vrai commit de la branche même si aucune
+            // `Operation` n'existe encore en BDD pour ce SHA (ex. branche héritée d'un fork).
+            let head_commit = resolve_revision_head_commit(
+                state.vcs_engine.as_ref(),
+                &repository.id,
+                &result.revision,
+            )
+            .await;
+
             return Ok(Json(serde_json::json!({
                 "kind": "directory",
                 "revision": result.revision,
                 "path": result.path,
                 "entries": entries_json,
                 "count": entries_json.len(),
+                "head_commit": head_commit,
             })));
         }
         Err(DomainError::IsFile { .. }) => {
             // 2. C'est un fichier — lire le contenu
             let content = state
                 .get_blob
-                .execute(&path.owner, &path.repo, &path.revision, &file_path)
+                .execute(&path.owner, &path.repo, revision, &file_path)
                 .await?;
 
             let size = content.len() as u64;
@@ -1474,7 +1501,7 @@ async fn explorer_tree_handler(
 
             return Ok(Json(serde_json::json!({
                 "kind": "file",
-                "revision": path.revision,
+                "revision": revision,
                 "path": file_path,
                 "size": size,
                 "is_text": is_text,
@@ -1484,6 +1511,36 @@ async fn explorer_tree_handler(
         }
         Err(e) => return Err(AppError::from(e)),
     }
+}
+
+/// Phase D6-fix2 — Résout le SHA et la description du commit pointé par une
+/// révision (branche, tag ou SHA-1 40 hex) dans le store VCS (non-fatal).
+async fn resolve_revision_head_commit(
+    vcs: &dyn domain::ports::vcs_engine::VcsEngine,
+    repo_id: &Uuid,
+    revision: &str,
+) -> Option<serde_json::Value> {
+    let sha = if revision.len() == 40 && revision.chars().all(|c| c.is_ascii_hexdigit()) {
+        revision.to_string()
+    } else {
+        let refs = vcs.list_refs(repo_id).await.ok()?;
+        refs.into_iter()
+            .find(|r| r.name == revision)
+            .map(|r| r.target)?
+    };
+
+    let description = vcs
+        .commit_meta(repo_id, &sha)
+        .await
+        .ok()
+        .flatten()
+        .map(|m| m.description.trim().to_string())
+        .filter(|d| !d.is_empty());
+
+    Some(serde_json::json!({
+        "sha": sha,
+        "description": description.unwrap_or_default(),
+    }))
 }
 
 /// Références — `GET /api/v1/repos/{owner}/{repo}/refs`

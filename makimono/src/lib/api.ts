@@ -300,8 +300,18 @@ export async function getStatus(): Promise<SystemStatus> {
   return apiFetch<SystemStatus>("/api/v1/status");
 }
 
-export async function listOperations(repoPrefix: string, limit = 50): Promise<OperationsResponse> {
-  return apiFetch<OperationsResponse>(`${repoPrefix}/operations?limit=${limit}`);
+export async function listOperations(
+  repoPrefix: string,
+  limit = 50,
+  contentId?: string,
+): Promise<OperationsResponse> {
+  const query = new URLSearchParams({ limit: String(limit) });
+  if (contentId) {
+    query.set("content_id", contentId);
+  }
+  return apiFetch<OperationsResponse>(`${repoPrefix}/operations?${query.toString()}`, {
+    cache: "no-store",
+  });
 }
 
 export async function getOperation(repoPrefix: string, id: string): Promise<Operation> {
