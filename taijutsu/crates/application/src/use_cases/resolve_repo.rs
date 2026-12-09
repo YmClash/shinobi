@@ -254,6 +254,7 @@ mod tests {
             deleted_at: None,
             forked_from_id: None,
             allow_external_llm: false,
+            llm_routes: Default::default(),
             merge_guards: Default::default(),
             branch_protection: Default::default(), // Phase D2
         }

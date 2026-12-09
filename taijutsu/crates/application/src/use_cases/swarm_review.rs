@@ -35,12 +35,14 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use domain::entities::actor::SYSTEM_ACTOR_ID;
+use domain::entities::llm_routing::{LlmTask, RepoLlmRoutes};
 use domain::entities::merge_request::{MergeRequest, MrEvent, MrEventType, MrReview, MrVerdict};
 use domain::entities::swarm::{
     compute_consensus, AgentReport, AgentResult, AgentStatus, AgentVerdict, ConsensusRule,
     SwarmAgent, SwarmConfig, SwarmRequest, SwarmRun, SWARM_STATUS_CONTEXT,
 };
 use domain::errors::DomainError;
+use domain::ports::llm_router::LlmRouter;
 use domain::ports::llm_service::LlmService;
 use domain::ports::mr_repository::MrRepository;
 use domain::ports::pipeline_repository::PipelineRepository;
@@ -108,6 +110,9 @@ pub struct SwarmReviewUseCase {
     /// Phase D6 — lookup de pipelines réussis pour le rattrapage `after_stages`
     /// quand une MR est ouverte après que la CI de son commit est déjà verte.
     pipeline_repo: Option<Arc<dyn PipelineRepository>>,
+    /// Phase 42-pre V2 — routeur dynamique pour les surcharges `Repository::llm_routes`
+    /// (lues sur le dépôt **cible** de la MR).
+    llm_router: Option<Arc<dyn LlmRouter>>,
 }
 
 impl SwarmReviewUseCase {
@@ -131,6 +136,7 @@ impl SwarmReviewUseCase {
             agent_timeout: DEFAULT_AGENT_TIMEOUT,
             local_gate: Arc::new(Semaphore::new(1)),
             pipeline_repo: None,
+            llm_router: None,
         }
     }
 
@@ -144,6 +150,12 @@ impl SwarmReviewUseCase {
     /// `after_stages` à l'ouverture d'une MR (`MrOpened`).
     pub fn with_pipeline_repo(mut self, pipeline_repo: Arc<dyn PipelineRepository>) -> Self {
         self.pipeline_repo = Some(pipeline_repo);
+        self
+    }
+
+    /// Phase 42-pre V2 — Branche le routeur LLM dynamique (surcharges par dépôt cible).
+    pub fn with_llm_router(mut self, router: Arc<dyn LlmRouter>) -> Self {
+        self.llm_router = Some(router);
         self
     }
 
@@ -419,19 +431,26 @@ impl SwarmReviewUseCase {
         cfg: &SwarmConfig,
         commit_sha: &str,
     ) -> Result<SwarmOutcome, DomainError> {
-        // a. Privacy Shield par juge — AVANT toute lecture de code.
-        let allow_external = match self.repo_repo.find_by_id(&mr.repository_id).await {
-            Ok(Some(repo)) => repo.allow_external_llm,
-            _ => false, // Fail-Closed
+        // a. Routage par dépôt CIBLE (Phase 42-pre V2) + Privacy Shield par juge —
+        //    AVANT toute lecture de code. En cross-repo, `allow_external_llm` et
+        //    `llm_routes` sont toujours lus sur le dépôt cible (`mr.repository_id`).
+        let (allow_external, repo_routes) = match self.repo_repo.find_by_id(&mr.repository_id).await {
+            Ok(Some(repo)) => (repo.allow_external_llm, repo.llm_routes),
+            _ => (false, RepoLlmRoutes::default()), // Fail-Closed
         };
         let mut results: Vec<AgentResult> = Vec::new();
         let mut chosen: Vec<(SwarmAgent, Arc<dyn LlmService>, &'static str)> = Vec::new();
         for agent in &cfg.agents {
-            let Some(routed) = self.judges.get(agent) else {
+            let task = swarm_agent_task(*agent);
+            let candidate = match (repo_routes.for_task(task), self.llm_router.as_ref()) {
+                (Some(route), Some(router)) => router.resolve_for_task(task, Some(route)),
+                _ => self.judges.get(agent).cloned(),
+            };
+            let Some(routed) = candidate else {
                 results.push(AgentResult::skipped(*agent, "juge non configuré sur ce serveur"));
                 continue;
             };
-            match select_llm(agent.display_name(), routed, self.local_llm.as_ref(), allow_external) {
+            match select_llm(agent.display_name(), &routed, self.local_llm.as_ref(), allow_external) {
                 LlmChoice::Use { llm, mode } => chosen.push((*agent, llm, privacy_label(mode))),
                 LlmChoice::Denied => results.push(AgentResult::skipped(
                     *agent,
@@ -747,6 +766,14 @@ pub fn review_verdict(v: AgentVerdict, advisory: bool) -> MrVerdict {
         AgentVerdict::Approve => MrVerdict::Approve,
         AgentVerdict::RequestChanges => MrVerdict::ChangesRequested,
         AgentVerdict::Comment => MrVerdict::Comment,
+    }
+}
+
+fn swarm_agent_task(agent: SwarmAgent) -> LlmTask {
+    match agent {
+        SwarmAgent::Sannin => LlmTask::Sannin,
+        SwarmAgent::Oracle => LlmTask::Oracle,
+        SwarmAgent::Ronin => LlmTask::Ronin,
     }
 }
 

@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use uuid::Uuid;
 
+use domain::entities::llm_routing::LlmRoute;
 use domain::entities::operation::Operation;
 use domain::errors::DomainError;
 use domain::ports::chunk_repository::{ChunkRepository, SimilarChunk, StoredChunk};
@@ -18,9 +19,9 @@ use domain::ports::llm_service::LlmStreamChunk;
 use domain::ports::repository::OperationRepository;
 use domain::ports::review_repository::{OperationReview, ReviewRepository, ScorePoint};
 
-use super::{SenseiChatRequest, SenseiChatUseCase, SENSEI_PRIVACY_DENIED, SENSEI_SYSTEM_PROMPT};
-use crate::use_cases::llm_privacy::test_support::{as_dyn, SpyLlm};
+use super::{SENSEI_PRIVACY_DENIED, SENSEI_SYSTEM_PROMPT, SenseiChatRequest, SenseiChatUseCase};
 use crate::use_cases::llm_privacy::PrivacyMode;
+use crate::use_cases::llm_privacy::test_support::{MockLlmRouter, SpyLlm, as_dyn};
 use crate::use_cases::search_chunks::SearchChunksUseCase;
 
 // ── Mocks ─────────────────────────────────────────────────────────────
@@ -34,12 +35,27 @@ struct ScopedChunkRepo {
 
 #[async_trait]
 impl ChunkRepository for ScopedChunkRepo {
-    async fn save_chunks(&self, _: &Uuid, _: &[StoredChunk]) -> Result<usize, DomainError> { unimplemented!() }
-    async fn find_by_operation(&self, _: &Uuid) -> Result<Vec<StoredChunk>, DomainError> { unimplemented!() }
-    async fn find_by_file(&self, _: &Uuid, _: &str) -> Result<Vec<StoredChunk>, DomainError> { unimplemented!() }
-    async fn find_by_name(&self, _: &str) -> Result<Vec<StoredChunk>, DomainError> { unimplemented!() }
-    async fn count_by_operation(&self, _: &Uuid) -> Result<usize, DomainError> { unimplemented!() }
-    async fn search_similar(&self, _: &[f32], _: usize, _: f32) -> Result<Vec<SimilarChunk>, DomainError> {
+    async fn save_chunks(&self, _: &Uuid, _: &[StoredChunk]) -> Result<usize, DomainError> {
+        unimplemented!()
+    }
+    async fn find_by_operation(&self, _: &Uuid) -> Result<Vec<StoredChunk>, DomainError> {
+        unimplemented!()
+    }
+    async fn find_by_file(&self, _: &Uuid, _: &str) -> Result<Vec<StoredChunk>, DomainError> {
+        unimplemented!()
+    }
+    async fn find_by_name(&self, _: &str) -> Result<Vec<StoredChunk>, DomainError> {
+        unimplemented!()
+    }
+    async fn count_by_operation(&self, _: &Uuid) -> Result<usize, DomainError> {
+        unimplemented!()
+    }
+    async fn search_similar(
+        &self,
+        _: &[f32],
+        _: usize,
+        _: f32,
+    ) -> Result<Vec<SimilarChunk>, DomainError> {
         panic!("🚨 Fuite inter-dépôts : Sensei ne doit jamais utiliser la recherche globale");
     }
     async fn search_similar_in_repository(
@@ -64,7 +80,9 @@ impl ChunkRepository for ScopedChunkRepo {
             similarity: 0.9,
         }])
     }
-    async fn delete_by_operation(&self, _: &Uuid) -> Result<usize, DomainError> { unimplemented!() }
+    async fn delete_by_operation(&self, _: &Uuid) -> Result<usize, DomainError> {
+        unimplemented!()
+    }
 }
 
 struct FakeEmbedding;
@@ -91,9 +109,15 @@ struct ScopedReviewRepo {
 
 #[async_trait]
 impl ReviewRepository for ScopedReviewRepo {
-    async fn save_review(&self, _: &OperationReview) -> Result<(), DomainError> { unimplemented!() }
-    async fn find_by_operation(&self, _: &Uuid) -> Result<Vec<OperationReview>, DomainError> { unimplemented!() }
-    async fn delete_by_operation(&self, _: &Uuid) -> Result<u64, DomainError> { unimplemented!() }
+    async fn save_review(&self, _: &OperationReview) -> Result<(), DomainError> {
+        unimplemented!()
+    }
+    async fn find_by_operation(&self, _: &Uuid) -> Result<Vec<OperationReview>, DomainError> {
+        unimplemented!()
+    }
+    async fn delete_by_operation(&self, _: &Uuid) -> Result<u64, DomainError> {
+        unimplemented!()
+    }
     async fn find_recent_scores(&self, _: usize) -> Result<Vec<ScorePoint>, DomainError> {
         panic!("🚨 Fuite inter-dépôts : Sensei ne doit jamais lire les scores globaux");
     }
@@ -110,12 +134,28 @@ struct NoopOperationRepo;
 
 #[async_trait]
 impl OperationRepository for NoopOperationRepo {
-    async fn save(&self, _: &Operation) -> Result<(), DomainError> { Ok(()) }
-    async fn find_by_id(&self, _: &Uuid) -> Result<Option<Operation>, DomainError> { Ok(None) }
-    async fn find_by_content_id(&self, _: &Uuid, _: &str) -> Result<Option<Operation>, DomainError> { Ok(None) }
-    async fn list_recent(&self, _: &Uuid, _: usize) -> Result<Vec<Operation>, DomainError> { Ok(vec![]) }
-    async fn find_by_author(&self, _: &Uuid) -> Result<Vec<Operation>, DomainError> { Ok(vec![]) }
-    async fn count_by_repo(&self, _: &Uuid) -> Result<i64, DomainError> { Ok(0) }
+    async fn save(&self, _: &Operation) -> Result<(), DomainError> {
+        Ok(())
+    }
+    async fn find_by_id(&self, _: &Uuid) -> Result<Option<Operation>, DomainError> {
+        Ok(None)
+    }
+    async fn find_by_content_id(
+        &self,
+        _: &Uuid,
+        _: &str,
+    ) -> Result<Option<Operation>, DomainError> {
+        Ok(None)
+    }
+    async fn list_recent(&self, _: &Uuid, _: usize) -> Result<Vec<Operation>, DomainError> {
+        Ok(vec![])
+    }
+    async fn find_by_author(&self, _: &Uuid) -> Result<Vec<Operation>, DomainError> {
+        Ok(vec![])
+    }
+    async fn count_by_repo(&self, _: &Uuid) -> Result<i64, DomainError> {
+        Ok(0)
+    }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────
@@ -132,7 +172,10 @@ fn harness(
     latest_review: Option<OperationReview>,
 ) -> Harness {
     let chunks = Arc::new(ScopedChunkRepo::default());
-    let reviews = Arc::new(ScopedReviewRepo { latest: latest_review, ..Default::default() });
+    let reviews = Arc::new(ScopedReviewRepo {
+        latest: latest_review,
+        ..Default::default()
+    });
     let search = Arc::new(SearchChunksUseCase::new(
         chunks.clone(),
         Some(Arc::new(FakeEmbedding)),
@@ -144,7 +187,11 @@ fn harness(
         Arc::new(NoopOperationRepo),
         local.map(as_dyn),
     );
-    Harness { uc, chunks, reviews }
+    Harness {
+        uc,
+        chunks,
+        reviews,
+    }
 }
 
 fn request(repository_id: Uuid, allow_external_llm: bool) -> SenseiChatRequest {
@@ -158,6 +205,7 @@ fn request(repository_id: Uuid, allow_external_llm: bool) -> SenseiChatRequest {
         history: vec![],
         repository_id,
         allow_external_llm,
+        llm_route_override: None,
     }
 }
 
@@ -190,7 +238,10 @@ async fn denied_without_local_returns_forbidden_and_never_calls_llm() {
     let gemini = SpyLlm::arc("gemini", "gemini-flash");
     let h = harness(&gemini, None, None);
 
-    let err = h.uc.execute_stream(request(Uuid::new_v4(), false)).await.unwrap_err();
+    let err =
+        h.uc.execute_stream(request(Uuid::new_v4(), false))
+            .await
+            .unwrap_err();
 
     match err {
         DomainError::Forbidden(msg) => assert_eq!(msg, SENSEI_PRIVACY_DENIED),
@@ -208,10 +259,17 @@ async fn denied_with_local_falls_back_and_reports_privacy_mode() {
     let ollama = SpyLlm::arc("ollama", "smollm2:1.7b");
     let h = harness(&gemini, Some(&ollama), None);
 
-    let (ctx, rx) = h.uc.execute_stream(request(Uuid::new_v4(), false)).await.unwrap();
+    let (ctx, rx) =
+        h.uc.execute_stream(request(Uuid::new_v4(), false))
+            .await
+            .unwrap();
     assert!(drain(rx).await > 0);
 
-    assert_eq!(gemini.calls(), 0, "le code ne doit jamais atteindre le LLM externe");
+    assert_eq!(
+        gemini.calls(),
+        0,
+        "le code ne doit jamais atteindre le LLM externe"
+    );
     assert_eq!(ollama.calls(), 1);
     assert_eq!(ctx.privacy_mode, PrivacyMode::LocalFallback);
     assert_eq!(ctx.llm_provider, "ollama");
@@ -224,7 +282,10 @@ async fn external_allowed_uses_routed_llm() {
     let ollama = SpyLlm::arc("ollama", "smollm2:1.7b");
     let h = harness(&gemini, Some(&ollama), None);
 
-    let (ctx, rx) = h.uc.execute_stream(request(Uuid::new_v4(), true)).await.unwrap();
+    let (ctx, rx) =
+        h.uc.execute_stream(request(Uuid::new_v4(), true))
+            .await
+            .unwrap();
     drain(rx).await;
 
     assert_eq!(gemini.calls(), 1);
@@ -256,7 +317,10 @@ async fn missing_oracle_review_degrades_gracefully() {
     let routed = SpyLlm::arc("ollama", "smollm2:1.7b");
     let h = harness(&routed, None, None);
 
-    let (ctx, rx) = h.uc.execute_stream(request(Uuid::new_v4(), false)).await.unwrap();
+    let (ctx, rx) =
+        h.uc.execute_stream(request(Uuid::new_v4(), false))
+            .await
+            .unwrap();
     drain(rx).await;
 
     // Aucune review pour ce dépôt : pas de contexte Oracle, mais la réponse est servie.
@@ -267,7 +331,18 @@ async fn missing_oracle_review_degrades_gracefully() {
 
 #[test]
 fn prompt_omits_oracle_section_when_no_review() {
-    let prompt = super::build_sensei_prompt("naruto/kunai-calc", "Q ?", "src/lib.rs", None, Some("rust"), &[], None, None, &[], 12_000);
+    let prompt = super::build_sensei_prompt(
+        "naruto/kunai-calc",
+        "Q ?",
+        "src/lib.rs",
+        None,
+        Some("rust"),
+        &[],
+        None,
+        None,
+        &[],
+        12_000,
+    );
     assert!(!prompt.contains("Évaluation de l'Oracle"));
     assert!(prompt.contains("Question du développeur"));
 }
@@ -277,7 +352,16 @@ fn prompt_omits_oracle_section_when_no_review() {
 fn prompt_truncates_file_on_char_boundary() {
     let content = format!("{}🥷{}", "a".repeat(11_998), "b".repeat(100));
     let prompt = super::build_sensei_prompt(
-        "naruto/kunai-calc", "Q ?", "src/lib.rs", Some(&content), Some("rust"), &[], None, None, &[], 12_000,
+        "naruto/kunai-calc",
+        "Q ?",
+        "src/lib.rs",
+        Some(&content),
+        Some("rust"),
+        &[],
+        None,
+        None,
+        &[],
+        12_000,
     );
     assert!(prompt.contains("[tronqué"));
 }
@@ -299,7 +383,16 @@ fn prompt_truncates_rag_chunk_on_char_boundary() {
         similarity: 0.8,
     };
     let prompt = super::build_sensei_prompt(
-        "naruto/kunai-calc", "Q ?", "src/lib.rs", None, Some("rust"), &[similar], None, None, &[], 12_000,
+        "naruto/kunai-calc",
+        "Q ?",
+        "src/lib.rs",
+        None,
+        Some("rust"),
+        &[similar],
+        None,
+        None,
+        &[],
+        12_000,
     );
     assert!(prompt.contains(&format!("{}...", "a".repeat(499))));
 }
@@ -309,7 +402,16 @@ fn prompt_truncates_rag_chunk_on_char_boundary() {
 #[test]
 fn prompt_names_the_current_repository() {
     let prompt = super::build_sensei_prompt(
-        "naruto/kunai-calc", "Q ?", "README.md", None, Some("markdown"), &[], None, None, &[], 12_000,
+        "naruto/kunai-calc",
+        "Q ?",
+        "README.md",
+        None,
+        Some("markdown"),
+        &[],
+        None,
+        None,
+        &[],
+        12_000,
     );
     assert!(prompt.starts_with("## Dépôt analysé : `naruto/kunai-calc`"));
     assert!(prompt.contains("n'est PAS le projet étudié"));
@@ -322,4 +424,45 @@ fn system_prompt_distinguishes_platform_from_repository() {
     assert!(!SENSEI_SYSTEM_PROMPT.contains("mentor IA du projet SHINOBI"));
     assert!(SENSEI_SYSTEM_PROMPT.contains("Dépôt analysé"));
     assert!(SENSEI_SYSTEM_PROMPT.contains("LaTeX"));
+}
+
+// ── Phase 42-pre V2 — Surcharge de routage par dépôt ──────────────────
+
+#[tokio::test]
+async fn v2_repo_route_override_routes_to_selected_provider_and_respects_privacy_shield() {
+    let server_ollama = SpyLlm::arc("ollama", "smollm2:1.7b");
+    let gemini = SpyLlm::arc("gemini", "gemini-flash");
+    let router = MockLlmRouter::new(
+        [
+            (LlmRoute::Ollama, as_dyn(&server_ollama)),
+            (LlmRoute::Gemini, as_dyn(&gemini)),
+        ],
+        Some(as_dyn(&server_ollama)),
+    );
+
+    let mut h = harness(&server_ollama, Some(&server_ollama), None);
+    h.uc = h.uc.with_llm_router(router);
+
+    // 1. Surcharge `gemini` avec `allow_external_llm = false` → bloquée par Privacy Shield → repli local.
+    let mut blocked = request(Uuid::new_v4(), false);
+    blocked.llm_route_override = Some(LlmRoute::Gemini);
+    let (ctx, rx) = h.uc.execute_stream(blocked).await.unwrap();
+    drain(rx).await;
+    assert_eq!(
+        gemini.calls(),
+        0,
+        "le Privacy Shield doit primer sur llm_routes"
+    );
+    assert_eq!(server_ollama.calls(), 1);
+    assert_eq!(ctx.privacy_mode, PrivacyMode::LocalFallback);
+    assert_eq!(ctx.llm_provider, "ollama");
+
+    // 2. Surcharge `gemini` avec `allow_external_llm = true` → utilise Gemini.
+    let mut allowed = request(Uuid::new_v4(), true);
+    allowed.llm_route_override = Some(LlmRoute::Gemini);
+    let (ctx, rx) = h.uc.execute_stream(allowed).await.unwrap();
+    drain(rx).await;
+    assert_eq!(gemini.calls(), 1);
+    assert_eq!(ctx.privacy_mode, PrivacyMode::ExternalAllowed);
+    assert_eq!(ctx.llm_provider, "gemini");
 }

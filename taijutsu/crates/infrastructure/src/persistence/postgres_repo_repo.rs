@@ -9,8 +9,9 @@ use sqlx::{PgPool, Row};
 use tracing::instrument;
 use uuid::Uuid;
 
-use domain::entities::merge_guard::{CiGuardMode, MergeGuardRules};
 use domain::entities::branch_protection::BranchProtectionRules;
+use domain::entities::llm_routing::RepoLlmRoutes;
+use domain::entities::merge_guard::{CiGuardMode, MergeGuardRules};
 use domain::entities::repository::{Repository, Visibility};
 use domain::errors::DomainError;
 use domain::ports::repo_repository::RepoRepository;
@@ -76,6 +77,18 @@ fn row_to_repository(row: sqlx::postgres::PgRow) -> Result<Repository, DomainErr
         allow_external_llm: row
             .try_get::<bool, _>("allow_external_llm")
             .map_err(|e| DomainError::Persistence(e.to_string()))?,
+        // Phase 42-pre V2 — Lecture tolérante JSONB (clé legacy ignorée sans erreur).
+        llm_routes: row
+            .try_get::<serde_json::Value, _>("llm_routes")
+            .ok()
+            .and_then(|v| match serde_json::from_value::<RepoLlmRoutes>(v) {
+                Ok(routes) => Some(routes),
+                Err(e) => {
+                    tracing::warn!(error = %e, "⚠️ llm_routes JSONB illisible — défaut serveur utilisé");
+                    None
+                }
+            })
+            .unwrap_or_default(),
         // Phase 43-D — Merge Guards 🛡️
         merge_guards: MergeGuardRules {
             // Phase D1 — enum `ci_guard_mode` (migration 037). La contrainte
@@ -142,7 +155,7 @@ impl RepoRepository for PostgresRepoRepository {
     #[instrument(skip(self))]
     async fn find_by_id(&self, id: &Uuid) -> Result<Option<Repository>, DomainError> {
         let row = sqlx::query(
-            "SELECT id, owner_id, name, display_name, description, visibility::text, default_branch, created_at, mirror_source_url, mirror_synced_at, deleted_at, forked_from_id, allow_external_llm, ci_guard_mode, swarm_veto_blocks, protected_branches, protected_owner_can_push \
+            "SELECT id, owner_id, name, display_name, description, visibility::text, default_branch, created_at, mirror_source_url, mirror_synced_at, deleted_at, forked_from_id, allow_external_llm, llm_routes, ci_guard_mode, swarm_veto_blocks, protected_branches, protected_owner_can_push \
              FROM repositories WHERE id = $1 AND deleted_at IS NULL",
         )
         .bind(id)
@@ -163,7 +176,7 @@ impl RepoRepository for PostgresRepoRepository {
         name: &str,
     ) -> Result<Option<Repository>, DomainError> {
         let row = sqlx::query(
-            "SELECT id, owner_id, name, display_name, description, visibility::text, default_branch, created_at, mirror_source_url, mirror_synced_at, deleted_at, forked_from_id, allow_external_llm, ci_guard_mode, swarm_veto_blocks, protected_branches, protected_owner_can_push \
+            "SELECT id, owner_id, name, display_name, description, visibility::text, default_branch, created_at, mirror_source_url, mirror_synced_at, deleted_at, forked_from_id, allow_external_llm, llm_routes, ci_guard_mode, swarm_veto_blocks, protected_branches, protected_owner_can_push \
              FROM repositories WHERE owner_id = $1 AND name = $2 AND deleted_at IS NULL",
         )
         .bind(owner_id)
@@ -181,7 +194,7 @@ impl RepoRepository for PostgresRepoRepository {
     #[instrument(skip(self))]
     async fn list_by_owner(&self, owner_id: &Uuid) -> Result<Vec<Repository>, DomainError> {
         let rows = sqlx::query(
-            "SELECT id, owner_id, name, display_name, description, visibility::text, default_branch, created_at, mirror_source_url, mirror_synced_at, deleted_at, forked_from_id, allow_external_llm, ci_guard_mode, swarm_veto_blocks, protected_branches, protected_owner_can_push \
+            "SELECT id, owner_id, name, display_name, description, visibility::text, default_branch, created_at, mirror_source_url, mirror_synced_at, deleted_at, forked_from_id, allow_external_llm, llm_routes, ci_guard_mode, swarm_veto_blocks, protected_branches, protected_owner_can_push \
              FROM repositories WHERE owner_id = $1 AND deleted_at IS NULL ORDER BY created_at DESC",
         )
         .bind(owner_id)
@@ -195,7 +208,7 @@ impl RepoRepository for PostgresRepoRepository {
     #[instrument(skip(self))]
     async fn list_public(&self, limit: usize) -> Result<Vec<Repository>, DomainError> {
         let rows = sqlx::query(
-            "SELECT id, owner_id, name, display_name, description, visibility::text, default_branch, created_at, mirror_source_url, mirror_synced_at, deleted_at, forked_from_id, allow_external_llm, ci_guard_mode, swarm_veto_blocks, protected_branches, protected_owner_can_push \
+            "SELECT id, owner_id, name, display_name, description, visibility::text, default_branch, created_at, mirror_source_url, mirror_synced_at, deleted_at, forked_from_id, allow_external_llm, llm_routes, ci_guard_mode, swarm_veto_blocks, protected_branches, protected_owner_can_push \
              FROM repositories WHERE visibility = 'public' AND deleted_at IS NULL ORDER BY created_at DESC LIMIT $1",
         )
         .bind(limit as i64)
@@ -323,7 +336,7 @@ impl RepoRepository for PostgresRepoRepository {
     #[instrument(skip(self))]
     async fn list_deleted_by_owner(&self, owner_id: &Uuid) -> Result<Vec<Repository>, DomainError> {
         let rows = sqlx::query(
-            "SELECT id, owner_id, name, display_name, description, visibility::text, default_branch, created_at, mirror_source_url, mirror_synced_at, deleted_at, forked_from_id, allow_external_llm, ci_guard_mode, swarm_veto_blocks, protected_branches, protected_owner_can_push \
+            "SELECT id, owner_id, name, display_name, description, visibility::text, default_branch, created_at, mirror_source_url, mirror_synced_at, deleted_at, forked_from_id, allow_external_llm, llm_routes, ci_guard_mode, swarm_veto_blocks, protected_branches, protected_owner_can_push \
              FROM repositories WHERE owner_id = $1 AND deleted_at IS NOT NULL ORDER BY deleted_at DESC",
         )
         .bind(owner_id)
@@ -337,7 +350,7 @@ impl RepoRepository for PostgresRepoRepository {
     #[instrument(skip(self))]
     async fn list_expired_trash(&self, retention_secs: i64) -> Result<Vec<Repository>, DomainError> {
         let rows = sqlx::query(
-            "SELECT id, owner_id, name, display_name, description, visibility::text, default_branch, created_at, mirror_source_url, mirror_synced_at, deleted_at, forked_from_id, allow_external_llm, ci_guard_mode, swarm_veto_blocks, protected_branches, protected_owner_can_push \
+            "SELECT id, owner_id, name, display_name, description, visibility::text, default_branch, created_at, mirror_source_url, mirror_synced_at, deleted_at, forked_from_id, allow_external_llm, llm_routes, ci_guard_mode, swarm_veto_blocks, protected_branches, protected_owner_can_push \
              FROM repositories WHERE deleted_at IS NOT NULL AND deleted_at < NOW() - ($1 || ' seconds')::INTERVAL",
         )
         .bind(retention_secs.to_string())
@@ -373,7 +386,7 @@ impl RepoRepository for PostgresRepoRepository {
         source_repo_id: &Uuid,
     ) -> Result<Option<Repository>, DomainError> {
         let row = sqlx::query(
-            "SELECT id, owner_id, name, display_name, description, visibility::text, default_branch, created_at, mirror_source_url, mirror_synced_at, deleted_at, forked_from_id, allow_external_llm, ci_guard_mode, swarm_veto_blocks, protected_branches, protected_owner_can_push \
+            "SELECT id, owner_id, name, display_name, description, visibility::text, default_branch, created_at, mirror_source_url, mirror_synced_at, deleted_at, forked_from_id, allow_external_llm, llm_routes, ci_guard_mode, swarm_veto_blocks, protected_branches, protected_owner_can_push \
              FROM repositories WHERE owner_id = $1 AND forked_from_id = $2 AND deleted_at IS NULL",
         )
         .bind(owner_id)
@@ -395,6 +408,26 @@ impl RepoRepository for PostgresRepoRepository {
         )
         .bind(repo_id)
         .bind(allow)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Persistence(e.to_string()))?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    #[instrument(skip(self))]
+    async fn update_llm_routes(
+        &self,
+        repo_id: &Uuid,
+        routes: &RepoLlmRoutes,
+    ) -> Result<bool, DomainError> {
+        // `RepoLlmRoutes` omet les champs `None` → `{}` propre en base.
+        let json = serde_json::to_value(routes)
+            .map_err(|e| DomainError::Persistence(format!("serialize llm_routes: {e}")))?;
+        let res = sqlx::query(
+            "UPDATE repositories SET llm_routes = $2 WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(repo_id)
+        .bind(json)
         .execute(&self.pool)
         .await
         .map_err(|e| DomainError::Persistence(e.to_string()))?;

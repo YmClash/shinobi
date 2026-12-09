@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use domain::entities::content_id::ContentId;
+use domain::entities::llm_routing::{LlmRoute, RepoLlmRoutes};
 use domain::entities::merge_request::{
     MergeRequest, MrEvent, MrEventType, MrReview, MrStatus, MrVerdict,
 };
@@ -29,7 +30,7 @@ use domain::ports::vcs_engine::{
 };
 
 use super::{SwarmJudge, SwarmOutcome, SwarmReviewUseCase};
-use crate::use_cases::llm_privacy::test_support::{as_dyn, SpyLlm};
+use crate::use_cases::llm_privacy::test_support::{as_dyn, MockLlmRouter, SpyLlm};
 use crate::use_cases::pipeline_test_support::{InMemoryPipelineRepo, RecordingReporter};
 use domain::entities::pipeline::{Pipeline, PipelineStatus, TriggerEvent};
 use domain::ports::pipeline_repository::PipelineRepository;
@@ -1182,4 +1183,302 @@ async fn d7_custom_agent_timeout_expires_slow_judge() {
     assert_eq!(oracle.status, AgentStatus::Failed);
     assert!(oracle.error.as_deref().unwrap_or("").contains("délai dépassé"));
     assert_eq!(mr_repo.reviews.lock().unwrap().len(), 2);
+}
+
+// ── Phase 42-pre V2 — Routage LLM par dépôt, local_gate et cross-repo ─
+
+/// LLM local lent qui mesure la concurrence maximale observée (prouve que
+/// `local_gate` sérialise bien les juges dynamiquement routés vers `ollama`).
+struct ConcurrencyTrackingOllama {
+    response: String,
+    delay: std::time::Duration,
+    in_flight: std::sync::atomic::AtomicUsize,
+    max_in_flight: std::sync::atomic::AtomicUsize,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl ConcurrencyTrackingOllama {
+    fn new(delay: std::time::Duration) -> Arc<Self> {
+        Arc::new(Self {
+            response: APPROVE.to_string(),
+            delay,
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            max_in_flight: std::sync::atomic::AtomicUsize::new(0),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl LlmService for ConcurrencyTrackingOllama {
+    async fn generate(&self, _: &str, _: &str) -> Result<domain::ports::llm_service::LlmResponse, DomainError> {
+        use std::sync::atomic::Ordering;
+        let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        Ok(domain::ports::llm_service::LlmResponse {
+            content: self.response.clone(),
+            model: "granite3-dense:2b".to_string(),
+            duration_ms: self.delay.as_millis() as u64,
+        })
+    }
+    async fn generate_stream(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<tokio::sync::mpsc::Receiver<domain::ports::llm_service::LlmStreamChunk>, DomainError> {
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        Ok(rx)
+    }
+    fn model_name(&self) -> &str {
+        "granite3-dense:2b"
+    }
+    fn provider(&self) -> &str {
+        "ollama"
+    }
+}
+
+#[tokio::test]
+async fn v2_repo_llm_routes_overrides_judges_and_serializes_dynamic_ollama_on_local_gate() {
+    use std::sync::atomic::Ordering;
+
+    // Serveur configuré en Gemini par défaut, mais le dépôt force Sannin + Ronin
+    // sur Ollama (Oracle reste sur Gemini). `local_gate` doit sérialiser Sannin & Ronin.
+    let repo_id = Uuid::new_v4();
+    let mut repo = Repository::new(Uuid::new_v4(), "kunai-calc", "Kunai Calc");
+    repo.id = repo_id;
+    repo.allow_external_llm = true;
+    repo.llm_routes = RepoLlmRoutes {
+        sannin: Some(LlmRoute::Ollama),
+        ronin: Some(LlmRoute::Ollama),
+        ..Default::default()
+    };
+
+    let mr = MergeRequest::new(repo_id, Uuid::new_v4(), 30, "V2 gate".into(), None, "feat/div".into(), "main".into());
+    let mr_repo = Arc::new(MockMrRepo {
+        mr: mr.clone(),
+        reviews: Mutex::new(vec![]),
+        events: Mutex::new(vec![]),
+        purged: Mutex::new(vec![]),
+    });
+
+    let mut blobs = HashMap::new();
+    blobs.insert(("main".to_string(), "jutsu.yml".to_string()), YAML_STRICT.as_bytes().to_vec());
+    blobs.insert((HEAD.to_string(), "src/calc.rs".to_string()), b"pub fn div(a: i32, b: i32) -> i32 { a / b }\n".to_vec());
+    let vcs = Arc::new(MockVcs::simple(HEAD, blobs, vec![calc_diff()]));
+
+    let gemini = SpyLlm::with_response("gemini", "gemini-flash", APPROVE);
+    let local_ollama = ConcurrencyTrackingOllama::new(std::time::Duration::from_millis(40));
+    let local_dyn: Arc<dyn LlmService> = local_ollama.clone();
+
+    let judges = SwarmAgent::ALL
+        .iter()
+        .map(|agent| SwarmJudge { agent: *agent, llm: as_dyn(&gemini) })
+        .collect();
+    let router = MockLlmRouter::new(
+        [
+            (LlmRoute::Gemini, as_dyn(&gemini)),
+            (LlmRoute::Ollama, local_dyn.clone()),
+        ],
+        Some(local_dyn.clone()),
+    );
+
+    let swarm = Arc::new(MemSwarmRepo::default());
+    let reporter = Arc::new(RecordingReporter::default());
+    let uc = SwarmReviewUseCase::new(
+        mr_repo,
+        Arc::new(MockRepoRepo::single(repo)),
+        vcs,
+        swarm.clone(),
+        reporter,
+        judges,
+        Some(local_dyn),
+    )
+    .with_llm_router(router);
+
+    let out = uc
+        .execute(&SwarmRequest::for_mr(repo_id, mr.id, SwarmTrigger::MrOpened))
+        .await
+        .unwrap();
+    assert!(matches!(&out[0], SwarmOutcome::Judged { verdict, .. } if verdict == "approved"));
+
+    // Oracle est resté sur Gemini (1 appel) ; Sannin + Ronin sont passés par Ollama (2 appels),
+    // strictement sérialisés par `local_gate` (max_in_flight == 1).
+    assert_eq!(gemini.calls(), 1, "seul Oracle devait utiliser Gemini");
+    assert_eq!(local_ollama.calls.load(Ordering::SeqCst), 2, "Sannin et Ronin devaient passer sur Ollama");
+    assert_eq!(
+        local_ollama.max_in_flight.load(Ordering::SeqCst),
+        1,
+        "local_gate doit sérialiser les juges Ollama routés dynamiquement"
+    );
+}
+
+#[tokio::test]
+async fn v2_privacy_shield_blocks_external_route_override_when_allow_external_is_false() {
+    let repo_id = Uuid::new_v4();
+    let mut repo = Repository::new(Uuid::new_v4(), "kunai-calc", "Kunai Calc");
+    repo.id = repo_id;
+    repo.allow_external_llm = false;
+    repo.llm_routes = RepoLlmRoutes {
+        default: Some(LlmRoute::Gemini),
+        ..Default::default()
+    };
+
+    let mr = MergeRequest::new(repo_id, Uuid::new_v4(), 31, "V2 shield".into(), None, "feat/div".into(), "main".into());
+    let mr_repo = Arc::new(MockMrRepo {
+        mr: mr.clone(),
+        reviews: Mutex::new(vec![]),
+        events: Mutex::new(vec![]),
+        purged: Mutex::new(vec![]),
+    });
+
+    let mut blobs = HashMap::new();
+    blobs.insert(("main".to_string(), "jutsu.yml".to_string()), YAML_STRICT.as_bytes().to_vec());
+    blobs.insert((HEAD.to_string(), "src/calc.rs".to_string()), b"pub fn div(a: i32, b: i32) -> i32 { a / b }\n".to_vec());
+    let vcs = Arc::new(MockVcs::simple(HEAD, blobs, vec![calc_diff()]));
+
+    let gemini = SpyLlm::with_response("gemini", "gemini-flash", APPROVE);
+    let ollama = SpyLlm::with_response("ollama", "granite3-dense:2b", APPROVE);
+    let judges = SwarmAgent::ALL
+        .iter()
+        .map(|agent| SwarmJudge { agent: *agent, llm: as_dyn(&ollama) })
+        .collect();
+    let router = MockLlmRouter::new(
+        [
+            (LlmRoute::Gemini, as_dyn(&gemini)),
+            (LlmRoute::Ollama, as_dyn(&ollama)),
+        ],
+        Some(as_dyn(&ollama)),
+    );
+
+    let swarm = Arc::new(MemSwarmRepo::default());
+    let reporter = Arc::new(RecordingReporter::default());
+    let uc = SwarmReviewUseCase::new(
+        mr_repo,
+        Arc::new(MockRepoRepo::single(repo)),
+        vcs,
+        swarm.clone(),
+        reporter,
+        judges,
+        Some(as_dyn(&ollama)),
+    )
+    .with_llm_router(router);
+
+    let out = uc
+        .execute(&SwarmRequest::for_mr(repo_id, mr.id, SwarmTrigger::MrOpened))
+        .await
+        .unwrap();
+    assert!(matches!(&out[0], SwarmOutcome::Judged { verdict, .. } if verdict == "approved"));
+    assert_eq!(gemini.calls(), 0, "aucun appel externe quand allow_external_llm = false");
+    assert_eq!(ollama.calls(), 3);
+    assert!(swarm
+        .only()
+        .agent_results
+        .iter()
+        .all(|r| r.privacy_mode.as_deref() == Some("local_fallback")));
+}
+
+#[tokio::test]
+async fn v2_cross_repo_mr_reads_llm_routes_from_target_repository_not_fork() {
+    // Règle cross-repo : le fork tente de forcer `default = gemini` (avec allow_external_llm = true),
+    // mais le dépôt cible force `default = ollama` (même si allow_external_llm = true sur la cible).
+    // C'est `llm_routes` du dépôt CIBLE qui s'applique.
+    let parent_owner = Uuid::new_v4();
+    let fork_owner = Uuid::new_v4();
+    let mut parent = Repository::new(parent_owner, "kunai-calc", "Kunai Calc");
+    parent.allow_external_llm = true;
+    parent.llm_routes = RepoLlmRoutes {
+        default: Some(LlmRoute::Ollama),
+        ..Default::default()
+    };
+    let mut fork = Repository::new(fork_owner, "kunai-calc", "Kunai Calc Fork");
+    fork.forked_from_id = Some(parent.id);
+    fork.allow_external_llm = true;
+    fork.llm_routes = RepoLlmRoutes {
+        default: Some(LlmRoute::Gemini),
+        ..Default::default()
+    };
+
+    let mr = MergeRequest::new_cross_repo(
+        parent.id,
+        fork.id,
+        fork_owner,
+        32,
+        "Cross-repo route".into(),
+        None,
+        "feat/fork".into(),
+        "main".into(),
+    );
+    let mr_repo = Arc::new(MockMrRepo {
+        mr: mr.clone(),
+        reviews: Mutex::new(vec![]),
+        events: Mutex::new(vec![]),
+        purged: Mutex::new(vec![]),
+    });
+
+    let mut repos = HashMap::new();
+    repos.insert(parent.id, parent.clone());
+    repos.insert(fork.id, fork.clone());
+    let repo_repo = Arc::new(MockRepoRepo { repos });
+
+    let mut refs_by_repo = HashMap::new();
+    refs_by_repo.insert(fork.id, vec![RefInfo { name: "feat/fork".into(), target: HEAD.into(), kind: RefKind::Branch }]);
+    refs_by_repo.insert(parent.id, vec![RefInfo { name: "main".into(), target: "0".repeat(40), kind: RefKind::Branch }]);
+
+    let mut blobs_by_repo = HashMap::new();
+    blobs_by_repo.insert((parent.id, "main".into(), "jutsu.yml".into()), YAML_STRICT.as_bytes().to_vec());
+    blobs_by_repo.insert((parent.id, HEAD.into(), "src/calc.rs".into()), b"pub fn div(a: i32, b: i32) -> i32 { a / b }\n".to_vec());
+    let vcs = Arc::new(MockVcs {
+        refs_by_repo,
+        default_refs: vec![],
+        blobs_by_repo,
+        blobs: HashMap::new(),
+        diffs: vec![calc_diff()],
+        initialized: Mutex::new(HashSet::new()),
+        require_init: true,
+        fetched_forks: Mutex::new(Vec::new()),
+    });
+
+    // Serveur par défaut en Gemini ; la cible force Ollama.
+    let gemini = SpyLlm::with_response("gemini", "gemini-flash", APPROVE);
+    let ollama = SpyLlm::with_response("ollama", "granite3-dense:2b", APPROVE);
+    let judges = SwarmAgent::ALL
+        .iter()
+        .map(|agent| SwarmJudge { agent: *agent, llm: as_dyn(&gemini) })
+        .collect();
+    let router = MockLlmRouter::new(
+        [
+            (LlmRoute::Gemini, as_dyn(&gemini)),
+            (LlmRoute::Ollama, as_dyn(&ollama)),
+        ],
+        Some(as_dyn(&ollama)),
+    );
+
+    let swarm = Arc::new(MemSwarmRepo::default());
+    let reporter = Arc::new(RecordingReporter::default());
+    let uc = SwarmReviewUseCase::new(
+        mr_repo,
+        repo_repo,
+        vcs,
+        swarm.clone(),
+        reporter,
+        judges,
+        Some(as_dyn(&ollama)),
+    )
+    .with_llm_router(router);
+
+    let out = uc
+        .execute(&SwarmRequest::for_mr(parent.id, mr.id, SwarmTrigger::MrOpened))
+        .await
+        .unwrap();
+    assert!(matches!(&out[0], SwarmOutcome::Judged { verdict, .. } if verdict == "approved"));
+    assert_eq!(gemini.calls(), 0, "la route Gemini du fork ne doit jamais s'imposer à la cible");
+    assert_eq!(ollama.calls(), 3, "les 3 juges doivent suivre la route Ollama du dépôt cible");
+    assert!(swarm
+        .only()
+        .agent_results
+        .iter()
+        .all(|r| r.privacy_mode.as_deref() == Some("local")));
 }

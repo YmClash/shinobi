@@ -187,6 +187,41 @@ impl SearchChunksUseCase {
         Ok(SemanticSearchResult { chunks, count })
     }
 
+    /// Phase 42-pre V2 (3A) — Recherche par nom de symbole filtrée par visibilité :
+    /// dépôts publics OU dépôts privés accessibles à l'un des `actor_ids`.
+    #[instrument(skip(self, actor_ids))]
+    pub async fn execute_by_name_visible(
+        &self,
+        name: &str,
+        actor_ids: &[Uuid],
+    ) -> Result<ChunkSearchResult, DomainError> {
+        let chunks = self
+            .chunk_repository
+            .find_by_name_visible(name, actor_ids)
+            .await?;
+        let count = chunks.len();
+        Ok(ChunkSearchResult { chunks, count })
+    }
+
+    /// Phase 42-pre V2 (3A) — Recherche sémantique filtrée par visibilité :
+    /// dépôts publics OU dépôts privés accessibles à l'un des `actor_ids`.
+    #[instrument(skip(self, actor_ids))]
+    pub async fn execute_semantic_visible(
+        &self,
+        query: &str,
+        limit: usize,
+        threshold: f32,
+        actor_ids: &[Uuid],
+    ) -> Result<SemanticSearchResult, DomainError> {
+        let query_embedding = self.embed_query(query).await?;
+        let chunks = self
+            .chunk_repository
+            .search_similar_visible(&query_embedding, limit, threshold, actor_ids)
+            .await?;
+        let count = chunks.len();
+        Ok(SemanticSearchResult { chunks, count })
+    }
+
     /// Étapes 1-2 : préfixe Nomic `search_query:` puis embedding de la requête.
     async fn embed_query(&self, query: &str) -> Result<Vec<f32>, DomainError> {
         let embed_svc = self.embedding_service.as_ref().ok_or_else(|| {

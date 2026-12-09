@@ -25,15 +25,17 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use domain::entities::content_id::ContentId;
+use domain::entities::llm_routing::LlmTask;
 use domain::errors::DomainError;
 use domain::ports::content_store::ContentStore;
+use domain::ports::llm_router::LlmRouter;
 use domain::ports::llm_service::LlmService;
 use domain::ports::repo_repository::RepoRepository;
 use domain::ports::repository::OperationRepository;
 use domain::ports::review_repository::{OperationReview, ReviewRepository};
 use domain::ports::vcs_engine::VcsEngine;
 
-use super::llm_privacy::{select_llm, LlmChoice};
+use super::llm_privacy::{resolve_and_select_llm, LlmChoice};
 use super::related_context::read_related_files;
 use super::text_budget::{budget_file_content, max_file_bytes_for};
 use super::resolve_ipfs::resolve_ipfs_files;
@@ -53,6 +55,8 @@ pub struct ReviewOperationUseCase {
     repo_repo: Arc<dyn RepoRepository>,
     /// Phase 42 — LLM local (Ollama) de repli confidentialité.
     local_llm: Option<Arc<dyn LlmService>>,
+    /// Phase 42-pre V2 — routeur dynamique pour les surcharges `Repository::llm_routes`.
+    llm_router: Option<Arc<dyn LlmRouter>>,
 }
 
 /// Motif de skip quand aucun LLM n'est autorisé à voir le code (Phase 42).
@@ -94,7 +98,14 @@ impl ReviewOperationUseCase {
             content_store,
             repo_repo,
             local_llm,
+            llm_router: None,
         }
+    }
+
+    /// Phase 42-pre V2 — Branche le routeur LLM dynamique (surcharges par dépôt).
+    pub fn with_llm_router(mut self, router: Arc<dyn LlmRouter>) -> Self {
+        self.llm_router = Some(router);
+        self
     }
 
     /// Exécute la code review d'une opération.
@@ -123,30 +134,39 @@ impl ReviewOperationUseCase {
             }
         };
 
-        // 1b. Privacy Shield (Phase 42) — quel LLM a le droit de voir ce code ?
-        // Décidé AVANT de lire le diff / IPFS : aucun contenu n'est chargé
-        // s'il ne peut être envoyé nulle part.
-        let allow_external_llm = match self.repo_repo.find_by_id(&operation.repository_id).await {
-            Ok(Some(repo)) => repo.allow_external_llm,
-            Ok(None) => {
-                warn!(
-                    operation_id = %operation_id,
-                    repository_id = %operation.repository_id,
-                    "🔒 Oracle — Dépôt introuvable : LLM externe refusé (Fail-Closed)"
-                );
-                false
-            }
-            Err(e) => {
-                warn!(
-                    operation_id = %operation_id,
-                    error = %e,
-                    "🔒 Oracle — Politique du dépôt illisible : LLM externe refusé (Fail-Closed)"
-                );
-                false
-            }
-        };
+        // 1b. Privacy Shield (Phase 42) + routage par dépôt (Phase 42-pre V2) —
+        // quel LLM a le droit de voir ce code ? Décidé AVANT de lire le diff / IPFS :
+        // aucun contenu n'est chargé s'il ne peut être envoyé nulle part.
+        let (allow_external_llm, oracle_route_override) =
+            match self.repo_repo.find_by_id(&operation.repository_id).await {
+                Ok(Some(repo)) => (repo.allow_external_llm, repo.llm_routes.for_task(LlmTask::Oracle)),
+                Ok(None) => {
+                    warn!(
+                        operation_id = %operation_id,
+                        repository_id = %operation.repository_id,
+                        "🔒 Oracle — Dépôt introuvable : LLM externe refusé (Fail-Closed)"
+                    );
+                    (false, None)
+                }
+                Err(e) => {
+                    warn!(
+                        operation_id = %operation_id,
+                        error = %e,
+                        "🔒 Oracle — Politique du dépôt illisible : LLM externe refusé (Fail-Closed)"
+                    );
+                    (false, None)
+                }
+            };
 
-        let llm = match select_llm("Oracle", &self.llm, self.local_llm.as_ref(), allow_external_llm) {
+        let llm = match resolve_and_select_llm(
+            "Oracle",
+            LlmTask::Oracle,
+            &self.llm,
+            self.llm_router.as_ref(),
+            oracle_route_override,
+            self.local_llm.as_ref(),
+            allow_external_llm,
+        ) {
             LlmChoice::Use { llm, .. } => llm,
             LlmChoice::Denied => {
                 warn!(

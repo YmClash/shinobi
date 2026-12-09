@@ -1,104 +1,35 @@
-//! Registre & routage des LLM par tâche (Phase 42-pre — Hub d'Agents 🧠🔌).
+//! Registre & routage des LLM par tâche et par dépôt (Phase 42-pre / V2 — Hub d'Agents 🧠🔌).
 //!
-//! Le « Mercenary Switch » : chaque tâche (Oracle, Sensei, Kage Bunshin) se voit
-//! attribuer un `Arc<dyn LlmService>` selon une route globale (variables d'env).
-//! Les use cases ne changent pas — ils reçoivent toujours un `Arc<dyn LlmService>`.
+//! Le « Mercenary Switch » : chaque tâche (Oracle, Sensei, Kage Bunshin, Sannin,
+//! Ronin) se voit attribuer un `Arc<dyn LlmService>` pré-construit au démarrage
+//! selon la route globale serveur ou la surcharge par dépôt (`Repository::llm_routes`).
 //!
 //! ## Règles de résolution
 //! | Route | Résultat |
 //! |---|---|
-//! | `ollama` | LLM local de la tâche |
-//! | `gemini` / `openai` / `deepseek` / `vllm` | adaptateur distant (si configuré), sinon local + `warn!` |
+//! | `ollama` | LLM local pré-construit de la tâche (`oracle_local` ou `sensei_local`) |
+//! | `gemini` / `openai` / `deepseek` / `vllm` | adaptateur distant pré-construit (si configuré), sinon local + `warn!` |
 //! | `auto` | premier distant configuré (gemini > openai > deepseek > vllm), sinon local |
 //!
 //! Si un distant est choisi, qu'un LLM local existe et que le repli est activé,
-//! le distant est enveloppé dans un `FallbackLlmService` (distant → local).
+//! le distant est enveloppé dans un `FallbackLlmService` (clone d'`Arc` uniquement,
+//! aucune recréation de `reqwest::Client`).
 //!
-//! ⚠️ Confidentialité (V1) : une route distante envoie le code (diffs, logs CI,
-//! fichiers) au fournisseur tiers, **dépôts privés inclus**. Garde-fou par dépôt
-//! prévu en V2 (surcharge par repo).
+//! 🔒 **Privacy Shield (Phase 42 / V2)** : le garde-fou `allow_external_llm` par
+//! dépôt s'applique **toujours** après la résolution de la route (dans les use cases).
 
-use std::fmt;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tracing::{info, warn};
 
+pub use domain::entities::llm_routing::{LlmRoute, LlmTask, ServerDefaultRoutes};
+use domain::ports::llm_router::LlmRouter;
 use domain::ports::llm_service::LlmService;
 
 use super::fallback_service::FallbackLlmService;
 use super::gemini_service::GeminiService;
 use super::openai_compatible_service::OpenAiCompatibleService;
-
-/// Tâche consommatrice d'un LLM.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LlmTask {
-    /// Code review asynchrone (Phase 9).
-    Oracle,
-    /// Chat conversationnel streaming (Phase 15).
-    Sensei,
-    /// Auto-healing CI (Phase 41) — gros contexte.
-    KageBunshin,
-    /// Juge Architecture & Clean Code du Swarm (Phase 43).
-    Sannin,
-    /// Juge Tests, Chaos & Edge-Cases du Swarm (Phase 43).
-    Ronin,
-}
-
-impl fmt::Display for LlmTask {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Oracle => "oracle",
-            Self::Sensei => "sensei",
-            Self::KageBunshin => "kage_bunshin",
-            Self::Sannin => "sannin",
-            Self::Ronin => "ronin",
-        })
-    }
-}
-
-/// Route demandée pour une tâche.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LlmRoute {
-    Ollama,
-    Gemini,
-    OpenAi,
-    DeepSeek,
-    Vllm,
-    Auto,
-}
-
-impl FromStr for LlmRoute {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "ollama" | "local" => Ok(Self::Ollama),
-            "gemini" => Ok(Self::Gemini),
-            "openai" => Ok(Self::OpenAi),
-            "deepseek" => Ok(Self::DeepSeek),
-            "vllm" | "lmstudio" | "lm-studio" => Ok(Self::Vllm),
-            "auto" => Ok(Self::Auto),
-            other => Err(format!(
-                "route LLM inconnue '{other}' (attendu: ollama|gemini|openai|deepseek|vllm|auto)"
-            )),
-        }
-    }
-}
-
-impl fmt::Display for LlmRoute {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Ollama => "ollama",
-            Self::Gemini => "gemini",
-            Self::OpenAi => "openai",
-            Self::DeepSeek => "deepseek",
-            Self::Vllm => "vllm",
-            Self::Auto => "auto",
-        })
-    }
-}
 
 /// Ordre de préférence pour la route `auto`.
 const AUTO_PRIORITY: [LlmRoute; 4] = [LlmRoute::Gemini, LlmRoute::OpenAi, LlmRoute::DeepSeek, LlmRoute::Vllm];
@@ -124,10 +55,16 @@ pub struct LlmHubConfig {
     pub external_timeout: Duration,
 }
 
-/// Registre des adaptateurs distants disponibles.
+/// Registre des adaptateurs distants et locaux pré-construits au démarrage.
 pub struct LlmRegistry {
     remotes: Vec<(LlmRoute, Arc<dyn LlmService>)>,
     fallback_enabled: bool,
+    /// Ollama #1 (Oracle commits + juges Swarm, `OLLAMA_NUM_CTX`).
+    oracle_local: Option<Arc<dyn LlmService>>,
+    /// Ollama #2 (Sensei chat + Kage Bunshin, `SENSEI_OLLAMA_NUM_CTX = 4096`).
+    sensei_local: Option<Arc<dyn LlmService>>,
+    /// Routes globales par défaut configurées dans l'environnement.
+    default_routes: ServerDefaultRoutes,
 }
 
 impl LlmRegistry {
@@ -164,12 +101,51 @@ impl LlmRegistry {
             "🧠 Hub d'Agents — fournisseurs distants disponibles"
         );
 
-        Self { remotes, fallback_enabled: cfg.fallback_enabled }
+        Self {
+            remotes,
+            fallback_enabled: cfg.fallback_enabled,
+            oracle_local: None,
+            sensei_local: None,
+            default_routes: ServerDefaultRoutes::default(),
+        }
     }
 
     /// Constructeur direct (tests / injection).
     pub fn with_remotes(remotes: Vec<(LlmRoute, Arc<dyn LlmService>)>, fallback_enabled: bool) -> Self {
-        Self { remotes, fallback_enabled }
+        Self {
+            remotes,
+            fallback_enabled,
+            oracle_local: None,
+            sensei_local: None,
+            default_routes: ServerDefaultRoutes::default(),
+        }
+    }
+
+    /// Phase 42-pre V2 — Enregistre les 2 instances Ollama pré-construites au
+    /// démarrage (conserve strictement le split `oracle_local` vs `sensei_local`
+    /// et leurs `num_ctx` respectifs).
+    pub fn with_locals(
+        mut self,
+        oracle_local: Option<Arc<dyn LlmService>>,
+        sensei_local: Option<Arc<dyn LlmService>>,
+    ) -> Self {
+        self.oracle_local = oracle_local;
+        self.sensei_local = sensei_local;
+        self
+    }
+
+    /// Phase 42-pre V2 — Enregistre les routes globales serveur par défaut.
+    pub fn with_default_routes(mut self, default_routes: ServerDefaultRoutes) -> Self {
+        self.default_routes = default_routes;
+        self
+    }
+
+    /// Instance locale pré-construite associée à chaque tâche.
+    fn local_for_task(&self, task: LlmTask) -> Option<Arc<dyn LlmService>> {
+        match task {
+            LlmTask::Oracle | LlmTask::Sannin | LlmTask::Ronin => self.oracle_local.clone(),
+            LlmTask::Sensei | LlmTask::KageBunshin => self.sensei_local.clone(),
+        }
     }
 
     /// Fournisseurs distants disponibles.
@@ -225,6 +201,60 @@ impl LlmRegistry {
         }
 
         resolved
+    }
+}
+
+impl LlmRouter for LlmRegistry {
+    fn resolve_for_task(
+        &self,
+        task: LlmTask,
+        override_route: Option<LlmRoute>,
+    ) -> Option<Arc<dyn LlmService>> {
+        let route = override_route.unwrap_or_else(|| self.default_routes.for_task(task));
+        let local = self.local_for_task(task);
+        let remote = match route {
+            LlmRoute::Ollama => None,
+            LlmRoute::Auto => AUTO_PRIORITY.iter().find_map(|r| self.remote(*r)),
+            specific => {
+                let r = self.remote(specific);
+                if r.is_none() {
+                    warn!(
+                        %task, %route,
+                        "⚠️ Hub LLM (routage par dépôt) — fournisseur demandé non configuré, repli sur Ollama"
+                    );
+                }
+                r
+            }
+        };
+
+        match (remote, local) {
+            (Some(remote), Some(local)) if self.fallback_enabled => {
+                Some(Arc::new(FallbackLlmService::new(remote, local)))
+            }
+            (Some(remote), _) => Some(remote),
+            (None, local) => local,
+        }
+    }
+
+    fn available_remotes(&self) -> Vec<LlmRoute> {
+        self.available()
+    }
+
+    fn available_providers(&self) -> Vec<LlmRoute> {
+        let mut providers = Vec::with_capacity(self.remotes.len() + 1);
+        if self.oracle_local.is_some() || self.sensei_local.is_some() {
+            providers.push(LlmRoute::Ollama);
+        }
+        for (route, _) in &self.remotes {
+            if !providers.contains(route) {
+                providers.push(*route);
+            }
+        }
+        providers
+    }
+
+    fn default_routes(&self) -> ServerDefaultRoutes {
+        self.default_routes
     }
 }
 
@@ -332,5 +362,70 @@ mod tests {
     fn nothing_available_returns_none() {
         let r = reg(&[], true);
         assert!(r.resolve(LlmTask::Sensei, LlmRoute::Auto, None).is_none());
+    }
+
+    #[test]
+    fn router_preserves_oracle_vs_sensei_local_split_and_overrides() {
+        struct Tagged(&'static str, &'static str);
+        #[async_trait]
+        impl LlmService for Tagged {
+            async fn generate(&self, _: &str, _: &str) -> Result<LlmResponse, DomainError> {
+                unimplemented!()
+            }
+            async fn generate_stream(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<mpsc::Receiver<LlmStreamChunk>, DomainError> {
+                unimplemented!()
+            }
+            fn model_name(&self) -> &str { self.1 }
+            fn provider(&self) -> &str { self.0 }
+        }
+
+        let oracle_local: Arc<dyn LlmService> = Arc::new(Tagged("ollama", "granite3-dense:2b"));
+        let sensei_local: Arc<dyn LlmService> = Arc::new(Tagged("ollama", "smollm2:1.7b"));
+        let defaults = ServerDefaultRoutes {
+            oracle: LlmRoute::Gemini,
+            sensei: LlmRoute::Gemini,
+            kage_bunshin: LlmRoute::Auto,
+            sannin: LlmRoute::Gemini,
+            ronin: LlmRoute::Gemini,
+        };
+        let router = reg(&[LlmRoute::Gemini], true)
+            .with_locals(Some(oracle_local), Some(sensei_local))
+            .with_default_routes(defaults);
+
+        // Sans surcharge → suit la route serveur (Gemini).
+        assert_eq!(router.resolve_for_task(LlmTask::Sannin, None).unwrap().provider(), "gemini");
+
+        // Surcharge `ollama` → respecte le split local (granite pour Oracle/Sannin/Ronin, smollm2 pour Sensei/KageBunshin).
+        assert_eq!(
+            router.resolve_for_task(LlmTask::Sannin, Some(LlmRoute::Ollama)).unwrap().model_name(),
+            "granite3-dense:2b"
+        );
+        assert_eq!(
+            router.resolve_for_task(LlmTask::Oracle, Some(LlmRoute::Ollama)).unwrap().model_name(),
+            "granite3-dense:2b"
+        );
+        assert_eq!(
+            router.resolve_for_task(LlmTask::Sensei, Some(LlmRoute::Ollama)).unwrap().model_name(),
+            "smollm2:1.7b"
+        );
+        assert_eq!(
+            router.resolve_for_task(LlmTask::KageBunshin, Some(LlmRoute::Ollama)).unwrap().model_name(),
+            "smollm2:1.7b"
+        );
+
+        // Fournisseur non configuré au runtime → repli propre sur le local de la tâche.
+        assert_eq!(
+            router.resolve_for_task(LlmTask::Sensei, Some(LlmRoute::DeepSeek)).unwrap().model_name(),
+            "smollm2:1.7b"
+        );
+
+        // Hygiène : uniquement des identifiants logiques.
+        assert_eq!(router.available_providers(), vec![LlmRoute::Ollama, LlmRoute::Gemini]);
+        assert_eq!(router.available_remotes(), vec![LlmRoute::Gemini]);
+        assert_eq!(router.default_routes(), defaults);
     }
 }

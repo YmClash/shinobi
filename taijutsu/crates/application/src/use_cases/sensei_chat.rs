@@ -30,12 +30,14 @@ use std::sync::Arc;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use domain::entities::llm_routing::{LlmRoute, LlmTask};
 use domain::errors::DomainError;
+use domain::ports::llm_router::LlmRouter;
 use domain::ports::llm_service::{LlmService, LlmStreamChunk};
 use domain::ports::repository::OperationRepository;
 use domain::ports::review_repository::ReviewRepository;
 
-use super::llm_privacy::{select_llm, LlmChoice, PrivacyMode};
+use super::llm_privacy::{resolve_and_select_llm, LlmChoice, PrivacyMode};
 use super::search_chunks::SearchChunksUseCase;
 use super::text_budget::{budget_file_content, max_file_bytes_for, truncate_utf8};
 
@@ -58,6 +60,8 @@ pub struct SenseiChatUseCase {
     llm: Arc<dyn LlmService>,
     /// Phase 42 — LLM local (Ollama #2) de repli confidentialité.
     local_llm: Option<Arc<dyn LlmService>>,
+    /// Phase 42-pre V2 — routeur dynamique pour les surcharges `Repository::llm_routes`.
+    llm_router: Option<Arc<dyn LlmRouter>>,
     /// Contexte commit : pour résoudre la dernière opération (Phase 17+).
     _operation_repo: Arc<dyn OperationRepository>,
 }
@@ -91,6 +95,8 @@ pub struct SenseiChatRequest {
     pub repository_id: Uuid,
     /// Phase 42 — opt-in confidentialité du dépôt.
     pub allow_external_llm: bool,
+    /// Phase 42-pre V2 — surcharge éventuelle du routage LLM (`repo.llm_routes.for_task(Sensei)`).
+    pub llm_route_override: Option<LlmRoute>,
 }
 
 /// Métadonnées RAG et Oracle collectées avant l'appel LLM.
@@ -138,8 +144,15 @@ impl SenseiChatUseCase {
             review_repo,
             llm,
             local_llm,
+            llm_router: None,
             _operation_repo: operation_repo,
         }
+    }
+
+    /// Phase 42-pre V2 — Branche le routeur LLM dynamique (surcharges par dépôt).
+    pub fn with_llm_router(mut self, router: Arc<dyn LlmRouter>) -> Self {
+        self.llm_router = Some(router);
+        self
     }
 
     /// Nom du modèle LLM actif (pour le badge UI et l'API /models).
@@ -150,6 +163,24 @@ impl SenseiChatUseCase {
     /// LLM routé de Sensei (Phase 42-pre — models/warmup via le port).
     pub fn llm(&self) -> &Arc<dyn LlmService> {
         &self.llm
+    }
+
+    /// Phase 42-pre V2 — Résout le LLM effectif de Sensei pour un dépôt donné
+    /// (surcharge `llm_routes.sensei` > `llm_routes.default` > serveur, puis Privacy Shield).
+    pub fn resolve_llm(
+        &self,
+        allow_external_llm: bool,
+        llm_route_override: Option<LlmRoute>,
+    ) -> LlmChoice {
+        resolve_and_select_llm(
+            "Sensei",
+            LlmTask::Sensei,
+            &self.llm,
+            self.llm_router.as_ref(),
+            llm_route_override,
+            self.local_llm.as_ref(),
+            allow_external_llm,
+        )
     }
 
     /// Exécute une conversation Sensei en streaming.
@@ -173,12 +204,10 @@ impl SenseiChatUseCase {
             "🥷 Sensei — Nouvelle question reçue"
         );
 
-        // ── 0. Privacy Shield : AVANT tout accès au code ──────────────
-        let (llm, privacy_mode) = match select_llm(
-            "Sensei",
-            &self.llm,
-            self.local_llm.as_ref(),
+        // ── 0. Routage par dépôt + Privacy Shield : AVANT tout accès au code ──
+        let (llm, privacy_mode) = match self.resolve_llm(
             request.allow_external_llm,
+            request.llm_route_override,
         ) {
             LlmChoice::Use { llm, mode } => (llm, mode),
             LlmChoice::Denied => {

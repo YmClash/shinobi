@@ -20,7 +20,8 @@ use domain::ports::review_repository::{OperationReview, ReviewRepository};
 use domain::ports::vcs_engine::VcsEngine;
 
 use super::{ReviewOperationUseCase, ReviewOutcome, PRIVACY_SKIP_REASON};
-use crate::use_cases::llm_privacy::test_support::{as_dyn, SpyLlm};
+use crate::use_cases::llm_privacy::test_support::{as_dyn, MockLlmRouter, SpyLlm};
+use domain::entities::llm_routing::{LlmRoute, RepoLlmRoutes};
 
 // ── Mocks ─────────────────────────────────────────────────────────────
 
@@ -709,4 +710,70 @@ async fn test_oracle_without_related_files_has_no_related_section() {
     let prompt = super::build_prompt("c", &["src/main.rs".to_string()], &files, &related, 12_000);
     let rel = prompt.find("## Fichiers liés").expect("section liée");
     assert!(prompt.find("### `src/main.rs`").unwrap() < rel, "les fichiers modifiés passent avant");
+}
+
+/// Phase 42-pre V2 — Surcharge `oracle: "ollama"` sur un serveur Gemini par défaut
+/// + contrôle Privacy Shield quand `oracle: "gemini"` et `allow_external_llm = false`.
+#[tokio::test]
+async fn test_oracle_respects_repo_llm_routes_and_privacy_shield() {
+    let op = make_operation(true, true);
+    let op_id = op.id;
+
+    let gemini = SpyLlm::arc("gemini", "gemini-flash");
+    let ollama = SpyLlm::arc("ollama", "granite3-dense:2b");
+    let router = MockLlmRouter::new(
+        [
+            (LlmRoute::Gemini, as_dyn(&gemini)),
+            (LlmRoute::Ollama, as_dyn(&ollama)),
+        ],
+        Some(as_dyn(&ollama)),
+    );
+
+    // 1. Dépôt autorise l'externe mais force `oracle = ollama` → Ollama appelé, pas Gemini.
+    let mut repo = Repository::new(Uuid::new_v4(), "kunai-calc", "Kunai Calc");
+    repo.allow_external_llm = true;
+    repo.llm_routes = RepoLlmRoutes {
+        oracle: Some(LlmRoute::Ollama),
+        ..Default::default()
+    };
+
+    let uc = ReviewOperationUseCase::new(
+        Arc::new(MockOperationRepo { operation: Some(op.clone()) }),
+        Arc::new(MockVcsEngine { changed_files: vec!["src/main.rs".to_string()], blobs: Default::default() }),
+        as_dyn(&gemini),
+        Arc::new(MockReviewRepo { saved: Mutex::new(vec![]), deleted_count: 0 }),
+        Arc::new(MockContentStore { blob: Some(ipfs_blob_main_with_mod_calc()) }),
+        Arc::new(MockRepoRepo { repo: Some(repo) }),
+        Some(as_dyn(&ollama)),
+    )
+    .with_llm_router(router.clone());
+
+    let res = uc.execute(op_id).await.unwrap();
+    assert!(matches!(res, ReviewOutcome::Reviewed { .. }));
+    assert_eq!(gemini.calls(), 0);
+    assert_eq!(ollama.calls(), 1);
+
+    // 2. Dépôt interdit l'externe mais demande `oracle = gemini` → repli local Ollama.
+    let mut blocked_repo = Repository::new(Uuid::new_v4(), "kunai-calc", "Kunai Calc");
+    blocked_repo.allow_external_llm = false;
+    blocked_repo.llm_routes = RepoLlmRoutes {
+        oracle: Some(LlmRoute::Gemini),
+        ..Default::default()
+    };
+
+    let uc_blocked = ReviewOperationUseCase::new(
+        Arc::new(MockOperationRepo { operation: Some(op) }),
+        Arc::new(MockVcsEngine { changed_files: vec!["src/main.rs".to_string()], blobs: Default::default() }),
+        as_dyn(&ollama),
+        Arc::new(MockReviewRepo { saved: Mutex::new(vec![]), deleted_count: 0 }),
+        Arc::new(MockContentStore { blob: Some(ipfs_blob_main_with_mod_calc()) }),
+        Arc::new(MockRepoRepo { repo: Some(blocked_repo) }),
+        Some(as_dyn(&ollama)),
+    )
+    .with_llm_router(router);
+
+    let res2 = uc_blocked.execute(op_id).await.unwrap();
+    assert!(matches!(res2, ReviewOutcome::Reviewed { .. }));
+    assert_eq!(gemini.calls(), 0, "le Privacy Shield doit bloquer la surcharge Gemini");
+    assert_eq!(ollama.calls(), 2);
 }

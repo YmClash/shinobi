@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use tracing::instrument;
+use uuid::Uuid;
 
 use domain::errors::DomainError;
 use domain::ports::review_repository::{ReviewRepository, ScorePoint};
@@ -68,43 +69,62 @@ impl GetScoreHistoryUseCase {
     #[instrument(skip(self))]
     pub async fn execute(&self, limit: usize) -> Result<ScoreHistoryResult, DomainError> {
         let scores = self.review_repo.find_recent_scores(limit).await?;
-        let count = scores.len();
+        Ok(compute_score_history(scores))
+    }
 
-        if count == 0 {
-            return Ok(ScoreHistoryResult {
-                scores,
-                count: 0,
-                average: None,
-                trend: Trend::Stable,
-            });
-        }
+    /// Phase 42-pre V2 (3A) — Même calcul de tendance, mais limité aux dépôts
+    /// visibles par l'appelant (publics ou privés accessibles à `actor_ids`).
+    #[instrument(skip(self, actor_ids))]
+    pub async fn execute_visible(
+        &self,
+        limit: usize,
+        actor_ids: &[Uuid],
+    ) -> Result<ScoreHistoryResult, DomainError> {
+        let scores = self
+            .review_repo
+            .find_recent_scores_visible(limit, actor_ids)
+            .await?;
+        Ok(compute_score_history(scores))
+    }
+}
 
-        // μ_window — moyenne globale de la fenêtre.
-        let sum: f32 = scores.iter().map(|s| s.score).sum();
-        let average = sum / count as f32;
+fn compute_score_history(scores: Vec<ScorePoint>) -> ScoreHistoryResult {
+    let count = scores.len();
 
-        // μ_recent — moyenne des RECENT_WINDOW derniers scores.
-        let trend = if count >= RECENT_WINDOW {
-            let recent_sum: f32 = scores.iter().take(RECENT_WINDOW).map(|s| s.score).sum();
-            let recent_avg = recent_sum / RECENT_WINDOW as f32;
-
-            if recent_avg > average + TREND_EPSILON {
-                Trend::Rising
-            } else if recent_avg < average - TREND_EPSILON {
-                Trend::Falling
-            } else {
-                Trend::Stable
-            }
-        } else {
-            // Pas assez de données pour calculer une tendance.
-            Trend::Stable
-        };
-
-        Ok(ScoreHistoryResult {
+    if count == 0 {
+        return ScoreHistoryResult {
             scores,
-            count,
-            average: Some(average),
-            trend,
-        })
+            count: 0,
+            average: None,
+            trend: Trend::Stable,
+        };
+    }
+
+    // μ_window — moyenne globale de la fenêtre.
+    let sum: f32 = scores.iter().map(|s| s.score).sum();
+    let average = sum / count as f32;
+
+    // μ_recent — moyenne des RECENT_WINDOW derniers scores.
+    let trend = if count >= RECENT_WINDOW {
+        let recent_sum: f32 = scores.iter().take(RECENT_WINDOW).map(|s| s.score).sum();
+        let recent_avg = recent_sum / RECENT_WINDOW as f32;
+
+        if recent_avg > average + TREND_EPSILON {
+            Trend::Rising
+        } else if recent_avg < average - TREND_EPSILON {
+            Trend::Falling
+        } else {
+            Trend::Stable
+        }
+    } else {
+        // Pas assez de données pour calculer une tendance.
+        Trend::Stable
+    };
+
+    ScoreHistoryResult {
+        scores,
+        count,
+        average: Some(average),
+        trend,
     }
 }

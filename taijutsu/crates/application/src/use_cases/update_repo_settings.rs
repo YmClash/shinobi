@@ -7,6 +7,8 @@
 //! Phase 43-D — Merge Guards 🛡️ : protections du merge, également owner-only
 //! (un maintainer ne peut pas lever la protection qu'il devrait respecter).
 //! Phase D2 — Protection de branche au push 🔒 : même règle owner-only.
+//! Phase 42-pre V2 — Routage LLM par dépôt 🧠 : surcharges par tâche,
+//! également owner-only et validées contre les fournisseurs configurés.
 
 use std::sync::Arc;
 
@@ -14,6 +16,7 @@ use tracing::{info, instrument};
 use uuid::Uuid;
 
 use domain::entities::branch_protection::{sanitize_patterns, BranchProtectionRules};
+use domain::entities::llm_routing::{LlmRoute, RepoLlmRoutes};
 use domain::entities::merge_guard::MergeGuardRules;
 use domain::errors::DomainError;
 use domain::ports::repo_repository::RepoRepository;
@@ -139,6 +142,48 @@ impl UpdateRepoSettingsUseCase {
         );
         Ok(rules)
     }
+
+    /// Phase 42-pre V2 — Remplace les surcharges de routage LLM du dépôt.
+    ///
+    /// Les clés `None` sont omises en BDD (`{}` pour revenir aux routes globales).
+    /// Le Privacy Shield (`allow_external_llm`) continue de prévaloir à l'exécution.
+    ///
+    /// # Errors
+    /// - `Forbidden` : l'acteur n'est pas owner du dépôt.
+    /// - `BusinessRule` : fournisseur distant non configuré sur le serveur (422).
+    /// - `NotFound` : dépôt inexistant.
+    #[instrument(skip(self, available_remotes))]
+    pub async fn set_llm_routes(
+        &self,
+        actor_id: &Uuid,
+        repository_id: &Uuid,
+        routes: &RepoLlmRoutes,
+        available_remotes: &[LlmRoute],
+    ) -> Result<RepoLlmRoutes, DomainError> {
+        let role = self.repo_repo.get_role(actor_id, repository_id).await?;
+        if role.as_deref() != Some("owner") {
+            return Err(DomainError::Forbidden(
+                "Seul le propriétaire peut modifier le routage LLM du dépôt".to_string(),
+            ));
+        }
+
+        routes.validate_against(available_remotes)?;
+
+        if !self.repo_repo.update_llm_routes(repository_id, routes).await? {
+            return Err(DomainError::NotFound {
+                entity_type: "Repository",
+                id: *repository_id,
+            });
+        }
+
+        info!(
+            actor_id = %actor_id,
+            repository_id = %repository_id,
+            llm_routes = ?routes,
+            "🧠 Routage LLM du dépôt mis à jour"
+        );
+        Ok(routes.clone())
+    }
 }
 
 #[cfg(test)]
@@ -155,6 +200,7 @@ mod tests {
         calls: Mutex<Vec<bool>>,
         guards: Mutex<Vec<MergeGuardRules>>,
         protections: Mutex<Vec<BranchProtectionRules>>,
+        llm_routes: Mutex<Vec<RepoLlmRoutes>>,
     }
 
     #[async_trait]
@@ -189,6 +235,10 @@ mod tests {
             self.protections.lock().unwrap().push(rules.clone());
             Ok(true)
         }
+        async fn update_llm_routes(&self, _: &Uuid, routes: &RepoLlmRoutes) -> Result<bool, DomainError> {
+            self.llm_routes.lock().unwrap().push(routes.clone());
+            Ok(true)
+        }
     }
 
     fn uc(role: Option<&str>) -> (UpdateRepoSettingsUseCase, Arc<MockRepoRepo>) {
@@ -197,6 +247,7 @@ mod tests {
             calls: Mutex::new(vec![]),
             guards: Mutex::new(vec![]),
             protections: Mutex::new(vec![]),
+            llm_routes: Mutex::new(vec![]),
         });
         (UpdateRepoSettingsUseCase::new(repo.clone()), repo)
     }
@@ -272,5 +323,58 @@ mod tests {
         let err = owner_uc.set_branch_protection(&Uuid::new_v4(), &Uuid::new_v4(), &["*".into()], true).await.unwrap_err();
         assert!(matches!(err, DomainError::BusinessRule(_)));
         assert!(owner_repo.protections.lock().unwrap().is_empty());
+    }
+
+    // ── Phase 42-pre V2 — Routage LLM par dépôt ──
+
+    #[tokio::test]
+    async fn owner_sets_and_resets_llm_routes() {
+        let (uc, repo) = uc(Some("owner"));
+        let routes = RepoLlmRoutes {
+            default: Some(LlmRoute::Ollama),
+            sannin: Some(LlmRoute::Gemini),
+            ..Default::default()
+        };
+        let saved = uc
+            .set_llm_routes(&Uuid::new_v4(), &Uuid::new_v4(), &routes, &[LlmRoute::Gemini])
+            .await
+            .unwrap();
+        assert_eq!(saved, routes);
+
+        // Reset complet `{}` toujours accepté (même sans fournisseur distant).
+        let reset = uc
+            .set_llm_routes(&Uuid::new_v4(), &Uuid::new_v4(), &RepoLlmRoutes::default(), &[])
+            .await
+            .unwrap();
+        assert!(reset.is_empty());
+        assert_eq!(repo.llm_routes.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn llm_routes_owner_only_and_rejects_unconfigured_remote() {
+        let routes = RepoLlmRoutes {
+            ronin: Some(LlmRoute::DeepSeek),
+            ..Default::default()
+        };
+
+        // Non-owner → 403 Forbidden (avant même la validation des providers)
+        for role in [Some("maintainer"), None] {
+            let (uc, repo) = uc(role);
+            let err = uc
+                .set_llm_routes(&Uuid::new_v4(), &Uuid::new_v4(), &routes, &[LlmRoute::DeepSeek])
+                .await
+                .unwrap_err();
+            assert!(matches!(err, DomainError::Forbidden(_)));
+            assert!(repo.llm_routes.lock().unwrap().is_empty());
+        }
+
+        // Owner avec fournisseur distant non configuré → 422 BusinessRule
+        let (owner_uc, owner_repo) = uc(Some("owner"));
+        let err = owner_uc
+            .set_llm_routes(&Uuid::new_v4(), &Uuid::new_v4(), &routes, &[LlmRoute::Gemini])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::BusinessRule(_)));
+        assert!(owner_repo.llm_routes.lock().unwrap().is_empty());
     }
 }

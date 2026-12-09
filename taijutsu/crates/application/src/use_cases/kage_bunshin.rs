@@ -34,12 +34,14 @@ use uuid::Uuid;
 use domain::entities::kage_bunshin::{
     HealAttempt, HealResult, HealStatus, KageBunshinPatch, PatchHunk,
 };
+use domain::entities::llm_routing::{LlmRoute, LlmTask};
 use domain::errors::DomainError;
 use domain::ports::container_runner::ContainerRunner;
+use domain::ports::llm_router::LlmRouter;
 use domain::ports::llm_service::LlmService;
 use domain::ports::pipeline_repository::PipelineRepository;
 
-use super::llm_privacy::{select_llm, LlmChoice};
+use super::llm_privacy::{LlmChoice, resolve_and_select_llm};
 
 // ── Constants ────────────────────────────────────────────────────────
 
@@ -65,6 +67,8 @@ pub struct KageBunshinUseCase {
     /// Phase 42-pre-Fix — LLM local (Ollama) utilisé en repli quand le dépôt
     /// n'autorise pas l'envoi du code à un fournisseur externe.
     local_llm: Option<Arc<dyn LlmService>>,
+    /// Phase 42-pre V2 — routeur dynamique pour les surcharges `Repository::llm_routes`.
+    llm_router: Option<Arc<dyn LlmRouter>>,
     pipeline_repo: Arc<dyn PipelineRepository>,
     container_runner: Arc<dyn ContainerRunner>,
     /// Timeout pour le shadow re-run (Vegapunk Tweak #5).
@@ -89,11 +93,18 @@ impl KageBunshinUseCase {
         Self {
             llm,
             local_llm,
+            llm_router: None,
             pipeline_repo,
             container_runner,
             shadow_timeout,
             confidence_threshold,
         }
+    }
+
+    /// Phase 42-pre V2 — Branche le routeur LLM dynamique (surcharges par dépôt).
+    pub fn with_llm_router(mut self, router: Arc<dyn LlmRouter>) -> Self {
+        self.llm_router = Some(router);
+        self
     }
 
     /// Tentative de guérison d'un stage en échec.
@@ -115,6 +126,38 @@ impl KageBunshinUseCase {
     pub async fn attempt_heal(
         &self,
         pipeline_id: Uuid,
+        stage_id: Uuid,
+        stage_name: &str,
+        stage_image: &str,
+        stage_commands: &[String],
+        error_logs: &str,
+        repository_id: Uuid,
+        commit_id: &str,
+        workspace_path: &Path,
+        allow_external_llm: bool,
+    ) -> Result<HealResult, DomainError> {
+        self.attempt_heal_with_route(
+            pipeline_id,
+            stage_id,
+            stage_name,
+            stage_image,
+            stage_commands,
+            error_logs,
+            repository_id,
+            commit_id,
+            workspace_path,
+            allow_external_llm,
+            None,
+        )
+        .await
+    }
+
+    /// Phase 42-pre V2 — Même flux que [`Self::attempt_heal`] avec surcharge
+    /// optionnelle de route LLM issue de `Repository::llm_routes`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn attempt_heal_with_route(
+        &self,
+        pipeline_id: Uuid,
         _stage_id: Uuid,
         stage_name: &str,
         stage_image: &str,
@@ -124,6 +167,7 @@ impl KageBunshinUseCase {
         _commit_id: &str,
         workspace_path: &Path,
         allow_external_llm: bool,
+        llm_route_override: Option<LlmRoute>,
     ) -> Result<HealResult, DomainError> {
         info!(
             pipeline_id = %pipeline_id,
@@ -131,8 +175,16 @@ impl KageBunshinUseCase {
             "🥷 Kage Bunshin — analyse Sensei en cours..."
         );
 
-        // ── 0. Confidentialité : quel LLM a le droit de voir ce code ? ──
-        let llm = match select_llm("Kage Bunshin", &self.llm, self.local_llm.as_ref(), allow_external_llm) {
+        // ── 0. Routage par dépôt + Confidentialité : quel LLM a le droit de voir ce code ? ──
+        let llm = match resolve_and_select_llm(
+            "Kage Bunshin",
+            LlmTask::KageBunshin,
+            &self.llm,
+            self.llm_router.as_ref(),
+            llm_route_override,
+            self.local_llm.as_ref(),
+            allow_external_llm,
+        ) {
             LlmChoice::Use { llm, .. } => llm,
             LlmChoice::Denied => {
                 warn!(
@@ -792,7 +844,11 @@ J'espère que cela aide !"#;
         let file_path = dir.path().join("src/main.rs");
         std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
         // Fichier avec \r\n (Windows)
-        std::fs::write(&file_path, "fn main() {\r\n    println!(\"hello\");\r\n}\r\n").unwrap();
+        std::fs::write(
+            &file_path,
+            "fn main() {\r\n    println!(\"hello\");\r\n}\r\n",
+        )
+        .unwrap();
 
         let hunks = vec![PatchHunk {
             path: "src/main.rs".into(),
@@ -882,7 +938,11 @@ mod privacy_tests {
     impl LlmService for FakeLlm {
         async fn generate(&self, _: &str, _: &str) -> Result<LlmResponse, DomainError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(LlmResponse { content: "not json".into(), model: "m".into(), duration_ms: 1 })
+            Ok(LlmResponse {
+                content: "not json".into(),
+                model: "m".into(),
+                duration_ms: 1,
+            })
         }
         async fn generate_json(&self, p: &str, s: &str) -> Result<LlmResponse, DomainError> {
             self.json_calls.fetch_add(1, Ordering::SeqCst);

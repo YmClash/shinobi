@@ -203,6 +203,42 @@ impl ChunkRepository for PostgresChunkRepository {
         rows.into_iter().map(row_to_chunk).collect()
     }
 
+    /// Phase 42-pre V2 (3A) — Filtre les chunks par visibilité des dépôts
+    /// (publics + privés dont l'acteur ou son parent est propriétaire/collaborateur).
+    #[instrument(skip(self))]
+    async fn find_by_name_visible(
+        &self,
+        name: &str,
+        actor_ids: &[Uuid],
+    ) -> Result<Vec<StoredChunk>, DomainError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT sc.kind, sc.name, sc.content, sc.start_line, sc.end_line,
+                   sc.file_path, sc.language, sc.embedding
+            FROM semantic_chunks sc
+            JOIN operations o ON o.id = sc.operation_id
+            JOIN repositories r ON r.id = o.repository_id AND r.deleted_at IS NULL
+            WHERE sc.name = $1
+              AND (
+                  r.visibility = 'public'
+                  OR r.owner_id = ANY($2)
+                  OR EXISTS (
+                      SELECT 1 FROM collaborators c
+                      WHERE c.repository_id = r.id AND c.actor_id = ANY($2)
+                  )
+              )
+            ORDER BY sc.file_path, sc.start_line
+            "#,
+        )
+        .bind(name)
+        .bind(actor_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::Persistence(e.to_string()))?;
+
+        rows.into_iter().map(row_to_chunk).collect()
+    }
+
     #[instrument(skip(self))]
     async fn count_by_operation(
         &self,
@@ -267,6 +303,61 @@ impl ChunkRepository for PostgresChunkRepository {
             }
         }
 
+        Ok(results)
+    }
+
+    /// Phase 42-pre V2 (3A) — Recherche sémantique filtrée aux dépôts visibles
+    /// par `actor_ids` (aucune fuite de dépôts privés d'autrui).
+    #[instrument(skip(self, embedding), fields(embedding_dim = embedding.len(), limit, threshold))]
+    async fn search_similar_visible(
+        &self,
+        embedding: &[f32],
+        limit: usize,
+        threshold: f32,
+        actor_ids: &[Uuid],
+    ) -> Result<Vec<SimilarChunk>, DomainError> {
+        let query_vector = Vector::from(embedding.to_vec());
+        let rows = sqlx::query(
+            r#"
+            SELECT sc.kind, sc.name, sc.content, sc.start_line, sc.end_line,
+                   sc.file_path, sc.language, sc.embedding,
+                   1 - (sc.embedding <=> $1::vector) AS similarity
+            FROM semantic_chunks sc
+            JOIN operations o ON o.id = sc.operation_id
+            JOIN repositories r ON r.id = o.repository_id AND r.deleted_at IS NULL
+            WHERE sc.embedding IS NOT NULL
+              AND (
+                  r.visibility = 'public'
+                  OR r.owner_id = ANY($3)
+                  OR EXISTS (
+                      SELECT 1 FROM collaborators c
+                      WHERE c.repository_id = r.id AND c.actor_id = ANY($3)
+                  )
+              )
+            ORDER BY sc.embedding <=> $1::vector
+            LIMIT $2
+            "#,
+        )
+        .bind(&query_vector)
+        .bind(limit as i64)
+        .bind(actor_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::Persistence(format!("Visible semantic search failed: {e}")))?;
+
+        let mut results = Vec::new();
+        for row in rows {
+            let similarity: f64 = row
+                .try_get("similarity")
+                .map_err(|e| DomainError::Persistence(e.to_string()))?;
+            if similarity as f32 >= threshold {
+                let chunk = row_to_chunk(row)?;
+                results.push(SimilarChunk {
+                    chunk,
+                    similarity: similarity as f32,
+                });
+            }
+        }
         Ok(results)
     }
 
