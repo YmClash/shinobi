@@ -386,3 +386,47 @@
   border: 1px solid var(--border);
   border-radius: 8px;
 }
+
+/* Visibility toggle & inline confirmation 👁️🔒 */
+.st-action-btn {
+  flex-shrink: 0;
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 0.44rem 0.85rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--foreground);
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+}
+
+.st-action-btn:hover:not(:disabled) {
+  background: color-mix(in oklch, var(--foreground) 8%, transparent);
+}
+
+.st-action-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.st-action-btn-warn {
+  border-color: oklch(0.72 0.15 70 / 0.65);
+  background: oklch(0.72 0.15 70 / 0.18);
+  color: var(--foreground);
+}
+
+.st-action-btn-warn:hover:not(:disabled) {
+  background: oklch(0.72 0.15 70 / 0.3);
+}
+
+.st-confirm-box {
+  margin-top: 0.4rem;
+}
+
+.st-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.65rem;
+}

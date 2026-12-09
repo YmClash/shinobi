@@ -18,6 +18,7 @@ use uuid::Uuid;
 use domain::entities::branch_protection::{sanitize_patterns, BranchProtectionRules};
 use domain::entities::llm_routing::{LlmRoute, RepoLlmRoutes};
 use domain::entities::merge_guard::MergeGuardRules;
+use domain::entities::repository::Visibility;
 use domain::errors::DomainError;
 use domain::ports::repo_repository::RepoRepository;
 
@@ -184,6 +185,45 @@ impl UpdateRepoSettingsUseCase {
         );
         Ok(routes.clone())
     }
+
+    /// Phase 42-pre V2 — Bascule la visibilité du dépôt (`public` ↔ `private`).
+    ///
+    /// Option 1A + 2A : autorisé même si des forks existent (ils restent
+    /// indépendants) et laisse `allow_external_llm` sous le contrôle explicite
+    /// du propriétaire.
+    ///
+    /// # Errors
+    /// - `Forbidden` : l'acteur n'est pas owner du dépôt.
+    /// - `NotFound` : dépôt inexistant.
+    #[instrument(skip(self))]
+    pub async fn set_visibility(
+        &self,
+        actor_id: &Uuid,
+        repository_id: &Uuid,
+        visibility: Visibility,
+    ) -> Result<Visibility, DomainError> {
+        let role = self.repo_repo.get_role(actor_id, repository_id).await?;
+        if role.as_deref() != Some("owner") {
+            return Err(DomainError::Forbidden(
+                "Seul le propriétaire peut modifier la visibilité du dépôt".to_string(),
+            ));
+        }
+
+        if !self.repo_repo.update_visibility(repository_id, visibility).await? {
+            return Err(DomainError::NotFound {
+                entity_type: "Repository",
+                id: *repository_id,
+            });
+        }
+
+        info!(
+            actor_id = %actor_id,
+            repository_id = %repository_id,
+            visibility = visibility.as_sql_str(),
+            "👁️ Visibilité du dépôt mise à jour"
+        );
+        Ok(visibility)
+    }
 }
 
 #[cfg(test)]
@@ -201,6 +241,7 @@ mod tests {
         guards: Mutex<Vec<MergeGuardRules>>,
         protections: Mutex<Vec<BranchProtectionRules>>,
         llm_routes: Mutex<Vec<RepoLlmRoutes>>,
+        visibilities: Mutex<Vec<Visibility>>,
     }
 
     #[async_trait]
@@ -239,6 +280,10 @@ mod tests {
             self.llm_routes.lock().unwrap().push(routes.clone());
             Ok(true)
         }
+        async fn update_visibility(&self, _: &Uuid, visibility: Visibility) -> Result<bool, DomainError> {
+            self.visibilities.lock().unwrap().push(visibility);
+            Ok(true)
+        }
     }
 
     fn uc(role: Option<&str>) -> (UpdateRepoSettingsUseCase, Arc<MockRepoRepo>) {
@@ -248,6 +293,7 @@ mod tests {
             guards: Mutex::new(vec![]),
             protections: Mutex::new(vec![]),
             llm_routes: Mutex::new(vec![]),
+            visibilities: Mutex::new(vec![]),
         });
         (UpdateRepoSettingsUseCase::new(repo.clone()), repo)
     }
@@ -376,5 +422,34 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, DomainError::BusinessRule(_)));
         assert!(owner_repo.llm_routes.lock().unwrap().is_empty());
+    }
+
+    // ── Visibilité du dépôt (public ↔ private) ──
+
+    #[tokio::test]
+    async fn owner_can_toggle_visibility_and_non_owner_is_forbidden() {
+        let (owner_uc, owner_repo) = uc(Some("owner"));
+        assert_eq!(
+            owner_uc.set_visibility(&Uuid::new_v4(), &Uuid::new_v4(), Visibility::Private).await.unwrap(),
+            Visibility::Private
+        );
+        assert_eq!(
+            owner_uc.set_visibility(&Uuid::new_v4(), &Uuid::new_v4(), Visibility::Public).await.unwrap(),
+            Visibility::Public
+        );
+        assert_eq!(
+            *owner_repo.visibilities.lock().unwrap(),
+            vec![Visibility::Private, Visibility::Public]
+        );
+
+        for role in [Some("maintainer"), None] {
+            let (other_uc, other_repo) = uc(role);
+            let err = other_uc
+                .set_visibility(&Uuid::new_v4(), &Uuid::new_v4(), Visibility::Public)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, DomainError::Forbidden(_)));
+            assert!(other_repo.visibilities.lock().unwrap().is_empty());
+        }
     }
 }

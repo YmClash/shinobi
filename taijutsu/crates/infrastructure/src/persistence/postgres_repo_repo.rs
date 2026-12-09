@@ -472,4 +472,23 @@ impl RepoRepository for PostgresRepoRepository {
         .map_err(|e| DomainError::Persistence(e.to_string()))?;
         Ok(res.rows_affected() > 0)
     }
+
+    /// Phase 42-pre V2 — bascule de visibilité (`public` ↔ `private`).
+    #[instrument(skip(self))]
+    async fn update_visibility(
+        &self,
+        repo_id: &Uuid,
+        visibility: Visibility,
+    ) -> Result<bool, DomainError> {
+        let res = sqlx::query(
+            "UPDATE repositories SET visibility = $2::visibility \
+             WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(repo_id)
+        .bind(visibility.as_sql_str())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Persistence(e.to_string()))?;
+        Ok(res.rows_affected() > 0)
+    }
 }

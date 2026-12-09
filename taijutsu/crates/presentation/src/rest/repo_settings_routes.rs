@@ -24,6 +24,7 @@ use domain::entities::llm_routing::{
     LlmRoute, RepoLlmRoutes, RepoLlmRoutesInput, ServerDefaultRoutes,
 };
 use domain::entities::merge_guard::CiGuardMode;
+use domain::entities::repository::Visibility;
 use domain::errors::DomainError;
 
 use crate::errors::AppError;
@@ -50,6 +51,8 @@ pub struct UpdateRepoSettingsBody {
     /// Phase 42-pre V2 — Surcharges de routage LLM (remplace l'objet entier ;
     /// `{}` réinitialise vers les routes globales du serveur).
     pub llm_routes: Option<RepoLlmRoutesInput>,
+    /// Phase 42-pre V2 — Visibilité du dépôt (`public` ↔ `private`).
+    pub visibility: Option<Visibility>,
 }
 
 /// Réponse de `GET /api/v1/llm/providers` (Phase 42-pre V2 — Option 2A).
@@ -145,8 +148,15 @@ pub(crate) async fn update_repo_settings_handler(
             .await?;
     }
 
+    // Phase 42-pre V2 — Visibilité du dépôt (`public` ↔ `private`).
+    let mut visibility = repository.visibility;
+    if let Some(next_visibility) = body.visibility {
+        visibility = uc.set_visibility(&actor, &repository.id, next_visibility).await?;
+    }
+
     Ok(Json(serde_json::json!({
         "repository_id": repository.id,
+        "visibility": visibility,
         "allow_external_llm": allow_external_llm,
         "ci_guard_mode": guards.ci_mode,
         "require_ci_green": guards.require_ci_green(),
@@ -179,6 +189,12 @@ mod tests {
         .unwrap();
         let clean: RepoLlmRoutes = parsed.llm_routes.unwrap().into();
         assert_eq!(serde_json::to_string(&clean).unwrap(), r#"{"default":"ollama"}"#);
+
+        // Visibilité : `public` / `private` acceptés, valeur inconnue rejetée (422)
+        let vis: UpdateRepoSettingsBody =
+            serde_json::from_str(r#"{"visibility": "private"}"#).unwrap();
+        assert_eq!(vis.visibility, Some(Visibility::Private));
+        assert!(serde_json::from_str::<UpdateRepoSettingsBody>(r#"{"visibility": "internal"}"#).is_err());
     }
 
     #[test]

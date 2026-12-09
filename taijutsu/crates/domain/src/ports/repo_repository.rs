@@ -135,4 +135,16 @@ pub trait RepoRepository: Send + Sync {
     ) -> Result<bool, DomainError> {
         Err(DomainError::Internal("update_branch_protection non implémenté".into()))
     }
+
+    // ── Phase 42-pre V2 — Visibilité du dépôt (public ↔ private) 👁️ ──
+
+    /// Met à jour la visibilité d'un dépôt (`public` ↔ `private`).
+    /// Retourne `true` si le dépôt existe. Défaut : non supporté (mocks).
+    async fn update_visibility(
+        &self,
+        _repo_id: &Uuid,
+        _visibility: crate::entities::repository::Visibility,
+    ) -> Result<bool, DomainError> {
+        Err(DomainError::Internal("update_visibility non implémenté".into()))
+    }
 }

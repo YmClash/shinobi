@@ -17,7 +17,12 @@ import { encodePathSegments } from "./explorer-api";
 /** Phase D1 — Mode de la protection CI (miroir de `CiGuardMode`). */
 export type CiGuardMode = "off" | "green_if_present" | "green_required";
 
+/** Visibilité du dépôt (`public` ↔ `private`). */
+export type RepoVisibility = "public" | "private";
+
 export interface UpdateRepoSettingsRequest {
+  /** Visibilité du dépôt (`public` ou `private`). */
+  visibility?: RepoVisibility;
   /** Autorise l'envoi du code/logs à un fournisseur LLM externe. */
   allow_external_llm?: boolean;
   /** Phase D1 : mode de la protection CI (prioritaire sur `require_ci_green`). */
@@ -37,6 +42,7 @@ export interface UpdateRepoSettingsRequest {
 
 export interface RepoSettingsResponse {
   repository_id: string;
+  visibility: RepoVisibility;
   allow_external_llm: boolean;
   ci_guard_mode: CiGuardMode;
   /** @deprecated Phase D1 — `ci_guard_mode !== "off"`. */

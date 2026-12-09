@@ -22,6 +22,7 @@ import {
 } from "@/lib/repo-settings-api";
 import { BranchProtectionCard } from "@/components/settings/branch-protection-card";
 import { LlmRoutingCard } from "@/components/settings/llm-routing-card";
+import { VisibilityCard } from "@/components/settings/visibility-card";
 
 const CI_MODES: { value: CiGuardMode; label: string; desc: string }[] = [
   { value: "off", label: "Off", desc: "CI statuses never block the merge." },
@@ -178,6 +179,16 @@ export default function GeneralSettingsPage() {
       )}
 
       {repo && (
+        <VisibilityCard
+          owner={params.owner}
+          repo={params.repo}
+          repository={repo}
+          isOwner={isOwner}
+          onUpdated={(patch) => setRepo((r) => (r ? { ...r, ...patch } : r))}
+        />
+      )}
+
+      {repo && (
         <section className="st-card" aria-labelledby="st-privacy-title">
           <div className="st-card-head">
             <div>
@@ -224,6 +235,14 @@ export default function GeneralSettingsPage() {
               <span className="st-switch-thumb" />
             </button>
           </div>
+
+          {repo.visibility === "private" && enabled && (
+            <p className="st-warn" id="st-private-external-llm-warning" role="status">
+              ⚠️ <strong>Private repository with external LLM enabled:</strong> private code,
+              diffs, CI logs and Sensei context may be sent to external providers. Disable this
+              toggle to keep all AI processing local (Ollama).
+            </p>
+          )}
 
           {!isOwner && (
             <p className="st-note">
