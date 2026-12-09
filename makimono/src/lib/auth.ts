@@ -3,7 +3,7 @@
 // JWT token management + API calls for register/login/me/tokens
 // ═══════════════════════════════════════════════════════════════
 
-import { getBaseUrl } from "./api";
+import { getBaseUrl, SHINOBI_JWT_KEY } from "./api";
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -43,13 +43,28 @@ export interface PatListResponse {
 
 // ── Token Storage ────────────────────────────────────────────
 
-const TOKEN_KEY = "shinobi_jwt";
+const TOKEN_KEY = SHINOBI_JWT_KEY;
 const USER_KEY = "shinobi_user";
 
-/** Persiste le JWT dans localStorage. */
+/** Synchronise le cookie miroir (SameSite=Lax) pour les Server Components (dépôts privés). */
+function syncJwtCookie(token: string | null): void {
+  if (typeof document === "undefined") return;
+  const secure =
+    typeof window !== "undefined" && window.location.protocol === "https:"
+      ? "; Secure"
+      : "";
+  if (token) {
+    document.cookie = `${TOKEN_KEY}=${encodeURIComponent(token)}; Path=/; Max-Age=604800; SameSite=Lax${secure}`;
+  } else {
+    document.cookie = `${TOKEN_KEY}=; Path=/; Max-Age=0; SameSite=Lax${secure}`;
+  }
+}
+
+/** Persiste le JWT dans localStorage + cookie miroir SSR. */
 export function setToken(token: string): void {
   if (typeof window !== "undefined") {
     localStorage.setItem(TOKEN_KEY, token);
+    syncJwtCookie(token);
   }
 }
 
@@ -59,11 +74,12 @@ export function getToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
 }
 
-/** Supprime le JWT. */
+/** Supprime le JWT (localStorage + cookie SSR). */
 export function clearToken(): void {
   if (typeof window !== "undefined") {
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(USER_KEY);
+    syncJwtCookie(null);
   }
 }
 

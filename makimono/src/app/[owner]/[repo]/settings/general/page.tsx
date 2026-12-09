@@ -21,6 +21,7 @@ import {
   type JutsuConfigPresence,
 } from "@/lib/repo-settings-api";
 import { BranchProtectionCard } from "@/components/settings/branch-protection-card";
+import { LlmRoutingCard } from "@/components/settings/llm-routing-card";
 
 const CI_MODES: { value: CiGuardMode; label: string; desc: string }[] = [
   { value: "off", label: "Off", desc: "CI statuses never block the merge." },
@@ -184,7 +185,8 @@ export default function GeneralSettingsPage() {
                 🔒 AI Privacy
               </h2>
               <p className="st-card-sub">
-                Controls where Kage Bunshin (auto-healing) may send your code.
+                Controls whether Shinobi AI agents (Sensei, Oracle, Kage Bunshin, Swarm) may send
+                code to external LLM providers.
               </p>
             </div>
             <span
@@ -201,11 +203,11 @@ export default function GeneralSettingsPage() {
                 Allow external LLM providers
               </label>
               <p className="st-row-desc">
-                When enabled, the failing stage&apos;s source files and error logs
-                are sent to a <strong>third-party provider</strong> (e.g. Gemini).
-                When disabled, Kage Bunshin only uses the local model — or skips
-                the heal if none is available. Your code never leaves your
-                infrastructure.
+                When enabled, diffs, source files, CI error logs and Sensei chat context may be sent
+                to <strong>external providers</strong> (Gemini, OpenAI, DeepSeek, or{" "}
+                <code>vllm</code> / LM Studio endpoints — treated as external by default). When
+                disabled, every agent falls back to local <strong>Ollama</strong> — or skips if no
+                local model is available. Your code never leaves your infrastructure.
               </p>
             </div>
 
@@ -230,6 +232,17 @@ export default function GeneralSettingsPage() {
           )}
           {error && <p className="st-error">⚠️ {error}</p>}
         </section>
+      )}
+
+      {/* Phase 42-pre V2 — Surcharge du routage LLM par dépôt */}
+      {repo && (
+        <LlmRoutingCard
+          owner={params.owner}
+          repo={params.repo}
+          repository={repo}
+          isOwner={isOwner}
+          onUpdated={(patch) => setRepo((r) => (r ? { ...r, ...patch } : r))}
+        />
       )}
 
       {repo && (

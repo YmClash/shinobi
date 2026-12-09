@@ -207,6 +207,22 @@ export interface ScoreHistoryResponse {
 
 // ── Repository Types (Phase 5 — Forge Sociale) ───────────────
 
+/** Route LLM logique par tâche ou par dépôt (Phase 42-pre V2). */
+export type LlmRoute = "ollama" | "gemini" | "openai" | "deepseek" | "vllm" | "auto";
+
+/** Tâches IA surchargeables sur un dépôt (Phase 42-pre V2). */
+export type LlmTaskKey = "oracle" | "sensei" | "kage_bunshin" | "sannin" | "ronin";
+
+/** Surcharges de routage LLM stockées par dépôt (`repositories.llm_routes`). */
+export interface RepoLlmRoutes {
+  default?: LlmRoute;
+  oracle?: LlmRoute;
+  sensei?: LlmRoute;
+  kage_bunshin?: LlmRoute;
+  sannin?: LlmRoute;
+  ronin?: LlmRoute;
+}
+
 export interface Repository {
   id: string;
   owner_id: string;
@@ -241,6 +257,8 @@ export interface Repository {
   protected_owner_can_push?: boolean;
   /** Merge Guard : le veto du Swarm bloque le merge (Phase 43-D). */
   swarm_veto_blocks?: boolean;
+  /** Phase 42-pre V2 — surcharges de routage LLM par tâche (`{}` = routes serveur). */
+  llm_routes?: RepoLlmRoutes;
 }
 
 export interface RepositoriesResponse {
@@ -269,17 +287,39 @@ export class ApiError extends Error {
   }
 }
 
+/** Clé partagée localStorage + cookie SSR (SameSite=Lax) pour le JWT. */
+export const SHINOBI_JWT_KEY = "shinobi_jwt";
+
+/** Lit le JWT côté navigateur (retourne `null` en SSR). */
+export function readClientToken(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return localStorage.getItem(SHINOBI_JWT_KEY);
+  } catch {
+    return null;
+  }
+}
+
 // ── Fetch helper ─────────────────────────────────────────────
 
-async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
+async function apiFetch<T>(
+  path: string,
+  options?: RequestInit,
+  token?: string | null,
+): Promise<T> {
   // Préfixe l'URL avec le base URL si on est côté serveur
   const url = `${getBaseUrl()}${path}`;
+  const effectiveToken = token !== undefined ? token : readClientToken();
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(options?.headers as Record<string, string> | undefined),
+  };
+  if (effectiveToken && !headers["Authorization"] && !headers["authorization"]) {
+    headers["Authorization"] = `Bearer ${effectiveToken}`;
+  }
   const res = await fetch(url, {
     ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...options?.headers,
-    },
+    headers,
   });
 
   if (!res.ok) {
@@ -304,14 +344,17 @@ export async function listOperations(
   repoPrefix: string,
   limit = 50,
   contentId?: string,
+  token?: string | null,
 ): Promise<OperationsResponse> {
   const query = new URLSearchParams({ limit: String(limit) });
   if (contentId) {
     query.set("content_id", contentId);
   }
-  return apiFetch<OperationsResponse>(`${repoPrefix}/operations?${query.toString()}`, {
-    cache: "no-store",
-  });
+  return apiFetch<OperationsResponse>(
+    `${repoPrefix}/operations?${query.toString()}`,
+    { cache: "no-store" },
+    token,
+  );
 }
 
 export async function getOperation(repoPrefix: string, id: string): Promise<Operation> {
@@ -386,18 +429,10 @@ export async function createOperation(
   repoPrefix: string,
   body: CreateOperationRequest,
 ): Promise<Operation> {
-  const res = await fetch(`${repoPrefix}/operations`, {
+  return apiFetch<Operation>(`${repoPrefix}/operations`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-
-  if (!res.ok) {
-    const text = await res.text().catch(() => "Unknown error");
-    throw new ApiError(res.status, text);
-  }
-
-  return res.json() as Promise<Operation>;
 }
 
 // ── Oracle Reviews (Phase 9) ─────────────────────────────────
@@ -405,8 +440,9 @@ export async function createOperation(
 export async function getOperationReviews(
   repoPrefix: string,
   id: string,
+  token?: string | null,
 ): Promise<ReviewsResponse> {
-  return apiFetch<ReviewsResponse>(`${repoPrefix}/operations/${id}/reviews`);
+  return apiFetch<ReviewsResponse>(`${repoPrefix}/operations/${id}/reviews`, undefined, token);
 }
 
 // ── Score History (Phase 9.2 — Sparkline) ────────────────────
@@ -417,19 +453,29 @@ export async function getScoreHistory(limit = 10): Promise<ScoreHistoryResponse>
 
 // ── Repository API (Phase 5 — Forge Sociale) ─────────────────
 
-/** Liste les dépôts d'un acteur par handle. */
+/** Liste les dépôts d'un acteur par handle (inclut les privés si propriétaire/collaborateur). */
 export async function listRepositories(
   handle: string,
+  token?: string | null,
 ): Promise<RepositoriesResponse> {
-  return apiFetch<RepositoriesResponse>(`/api/v1/actors/${encodeURIComponent(handle)}/repos`);
+  return apiFetch<RepositoriesResponse>(
+    `/api/v1/actors/${encodeURIComponent(handle)}/repos`,
+    { cache: "no-store" },
+    token,
+  );
 }
 
 /** Récupère les métadonnées d'un dépôt par owner/name. */
 export async function getRepository(
   owner: string,
   repo: string,
+  token?: string | null,
 ): Promise<Repository> {
-  return apiFetch<Repository>(`/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`);
+  return apiFetch<Repository>(
+    `/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+    { cache: "no-store" },
+    token,
+  );
 }
 
 /** Crée un nouveau dépôt. Retourne 201 Created ou 409 Conflict. */
@@ -553,23 +599,38 @@ export interface SenseiModelsResponse {
   provider?: string;
 }
 
-/** Récupère la liste des modèles installés sur Ollama #2 (Sensei). 🔒 Auth requise. */
-export async function getSenseiModels(token?: string | null): Promise<SenseiModelsResponse> {
+/** Récupère les modèles du fournisseur Sensei effectif (pour le dépôt si fourni). 🔒 Auth requise. */
+export async function getSenseiModels(
+  token?: string | null,
+  repoCtx?: { owner: string; repo: string },
+): Promise<SenseiModelsResponse> {
   const headers: Record<string, string> = {};
   if (token) headers["Authorization"] = `Bearer ${token}`;
-  const res = await fetch(`${getBaseUrl()}/api/v1/sensei/models`, { headers });
+  const qs = repoCtx
+    ? `?owner=${encodeURIComponent(repoCtx.owner)}&repo=${encodeURIComponent(repoCtx.repo)}`
+    : "";
+  const res = await fetch(`${getBaseUrl()}/api/v1/sensei/models${qs}`, {
+    headers,
+    cache: "no-store",
+  });
   if (!res.ok) throw new Error(`Models fetch failed: ${res.status}`);
   return res.json();
 }
 
 /** Pré-charge un modèle dans la RAM d'Ollama (élimine le cold-start ~30s). 🔒 Auth requise. */
-export async function warmupSenseiModel(model: string, token?: string | null): Promise<void> {
+export async function warmupSenseiModel(
+  model: string,
+  token?: string | null,
+  repoCtx?: { owner: string; repo: string },
+): Promise<void> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (token) headers["Authorization"] = `Bearer ${token}`;
   const res = await fetch(`${getBaseUrl()}/api/v1/sensei/warmup`, {
     method: "POST",
     headers,
-    body: JSON.stringify({ model }),
+    body: JSON.stringify(
+      repoCtx ? { model, owner: repoCtx.owner, repo: repoCtx.repo } : { model },
+    ),
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "");

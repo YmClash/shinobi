@@ -26,6 +26,7 @@ import {
   login as apiLogin,
   register as apiRegister,
 } from "@/lib/auth";
+import { invalidateCacheByPrefix } from "@/lib/cache";
 
 // ── Context ──────────────────────────────────────────────────
 
@@ -71,7 +72,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   // Validate token against API — setState uniquement dans les callbacks asynchrones.
   useEffect(() => {
-    if (!getToken()) return;
+    const existingToken = getToken();
+    if (!existingToken) return;
+    // Synchronise le cookie SSR pour les sessions déjà connectées (dépôts privés).
+    setToken(existingToken);
     let cancelled = false;
     fetchMe()
       .then((actor) => {
@@ -91,7 +95,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // Connexion hors provider (callback OAuth GitHub) : la page émet `auth-change`
   // après avoir stocké le JWT → on relit le stockage (Phase D3, aucun écouteur avant).
   useEffect(() => {
-    const onAuthChange = () => setResolved({ user: getToken() ? getStoredUser() : null });
+    const onAuthChange = () => {
+      invalidateCacheByPrefix("repos:");
+      invalidateCacheByPrefix("repo:");
+      setResolved({ user: getToken() ? getStoredUser() : null });
+    };
     window.addEventListener("auth-change", onAuthChange);
     return () => window.removeEventListener("auth-change", onAuthChange);
   }, []);
@@ -105,6 +113,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const result = await apiLogin({ email, password });
     setToken(result.token);
     setStoredUser(result.actor);
+    invalidateCacheByPrefix("repos:");
+    invalidateCacheByPrefix("repo:");
     setUser(result.actor);
   }, [setUser]);
 
@@ -118,6 +128,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const result = await apiRegister(data);
       setToken(result.token);
       setStoredUser(result.actor);
+      invalidateCacheByPrefix("repos:");
+      invalidateCacheByPrefix("repo:");
       setUser(result.actor);
     },
     [setUser]
@@ -125,6 +137,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = useCallback(() => {
     clearToken();
+    invalidateCacheByPrefix("repos:");
+    invalidateCacheByPrefix("repo:");
     setUser(null);
   }, [setUser]);
 

@@ -3,7 +3,7 @@
 // Types and fetch helpers for the Code Explorer routes
 // ═══════════════════════════════════════════════════════════════
 
-import { buildRepoPrefix, getBaseUrl } from "./api";
+import { buildRepoPrefix, getBaseUrl, readClientToken } from "./api";
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -78,13 +78,18 @@ export async function exploreTree(
   owner: string,
   repo: string,
   revision: string,
-  path: string = ""
+  path: string = "",
+  token?: string | null,
 ): Promise<ExplorerResponse> {
   const prefix = buildRepoPrefix(owner, repo);
   const pathParam = path ? `?path=${encodeURIComponent(path)}` : "";
   const url = `${getBaseUrl()}${prefix}/tree/${encodePathSegments(revision)}${pathParam}`;
+  const effectiveToken = token !== undefined ? token : readClientToken();
+  const headers: Record<string, string> = {};
+  if (effectiveToken) headers["Authorization"] = `Bearer ${effectiveToken}`;
 
   const res = await fetch(url, {
+    headers,
     cache: "no-store",
   });
   if (!res.ok) {
@@ -99,11 +104,17 @@ export async function exploreTree(
  */
 export async function listRefs(
   owner: string,
-  repo: string
+  repo: string,
+  token?: string | null,
 ): Promise<RefsResponse> {
   const prefix = buildRepoPrefix(owner, repo);
   const url = `${getBaseUrl()}${prefix}/refs`;
+  const effectiveToken = token !== undefined ? token : readClientToken();
+  const headers: Record<string, string> = {};
+  if (effectiveToken) headers["Authorization"] = `Bearer ${effectiveToken}`;
+
   const res = await fetch(url, {
+    headers,
     cache: "no-store",
   });
   if (!res.ok) {

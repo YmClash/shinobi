@@ -13,6 +13,7 @@
 
 import React from "react";
 import type { Metadata } from "next";
+import { cookies } from "next/headers";
 import Link from "next/link";
 import {
   Search,
@@ -23,7 +24,7 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { exploreTree, listRefs, buildBreadcrumbs, buildTreeUrl, resolveRevisionAndPath } from "@/lib/explorer-api";
-import { getRepository, listOperations, getOperationReviews, buildRepoPrefix, getGitCloneUrl } from "@/lib/api";
+import { getRepository, listOperations, getOperationReviews, buildRepoPrefix, getGitCloneUrl, SHINOBI_JWT_KEY } from "@/lib/api";
 import BreadcrumbNav from "@/components/explorer/BreadcrumbNav";
 import BranchSelector from "@/components/explorer/BranchSelector";
 import FileBrowser from "@/components/explorer/FileBrowser";
@@ -98,9 +99,10 @@ function detectPrimaryLanguage(entries: { name: string }[]): string | null {
 
 export default async function ExplorerPage({ params }: PageProps) {
   const { owner, repo, tree } = await params;
+  const token = (await cookies()).get(SHINOBI_JWT_KEY)?.value ?? null;
 
   // ── Fetch refs en premier (nécessaire pour résoudre la revision) ──
-  const refsData = await listRefs(owner, repo).catch(() => ({
+  const refsData = await listRefs(owner, repo, token).catch(() => ({
     branches: [] as { name: string; target: string }[],
     tags: [] as { name: string; target: string }[],
     total: 0,
@@ -125,11 +127,11 @@ export default async function ExplorerPage({ params }: PageProps) {
   // ── Fetch parallèle ──────────────────────────────────────────
   const [explorerData, repoData, opsData, revOpsData] =
     await Promise.allSettled([
-      exploreTree(owner, repo, revision, filePath),
-      getRepository(owner, repo),
-      listOperations(repoPrefix, 1), // total_count + dernière opération du dépôt
+      exploreTree(owner, repo, revision, filePath, token),
+      getRepository(owner, repo, token),
+      listOperations(repoPrefix, 1, undefined, token), // total_count + dernière opération du dépôt
       revisionSha
-        ? listOperations(repoPrefix, 1, revisionSha)
+        ? listOperations(repoPrefix, 1, revisionSha, token)
         : Promise.resolve(null),
     ]);
 
@@ -160,7 +162,7 @@ export default async function ExplorerPage({ params }: PageProps) {
 
   if (opForReview) {
     try {
-      const reviewsData = await getOperationReviews(repoPrefix, opForReview.id);
+      const reviewsData = await getOperationReviews(repoPrefix, opForReview.id, token);
       if (reviewsData.reviews.length > 0) {
         const bestReview = reviewsData.reviews[0];
         oracleScore = bestReview.score !== null
@@ -219,8 +221,29 @@ export default async function ExplorerPage({ params }: PageProps) {
   // ── Breadcrumb ────────────────────────────────────────────────
   const crumbs = buildBreadcrumbs(owner, repo, revision, filePath);
 
-  // ── Erreur VCS ────────────────────────────────────────────────
+  // ── Erreur VCS / Accès dépôt privé ────────────────────────────
   if (explorerData.status === "rejected") {
+    // Si même les métadonnées du dépôt ont échoué (ex. 404 sur dépôt privé non autorisé
+    // ou inexistant), ne pas afficher « Dépôt vide ».
+    if (!repoMeta) {
+      return (
+        <div className="ex-page">
+          <div className="ex-empty-repo">
+            <div className="ex-empty-icon" aria-hidden="true">🔒</div>
+            <h1 className="ex-empty-title">Dépôt introuvable ou accès refusé</h1>
+            <p className="ex-empty-subtitle">
+              Ce dépôt n&apos;existe pas ou est privé. Connectez-vous avec un compte autorisé pour y accéder.
+            </p>
+            <div className="mt-4">
+              <Link href="/forge" className="ex-step-link">
+                ← Retour à La Forge
+              </Link>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     const errMsg = String(explorerData.reason).toLowerCase();
 
     // Dépôt vide : révision introuvable (pas de commits encore)

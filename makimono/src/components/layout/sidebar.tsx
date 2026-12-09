@@ -131,7 +131,9 @@ export function Sidebar() {
               href={repoPath}
               className={`sidebar-repo-item ${isActive ? "active" : ""}`}
             >
-              <span className="sidebar-repo-icon">📦</span>
+              <span className="sidebar-repo-icon" title={repo.visibility === "private" ? "Dépôt privé" : "Dépôt public"}>
+                {repo.visibility === "private" ? "🔒" : "📦"}
+              </span>
               {!collapsed && (
                 <span className="sidebar-repo-name">{repo.display_name}</span>
               )}

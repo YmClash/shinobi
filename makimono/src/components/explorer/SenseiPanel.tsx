@@ -114,43 +114,46 @@ export default function SenseiPanel({
   const filename = filePath.split("/").pop() ?? filePath;
   const lineCount = fileContent.split("\n").length;
 
-  // Auto-focus input + fetch models when panel opens
+  // Auto-focus input + fetch effective Sensei models for (owner, repo) when panel opens
   useEffect(() => {
-    if (isOpen) {
-      setTimeout(() => inputRef.current?.focus(), 200);
-      const token = getToken();
-      // Charger la liste des modèles et déclencher le warmup du modèle actif
-      getSenseiModels(token)
-        .then((data) => {
-          setAvailableModels(data.models);
-          if (!activeModel && data.active) {
-            setActiveModel(data.active);
-          }
-          // Auto-warmup du modèle actif à l'ouverture
-          const modelToWarm = activeModel || data.active;
-          if (modelToWarm) {
-            setIsWarmingUp(true);
-            warmupSenseiModel(modelToWarm, token)
-              .catch(() => {}) // silencieux
-              .finally(() => setIsWarmingUp(false));
-          }
-        })
-        .catch(() => {}); // silencieux si Sensei est désactivé
-    }
-  }, [isOpen]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (!isOpen) return;
+    let cancelled = false;
+    setTimeout(() => inputRef.current?.focus(), 200);
+    const token = getToken();
+    const repoCtx = { owner, repo };
+    // Charger le modèle effectif du dépôt (route par dépôt + Privacy Shield) et déclencher le warmup
+    getSenseiModels(token, repoCtx)
+      .then((data) => {
+        if (cancelled) return;
+        setAvailableModels(data.models);
+        setActiveModel(data.active || null);
+        if (data.active) {
+          setIsWarmingUp(true);
+          warmupSenseiModel(data.active, token, repoCtx)
+            .catch(() => {}) // silencieux
+            .finally(() => {
+              if (!cancelled) setIsWarmingUp(false);
+            });
+        }
+      })
+      .catch(() => {}); // silencieux si Sensei est désactivé
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, owner, repo]);
 
   // Handler pour changer de modèle
   const handleModelChange = useCallback(async (modelName: string) => {
     setActiveModel(modelName);
     setIsWarmingUp(true);
     try {
-      await warmupSenseiModel(modelName, getToken());
+      await warmupSenseiModel(modelName, getToken(), { owner, repo });
     } catch {
       // silencieux
     } finally {
       setIsWarmingUp(false);
     }
-  }, []);
+  }, [owner, repo]);
 
   // Scroll to bottom on new message
   useEffect(() => {
@@ -251,6 +254,9 @@ export default function SenseiPanel({
         },
         {
           onContext: (sources, oracleScore, oracleSummary, llm) => {
+            if (llm?.model) {
+              setActiveModel(llm.model);
+            }
             // Update the assistant message with context metadata
             setMessages((prev) =>
               prev.map((msg) =>
@@ -337,7 +343,7 @@ export default function SenseiPanel({
           <div className="sensei-header-left">
             <Sparkles size={18} className="sensei-icon-sparkle" />
             <span className="sensei-title">Sensei 先生</span>
-            {availableModels.length > 0 ? (
+            {availableModels.length > 1 ? (
               <select
                 className="sensei-model-select"
                 value={activeModel || ""}
@@ -347,10 +353,22 @@ export default function SenseiPanel({
               >
                 {availableModels.map((m) => (
                   <option key={m.name} value={m.name}>
-                    {m.name} ({(m.size / 1e9).toFixed(1)} GB)
+                    {m.size > 0
+                      ? `${m.name} (${(m.size / 1e9).toFixed(1)} GB)`
+                      : m.provider
+                        ? `${m.provider} · ${m.name}`
+                        : m.name}
                   </option>
                 ))}
               </select>
+            ) : availableModels.length === 1 ? (
+              <span className="sensei-model-badge" title="Modèle effectif pour ce dépôt">
+                {availableModels[0].size > 0
+                  ? `${availableModels[0].name} (${(availableModels[0].size / 1e9).toFixed(1)} GB)`
+                  : availableModels[0].provider
+                    ? `${availableModels[0].provider} · ${availableModels[0].name}`
+                    : availableModels[0].name}
+              </span>
             ) : activeModel ? (
               <span className="sensei-model-badge">{activeModel}</span>
             ) : null}

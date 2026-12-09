@@ -322,3 +322,67 @@
   background: transparent; color: var(--foreground); min-width: 12rem;
 }
 .st-inline-form .st-seg-btn { border: 1px solid var(--border); border-radius: 8px; }
+
+/* Phase 42-pre V2 — LLM Routing par dépôt 🧠🔌 */
+.st-badge-neutral {
+  background: color-mix(in oklch, var(--foreground) 10%, transparent);
+  color: var(--foreground);
+}
+
+.st-route-control {
+  flex-shrink: 0;
+}
+
+.st-select {
+  font-size: 0.8rem;
+  font-weight: 500;
+  padding: 0.42rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--background);
+  color: var(--foreground);
+  min-width: 15.5rem;
+  max-width: 20rem;
+  cursor: pointer;
+  transition: border-color 0.15s, opacity 0.15s;
+}
+
+.st-select option {
+  background: var(--background);
+  color: var(--foreground);
+}
+
+.st-select:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.st-select:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.st-privacy-block-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  margin-top: 0.4rem;
+  padding: 0.18rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: oklch(0.78 0.15 70 / 0.16);
+  color: oklch(0.82 0.14 70);
+  border: 1px solid oklch(0.72 0.15 70 / 0.35);
+}
+
+.st-card-actions {
+  margin-top: 0.85rem;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.st-card-actions .st-seg-btn {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}

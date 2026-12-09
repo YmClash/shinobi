@@ -4,7 +4,13 @@
 // Phase D1 — Mode CI des Merge Guards + détection de jutsu.yml
 // ═══════════════════════════════════════════════════════════════
 
-import { getBaseUrl, buildRepoPrefix } from "./api";
+import {
+  getBaseUrl,
+  buildRepoPrefix,
+  type LlmRoute,
+  type LlmTaskKey,
+  type RepoLlmRoutes,
+} from "./api";
 import { authHeaders } from "./auth";
 import { encodePathSegments } from "./explorer-api";
 
@@ -25,6 +31,8 @@ export interface UpdateRepoSettingsRequest {
   protected_branches?: string[];
   /** Phase D2 : l'owner peut pousser directement (contournement tracé). */
   protected_owner_can_push?: boolean;
+  /** Phase 42-pre V2 : surcharges de routage LLM (remplace l'objet entier ; `{}` pour réinitialiser). */
+  llm_routes?: RepoLlmRoutes;
 }
 
 export interface RepoSettingsResponse {
@@ -36,6 +44,27 @@ export interface RepoSettingsResponse {
   swarm_veto_blocks: boolean;
   protected_branches: string[];
   protected_owner_can_push: boolean;
+  llm_routes: RepoLlmRoutes;
+}
+
+/** Phase 42-pre V2 (Option 2A) — Identifiants logiques des fournisseurs LLM configurés. */
+export interface LlmProvidersResponse {
+  providers: LlmRoute[];
+  defaults: Record<LlmTaskKey, LlmRoute>;
+}
+
+/** GET /api/v1/llm/providers — catalogue logique des fournisseurs actifs (authentifié). */
+export async function fetchLlmProviders(): Promise<LlmProvidersResponse | null> {
+  try {
+    const res = await fetch(`${getBaseUrl()}/api/v1/llm/providers`, {
+      headers: authHeaders(),
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    return res.json();
+  } catch {
+    return null;
+  }
 }
 
 /** PATCH /settings — réservé au owner du dépôt (403 sinon). */

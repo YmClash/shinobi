@@ -4,7 +4,8 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { redirect } from "next/navigation";
-import { getRepository } from "@/lib/api";
+import { cookies } from "next/headers";
+import { getRepository, SHINOBI_JWT_KEY } from "@/lib/api";
 import { buildTreeUrl } from "@/lib/explorer-api";
 import type { Metadata } from "next";
 
@@ -23,11 +24,12 @@ export async function generateMetadata({
 
 export default async function RepoHomePage({ params }: PageProps) {
   const { owner, repo } = await params;
+  const token = (await cookies()).get(SHINOBI_JWT_KEY)?.value ?? null;
 
   // Récupérer la branche par défaut depuis l'API
   let defaultBranch = "main";
   try {
-    const repoMeta = await getRepository(owner, repo);
+    const repoMeta = await getRepository(owner, repo, token);
     defaultBranch = repoMeta.default_branch || "main";
   } catch {
     // Pas de méta → on tente "main" directement
