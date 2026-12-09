@@ -565,6 +565,11 @@ pub fn create_router(state: SharedState) -> Router {
             "/api/v1/repos/{owner}/{repo}/settings",
             patch(crate::rest::repo_settings_routes::update_repo_settings_handler),
         )
+        // Phase 42-pre V2 — Catalogue des fournisseurs LLM actifs (identifiants logiques) 🧠
+        .route(
+            "/api/v1/llm/providers",
+            get(crate::rest::repo_settings_routes::list_llm_providers_handler),
+        )
         // Phase 41-B — Kage Bunshin (Auto-Healing) 🥷⚡
         .route(
             "/api/v1/repos/{owner}/{repo}/pipelines/{pipeline_id}/heals",
@@ -636,20 +641,25 @@ async fn status() -> Json<serde_json::Value> {
 // ─── Handlers Globaux (cross-repo) ────────────────
 
 /// Rechercher des symboles par nom — `GET /api/v1/chunks/search?name=User`
+///
+/// Phase 42-pre V2 (3A) : filtré par visibilité (dépôts publics ou dépôts
+/// privés accessibles à l'acteur connecté / son parent humain).
 async fn search_chunks_handler(
+    auth: AuthUser,
     State(state): State<SharedState>,
     Query(params): Query<SearchChunksQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     info!(
         name = %params.name,
+        actor_id = %auth.0.actor_id(),
         "REST: SearchChunks reçu (Tensai)"
     );
 
-    let filter = ChunkSearchFilter::ByName {
-        name: params.name.clone(),
-    };
-
-    let result = state.search_chunks.execute(filter).await?;
+    let actor_ids = effective_actor_ids(&state, auth.0.actor_id()).await;
+    let result = state
+        .search_chunks
+        .execute_by_name_visible(&params.name, &actor_ids)
+        .await?;
     let chunks_json: Vec<ChunkJson> = result.chunks.into_iter().map(ChunkJson::from).collect();
 
     Ok(Json(serde_json::json!({
@@ -663,7 +673,9 @@ async fn search_chunks_handler(
 ///
 /// Transforme la requête en langage naturel en embedding vectoriel,
 /// puis exécute une recherche par similarité cosinus via pgvector.
+/// Phase 42-pre V2 (3A) : filtrée par visibilité des dépôts.
 async fn semantic_search_handler(
+    auth: AuthUser,
     State(state): State<SharedState>,
     Json(body): Json<SemanticSearchBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
@@ -671,12 +683,14 @@ async fn semantic_search_handler(
         query = %body.query,
         limit = body.limit,
         threshold = body.threshold,
+        actor_id = %auth.0.actor_id(),
         "REST: SemanticSearch reçu (Tensai RAG)"
     );
 
+    let actor_ids = effective_actor_ids(&state, auth.0.actor_id()).await;
     let result = state
         .search_chunks
-        .execute_semantic(&body.query, body.limit, body.threshold)
+        .execute_semantic_visible(&body.query, body.limit, body.threshold, &actor_ids)
         .await?;
 
     let chunks_json: Vec<SemanticChunkJson> = result
@@ -707,16 +721,24 @@ fn default_score_limit() -> usize {
 }
 
 /// Récupérer l'historique des scores Oracle — `GET /api/v1/reviews/scores?limit=10`
+///
+/// Phase 42-pre V2 (3A) : limité aux dépôts visibles par l'utilisateur connecté.
 async fn get_score_history_handler(
+    auth: AuthUser,
     State(state): State<SharedState>,
     Query(params): Query<ScoreHistoryQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     info!(
         limit = params.limit,
+        actor_id = %auth.0.actor_id(),
         "REST: GetScoreHistory reçu (Sparkline)"
     );
 
-    let result = state.get_score_history.execute(params.limit).await?;
+    let actor_ids = effective_actor_ids(&state, auth.0.actor_id()).await;
+    let result = state
+        .get_score_history
+        .execute_visible(params.limit, &actor_ids)
+        .await?;
 
     Ok(Json(serde_json::json!({
         "scores": result.scores,
@@ -842,6 +864,8 @@ pub struct RepositoryJson {
     pub protected_branches: Vec<String>,
     /// Phase D2 — L'owner peut pousser directement (contournement tracé).
     pub protected_owner_can_push: bool,
+    /// Phase 42-pre V2 — Surcharges de routage LLM par tâche (`{}` = routes serveur).
+    pub llm_routes: domain::entities::llm_routing::RepoLlmRoutes,
 }
 
 impl From<domain::entities::repository::Repository> for RepositoryJson {
@@ -867,6 +891,7 @@ impl From<domain::entities::repository::Repository> for RepositoryJson {
             swarm_veto_blocks: repo.merge_guards.swarm_veto_blocks,
             protected_branches: repo.branch_protection.patterns.clone(),
             protected_owner_can_push: repo.branch_protection.owner_can_push,
+            llm_routes: repo.llm_routes,
         }
     }
 }
@@ -944,10 +969,13 @@ async fn list_repositories_handler(
                     repos.first().map_or(false, |r| r.owner_id == pid)
                 });
                 if is_parent_owner {
+                    let repos_json: Vec<RepositoryJson> =
+                        repos.into_iter().map(RepositoryJson::from).collect();
+                    let count = repos_json.len();
                     return Ok(Json(serde_json::json!({
                         "owner": handle,
-                        "repositories": repos.into_iter().map(RepositoryJson::from).collect::<Vec<_>>(),
-                        "count": 0, // will be overridden
+                        "repositories": repos_json,
+                        "count": count,
                     })));
                 }
 
@@ -1066,12 +1094,26 @@ struct RepoOperationPath {
 
 // ── Phase 23 : Garde de visibilité centralisé ─────────────────────────
 
+/// Retourne les UUID d'acteurs dont l'appelant hérite les droits de lecture
+/// (lui-même + `parent_id` humain si c'est un Service Account IA — Phase 25).
+async fn effective_actor_ids(state: &SharedState, actor_id: Uuid) -> Vec<Uuid> {
+    let mut ids = vec![actor_id];
+    if let Ok(Some(actor)) = state.actor_repo.find_by_id(&actor_id).await {
+        if actor.is_ai() {
+            if let Some(parent_id) = actor.parent_id {
+                ids.push(parent_id);
+            }
+        }
+    }
+    ids
+}
+
 /// Résout un repo et vérifie l'accès en lecture.
 ///
 /// - Repo public → OK pour tous (même anonyme)
 /// - Repo privé → nécessite JWT valide + owner/collaborateur
 /// - Non autorisé → 404 (pas 403, pour ne pas révéler l'existence)
-async fn resolve_repo_with_access_check(
+pub(crate) async fn resolve_repo_with_access_check(
     state: &SharedState,
     owner: &str,
     repo: &str,
@@ -1630,6 +1672,7 @@ struct SenseiHistoryMessage {
 /// Le client peut fermer la connexion à tout moment (bouton Stop).
 /// Le stream se termine proprement grâce au `mpsc::Sender::is_closed()`.
 async fn sensei_chat_handler(
+    auth: AuthUser,
     State(state): State<SharedState>,
     Json(body): Json<SenseiChatBody>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>>, AppError>
@@ -1639,6 +1682,7 @@ async fn sensei_chat_handler(
         file_path = %body.file_path,
         owner = %body.owner,
         repo = %body.repo,
+        actor_id = %auth.0.actor_id(),
         "Phase 15: sensei_chat SSE"
     );
 
@@ -1659,9 +1703,15 @@ async fn sensei_chat_handler(
         })
         .collect();
 
-    // Phase 42 — Privacy Shield : résoudre le dépôt (périmètre RAG/Oracle + politique LLM).
-    // Dépôt inconnu → 404 (plus de RAG global).
-    let repository = state.resolve_repo.execute(&body.owner, &body.repo).await?;
+    // Phase 42 / 42-pre V2 (3A) — Privacy Shield + garde dépôt privé :
+    // résout le dépôt en vérifiant les droits de lecture (404 si privé non autorisé).
+    let repository = resolve_repo_with_access_check(
+        &state,
+        &body.owner,
+        &body.repo,
+        &MaybeAuth(Some(auth.0)),
+    )
+    .await?;
 
     // Construire la requête Sensei.
     let request = SenseiChatRequest {
@@ -1674,6 +1724,9 @@ async fn sensei_chat_handler(
         history,
         repository_id: repository.id,
         allow_external_llm: repository.allow_external_llm,
+        llm_route_override: repository
+            .llm_routes
+            .for_task(domain::entities::llm_routing::LlmTask::Sensei),
     };
 
     // Exécuter le pipeline Sensei (RAG + Oracle + LLM streaming).
@@ -1745,25 +1798,72 @@ struct SenseiModelInfo {
     provider: String,
 }
 
-/// Récupère le LLM routé de Sensei (Phase 42-pre).
-fn sensei_llm(
+/// Paramètres optionnels de dépôt pour `/api/v1/sensei/models` (Phase 42-pre V2).
+#[derive(Debug, Deserialize)]
+struct SenseiModelsQuery {
+    owner: Option<String>,
+    repo: Option<String>,
+}
+
+/// Résout le LLM effectif de Sensei : pour `(owner, repo)` si fournis (en
+/// appliquant visibilité dépôt privé, `llm_routes` et Privacy Shield), sinon
+/// le LLM global configuré sur le serveur.
+async fn resolve_sensei_llm_for_repo(
     state: &SharedState,
-) -> Result<Arc<dyn domain::ports::llm_service::LlmService>, AppError> {
-    state
-        .sensei_chat
-        .as_ref()
-        .map(|s| s.llm().clone())
-        .ok_or_else(|| AppError::from(DomainError::Internal("Sensei non activé".to_string())))
+    auth: &AuthUser,
+    owner: Option<&str>,
+    repo: Option<&str>,
+) -> Result<Option<Arc<dyn domain::ports::llm_service::LlmService>>, AppError> {
+    let sensei = state.sensei_chat.as_ref().ok_or_else(|| {
+        AppError::from(DomainError::Internal("Sensei non activé".to_string()))
+    })?;
+
+    match (owner, repo) {
+        (Some(o), Some(r)) if !o.is_empty() && !r.is_empty() => {
+            let repository = resolve_repo_with_access_check(
+                state,
+                o,
+                r,
+                &MaybeAuth(Some(auth.0.clone())),
+            )
+            .await?;
+            let override_route = repository
+                .llm_routes
+                .for_task(domain::entities::llm_routing::LlmTask::Sensei);
+            match sensei.resolve_llm(repository.allow_external_llm, override_route) {
+                application::use_cases::llm_privacy::LlmChoice::Use { llm, .. } => Ok(Some(llm)),
+                application::use_cases::llm_privacy::LlmChoice::Denied => Ok(None),
+            }
+        }
+        _ => Ok(Some(sensei.llm().clone())),
+    }
 }
 
 /// GET /api/v1/sensei/models — Liste les modèles du fournisseur Sensei actif.
 ///
 /// Phase 42-pre : passe par le port `LlmService::list_models()` (Ollama : `/api/tags`,
 /// API distantes : modèle configuré).
+/// Phase 42-pre V2 : accepte `?owner=&repo=` pour refléter le routage LLM et le
+/// Privacy Shield effectifs du dépôt courant (404 si dépôt privé non autorisé).
 async fn sensei_models_handler(
+    auth: AuthUser,
     State(state): State<SharedState>,
+    Query(params): Query<SenseiModelsQuery>,
 ) -> Result<Json<SenseiModelsResponse>, AppError> {
-    let llm = sensei_llm(&state)?;
+    let Some(llm) = resolve_sensei_llm_for_repo(
+        &state,
+        &auth,
+        params.owner.as_deref(),
+        params.repo.as_deref(),
+    )
+    .await?
+    else {
+        return Ok(Json(SenseiModelsResponse {
+            models: Vec::new(),
+            active: String::new(),
+            provider: "denied".to_string(),
+        }));
+    };
 
     let models = llm
         .list_models()
@@ -1788,6 +1888,10 @@ async fn sensei_models_handler(
 #[derive(Debug, Deserialize)]
 struct SenseiWarmupBody {
     model: String,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    repo: Option<String>,
 }
 
 /// POST /api/v1/sensei/warmup — Pré-charge un modèle (Ollama) ; no-op pour les API distantes.
@@ -1796,10 +1900,22 @@ struct SenseiWarmupBody {
 /// dans le dropdown. Cela force Ollama à charger le modèle en arrière-plan,
 /// éliminant le cold-start (~30s) lors du premier message chat.
 async fn sensei_warmup_handler(
+    auth: AuthUser,
     State(state): State<SharedState>,
     Json(body): Json<SenseiWarmupBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let llm = sensei_llm(&state)?;
+    let Some(llm) = resolve_sensei_llm_for_repo(
+        &state,
+        &auth,
+        body.owner.as_deref(),
+        body.repo.as_deref(),
+    )
+    .await?
+    else {
+        return Err(AppError::from(DomainError::Forbidden(
+            application::use_cases::sensei_chat::SENSEI_PRIVACY_DENIED.to_string(),
+        )));
+    };
 
     info!(model = %body.model, provider = %llm.provider(), "🥷 Sensei — Warmup modèle demandé");
 

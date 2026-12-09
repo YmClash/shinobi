@@ -437,7 +437,7 @@ impl KageBunshinConsumer {
 
         // 4. Exécuter le heal
         match kage_bunshin_uc
-            .attempt_heal(
+            .attempt_heal_with_route(
                 request.pipeline_id,
                 request.stage_id,
                 &request.stage_name,
@@ -448,6 +448,9 @@ impl KageBunshinConsumer {
                 &request.commit_id,
                 &temp_path,
                 repository.allow_external_llm, // Phase 42-pre-Fix : opt-in confidentialité
+                repository
+                    .llm_routes
+                    .for_task(domain::entities::llm_routing::LlmTask::KageBunshin), // Phase 42-pre V2
             )
             .await
         {

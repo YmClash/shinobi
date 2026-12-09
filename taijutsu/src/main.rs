@@ -201,15 +201,22 @@ async fn main() -> anyhow::Result<()> {
             None
         };
 
-    // ── Phase 42-pre : Hub d'Agents (Mercenary Switch) 🧠🔌 ──────────
+    // ── Phase 42-pre / V2 : Hub d'Agents (Mercenary Switch) 🧠🔌 ──────
     // Chaque tâche reçoit son propre `Arc<dyn LlmService>` selon LLM_ROUTE_*.
-    // Les use cases restent agnostiques du fournisseur.
-    let llm_registry = LlmRegistry::from_config(&config.llm_hub_config());
+    // `llm_registry` conserve aussi les instances locales pré-construites
+    // (Oracle/Swarm vs Sensei/Kage Bunshin) pour la surcharge dynamique par dépôt.
     let route_for = |task: LlmTask, raw: &str| -> LlmRoute {
         raw.parse::<LlmRoute>().unwrap_or_else(|e| {
             warn!(%task, "⚠️ {e} — repli sur 'ollama'");
             LlmRoute::Ollama
         })
+    };
+    let server_default_routes = domain::entities::llm_routing::ServerDefaultRoutes {
+        oracle: route_for(LlmTask::Oracle, &config.llm_route_oracle),
+        sensei: route_for(LlmTask::Sensei, &config.llm_route_sensei),
+        kage_bunshin: route_for(LlmTask::KageBunshin, &config.llm_route_kage_bunshin),
+        sannin: route_for(LlmTask::Sannin, &config.llm_route_sannin),
+        ronin: route_for(LlmTask::Ronin, &config.llm_route_ronin),
     };
 
     // Oracle: Ollama LLM Service (Phase 9 — optionnel) = LLM local de l'Oracle + Swarm.
@@ -246,9 +253,45 @@ async fn main() -> anyhow::Result<()> {
                 None
             }
         };
+
+    // Phase 15 / 42-pre V2 : Ollama #2 = LLM local de Sensei et du Kage Bunshin
+    // (instance séparée de l'Oracle, num_ctx fixe 4096 pour éviter tout rechargement).
+    let sensei_local_llm: Option<Arc<dyn domain::ports::llm_service::LlmService>> =
+        if config.sensei_enabled {
+            match OllamaService::with_num_ctx(
+                &config.sensei_ollama_url,
+                &config.sensei_ollama_model,
+                infrastructure::llm::ollama_service::SENSEI_OLLAMA_NUM_CTX,
+            ) {
+                Ok(sensei_llm) => {
+                    info!(
+                        url = %config.sensei_ollama_url,
+                        model = %config.sensei_ollama_model,
+                        num_ctx = infrastructure::llm::ollama_service::SENSEI_OLLAMA_NUM_CTX,
+                        "🥷 Sensei LLM local — Initialisé (Ollama #2)"
+                    );
+                    Some(Arc::new(sensei_llm))
+                }
+                Err(e) => {
+                    warn!("⚠️ Sensei LLM local désactivé — Ollama #2 non disponible: {e}");
+                    None
+                }
+            }
+        } else {
+            info!("ℹ️ Sensei Agent désactivé par configuration (SENSEI_ENABLED=false)");
+            None
+        };
+
+    let llm_registry = Arc::new(
+        LlmRegistry::from_config(&config.llm_hub_config())
+            .with_locals(oracle_local_llm.clone(), sensei_local_llm.clone())
+            .with_default_routes(server_default_routes),
+    );
+    let llm_router: Arc<dyn domain::ports::llm_router::LlmRouter> = llm_registry.clone();
+
     let llm_service = llm_registry.resolve(
         LlmTask::Oracle,
-        route_for(LlmTask::Oracle, &config.llm_route_oracle),
+        server_default_routes.oracle,
         oracle_local_llm.clone(), // Phase 42 : conservé pour le repli confidentialité
     );
 
@@ -259,12 +302,12 @@ async fn main() -> anyhow::Result<()> {
         use domain::entities::swarm::SwarmAgent;
         let sannin = llm_registry.resolve(
             LlmTask::Sannin,
-            route_for(LlmTask::Sannin, &config.llm_route_sannin),
+            server_default_routes.sannin,
             oracle_local_llm.clone(),
         );
         let ronin = llm_registry.resolve(
             LlmTask::Ronin,
-            route_for(LlmTask::Ronin, &config.llm_route_ronin),
+            server_default_routes.ronin,
             oracle_local_llm.clone(),
         );
         [
@@ -379,41 +422,14 @@ async fn main() -> anyhow::Result<()> {
     let list_refs_uc = Arc::new(ListRefsUseCase::new(vcs.clone(), resolve_repo.clone()));
 
     // ── Phase 15 : Agent Sensei (先生) — LLM conversationnel ─────────
-    // Phase 42-pre : l'Ollama #2 est le LLM *local* de Sensei et du Kage Bunshin ;
-    // chaque tâche est ensuite routée indépendamment par le Hub d'Agents.
-    let sensei_local_llm: Option<Arc<dyn domain::ports::llm_service::LlmService>> =
-        if config.sensei_enabled {
-            // Phase D7-fix : même `num_ctx` (4096) en streaming et non-streaming sur
-            // Ollama #2 (Sensei + Kage Bunshin) → évite tout rechargement de modèle.
-            match OllamaService::with_num_ctx(
-                &config.sensei_ollama_url,
-                &config.sensei_ollama_model,
-                infrastructure::llm::ollama_service::SENSEI_OLLAMA_NUM_CTX,
-            ) {
-                Ok(sensei_llm) => {
-                    info!(
-                        url = %config.sensei_ollama_url,
-                        model = %config.sensei_ollama_model,
-                        num_ctx = infrastructure::llm::ollama_service::SENSEI_OLLAMA_NUM_CTX,
-                        "🥷 Sensei LLM local — Initialisé (Ollama #2)"
-                    );
-                    Some(Arc::new(sensei_llm))
-                }
-                Err(e) => {
-                    warn!("⚠️ Sensei LLM local désactivé — Ollama #2 non disponible: {e}");
-                    None
-                }
-            }
-        } else {
-            info!("ℹ️ Sensei Agent désactivé par configuration (SENSEI_ENABLED=false)");
-            None
-        };
-
+    // Phase 42-pre / V2 : `sensei_local_llm` est déjà initialisé ci-dessus et
+    // enregistré dans `llm_registry` ; chaque tâche est routée par défaut puis
+    // surchargeable par dépôt via `llm_router`.
     let sensei_llm_arc: Option<Arc<dyn domain::ports::llm_service::LlmService>> =
         if config.sensei_enabled {
             llm_registry.resolve(
                 LlmTask::Sensei,
-                route_for(LlmTask::Sensei, &config.llm_route_sensei),
+                server_default_routes.sensei,
                 sensei_local_llm.clone(),
             )
         } else {
@@ -426,7 +442,7 @@ async fn main() -> anyhow::Result<()> {
         if config.kage_bunshin_enabled {
             llm_registry.resolve(
                 LlmTask::KageBunshin,
-                route_for(LlmTask::KageBunshin, &config.llm_route_kage_bunshin),
+                server_default_routes.kage_bunshin,
                 sensei_local_llm.clone(),
             )
         } else {
@@ -434,13 +450,17 @@ async fn main() -> anyhow::Result<()> {
         };
 
     let sensei_chat: Option<Arc<SenseiChatUseCase>> = sensei_llm_arc.as_ref().map(|llm| {
-        Arc::new(SenseiChatUseCase::new(
-            search_chunks.clone(),
-            review_repo.clone(),
-            llm.clone(),
-            repo.clone(),
-            sensei_local_llm.clone(), // Phase 42 : repli local (confidentialité)
-        ))
+        Arc::new(
+            SenseiChatUseCase::new(
+                search_chunks.clone(),
+                review_repo.clone(),
+                llm.clone(),
+                repo.clone(),
+                sensei_local_llm.clone(), // Phase 42 : repli local (confidentialité)
+            )
+            // Phase 42-pre V2 : surcharge du routage LLM par dépôt
+            .with_llm_router(llm_router.clone()),
+        )
     });
 
     // ── Phase 19B : GitHub Import (Le Pont des Mondes) ────────
@@ -786,7 +806,9 @@ async fn main() -> anyhow::Result<()> {
         // Phase D7 — timeout par juge configurable (`SWARM_AGENT_TIMEOUT_SECS`).
         .with_agent_timeout(std::time::Duration::from_secs(config.swarm_agent_timeout_secs))
         // Phase D6 — rattrapage `after_stages` si la CI est déjà verte à l'ouverture de la MR.
-        .with_pipeline_repo(pipeline_repo.clone()),
+        .with_pipeline_repo(pipeline_repo.clone())
+        // Phase 42-pre V2 — surcharge du routage LLM lue sur le dépôt cible.
+        .with_llm_router(llm_router.clone()),
     );
     // Phase D7 — détection du goulot Ollama (route directe ou repli local Privacy Shield)
     // et avertissements de configuration au démarrage.
@@ -1096,6 +1118,8 @@ async fn main() -> anyhow::Result<()> {
         swarm_enabled: swarm_active,
         // Phase 43-D — Merge Guards 🛡️
         merge_guard,
+        // Phase 42-pre V2 — Routage LLM dynamique 🧠🔌
+        llm_router: Some(llm_router.clone()),
     };
 
     // ── Git Bridge HTTP (Phase 12A) ────────────────────
@@ -1295,7 +1319,9 @@ async fn main() -> anyhow::Result<()> {
                     runner,
                     std::time::Duration::from_secs(config.kage_bunshin_shadow_timeout_secs),
                     config.kage_bunshin_confidence_threshold,
-                ),
+                )
+                // Phase 42-pre V2 — surcharge du routage LLM par dépôt.
+                .with_llm_router(llm_router.clone()),
             );
             let kb_max_poll_ms = domain::entities::poll_interval::kage_bunshin_max_poll_interval_ms(
                 config.kage_bunshin_heal_timeout_secs,
@@ -1497,16 +1523,20 @@ async fn main() -> anyhow::Result<()> {
             ),
         ) {
             (Some(cs), Some(llm), Ok(consumer)) => {
-                let reviewer = Arc::new(ReviewOperationUseCase::new(
-                    repo.clone(),
-                    vcs.clone(),
-                    llm.clone(),
-                    review_repo.clone(),
-                    cs.clone(),
-                    // Phase 42 — Privacy Shield : politique du dépôt + repli local
-                    repo_repo.clone() as Arc<dyn domain::ports::repo_repository::RepoRepository>,
-                    oracle_local_llm.clone(),
-                ));
+                let reviewer = Arc::new(
+                    ReviewOperationUseCase::new(
+                        repo.clone(),
+                        vcs.clone(),
+                        llm.clone(),
+                        review_repo.clone(),
+                        cs.clone(),
+                        // Phase 42 — Privacy Shield : politique du dépôt + repli local
+                        repo_repo.clone() as Arc<dyn domain::ports::repo_repository::RepoRepository>,
+                        oracle_local_llm.clone(),
+                    )
+                    // Phase 42-pre V2 — surcharge du routage LLM par dépôt.
+                    .with_llm_router(llm_router.clone()),
+                );
 
                 info!(
                     topic = %config.kafka_analysis_topic,

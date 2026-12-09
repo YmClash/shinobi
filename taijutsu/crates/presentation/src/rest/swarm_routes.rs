@@ -108,8 +108,11 @@ async fn find_mr(
     owner: &str,
     repo: &str,
     number: i32,
+    auth: &MaybeAuth,
 ) -> Result<(domain::entities::repository::Repository, MergeRequest), AppError> {
-    let repository = state.resolve_repo.execute(owner, repo).await?;
+    // Phase 42-pre V2 (3A) — garde de visibilité dépôt privé (404 si non autorisé).
+    let repository =
+        crate::rest::routes::resolve_repo_with_access_check(state, owner, repo, auth).await?;
     let mr = state
         .mr_repo
         .find_by_repo_and_number(&repository.id, number)
@@ -141,7 +144,13 @@ pub(crate) async fn invoke_swarm_handler(
         }
     };
 
-    let repository = state.resolve_repo.execute(&owner, &repo).await?;
+    let repository = crate::rest::routes::resolve_repo_with_access_check(
+        &state,
+        &owner,
+        &repo,
+        &MaybeAuth(Some(auth.0.clone())),
+    )
+    .await?;
     let actor_id = auth.0.actor_id();
     if !can_invoke(&state, &actor_id, &repository).await? {
         return Err(DomainError::Forbidden(
@@ -188,7 +197,7 @@ pub(crate) async fn get_swarm_handler(
     State(state): State<SharedState>,
     Path((owner, repo, number)): Path<(String, String, i32)>,
 ) -> Result<Json<SwarmStatusResponse>, AppError> {
-    let (repository, mr) = find_mr(&state, &owner, &repo, number).await?;
+    let (repository, mr) = find_mr(&state, &owner, &repo, number, &auth).await?;
     let run = state.swarm_repo.latest_for_mr(&mr.id).await?;
     let can_invoke = match &auth.0 {
         Some(claims) if state.swarm_enabled && mr.is_open() => {
@@ -205,12 +214,12 @@ pub(crate) async fn get_swarm_handler(
 
 /// GET /api/v1/repos/:owner/:repo/mrs/:number/swarm/runs?limit=
 pub(crate) async fn list_swarm_runs_handler(
-    _auth: MaybeAuth,
+    auth: MaybeAuth,
     State(state): State<SharedState>,
     Path((owner, repo, number)): Path<(String, String, i32)>,
     Query(q): Query<RunsQuery>,
 ) -> Result<Json<Vec<SwarmRunResponse>>, AppError> {
-    let (_, mr) = find_mr(&state, &owner, &repo, number).await?;
+    let (_, mr) = find_mr(&state, &owner, &repo, number, &auth).await?;
     let limit = q.limit.unwrap_or(DEFAULT_RUNS_LIMIT).clamp(1, MAX_RUNS_LIMIT);
     let runs = state.swarm_repo.list_for_mr(&mr.id, limit).await?;
     Ok(Json(runs.iter().map(SwarmRunResponse::from_run).collect()))

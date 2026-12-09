@@ -228,6 +228,10 @@ pub struct SharedState {
     // ── Phase 43-D — Merge Guards 🛡️ ─────────────────────────────────
     /// Évaluation des protections du merge (panneau `GET …/merge-guard`).
     pub merge_guard: Arc<application::use_cases::merge_guard::EvaluateMergeGuardsUseCase>,
+
+    // ── Phase 42-pre V2 — Routage LLM dynamique 🧠🔌 ──────────────────
+    /// Routeur LLM (fournisseurs configurés + routes par défaut du serveur).
+    pub llm_router: Option<Arc<dyn domain::ports::llm_router::LlmRouter>>,
 }
 
 // ── Phase 12A — Git Bridge HTTP ──────────────────────────────────────
