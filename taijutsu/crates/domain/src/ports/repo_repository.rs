@@ -102,6 +102,16 @@ pub trait RepoRepository: Send + Sync {
         Err(DomainError::Internal("update_llm_policy non implémenté".into()))
     }
 
+    /// Phase 42-pre V2 — Remplace les surcharges de routage LLM du dépôt (`llm_routes` JSONB).
+    /// Retourne `true` si le dépôt existe. Défaut : non supporté (mocks).
+    async fn update_llm_routes(
+        &self,
+        _repo_id: &Uuid,
+        _routes: &crate::entities::llm_routing::RepoLlmRoutes,
+    ) -> Result<bool, DomainError> {
+        Err(DomainError::Internal("update_llm_routes non implémenté".into()))
+    }
+
     // ── Phase 43-D — Merge Guards 🛡️ ──
 
     /// Met à jour les protections du merge du dépôt.

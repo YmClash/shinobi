@@ -17,6 +17,7 @@ pub mod event_publisher;
 pub mod github_service;
 pub mod issue_repository;
 pub mod llm_service;
+pub mod llm_router; // Phase 42-pre V2 — Routage dynamique des LLM par dépôt
 pub mod mr_repository;
 pub mod notification_repository;
 pub mod repo_repository;

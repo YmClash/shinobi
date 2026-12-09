@@ -82,6 +82,17 @@ pub trait ReviewRepository: Send + Sync {
     /// Phase 9.1+ ont un score déterministe.
     async fn find_recent_scores(&self, limit: usize) -> Result<Vec<ScorePoint>, DomainError>;
 
+    /// Phase 42-pre V2 (3A) — N derniers scores filtrés aux dépôts accessibles
+    /// par `actor_ids` (publics + privés dont l'acteur/parent est membre).
+    /// Défaut **Fail-Closed**.
+    async fn find_recent_scores_visible(
+        &self,
+        _limit: usize,
+        _actor_ids: &[Uuid],
+    ) -> Result<Vec<ScorePoint>, DomainError> {
+        Ok(Vec::new())
+    }
+
     /// Dernière review **notée** d'un dépôt donné (Phase 42 — Privacy Shield).
     ///
     /// Utilisée par Sensei pour injecter le contexte Oracle du seul dépôt

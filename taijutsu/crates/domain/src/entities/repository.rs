@@ -115,10 +115,15 @@ pub struct Repository {
     // ── Phase 42-pre-Fix — Confidentialité IA (Privacy by Design) ─
 
     /// Autorise l'envoi du code/logs à un fournisseur LLM externe
-    /// (Gemini, Claude…). `false` = LLM local uniquement.
-    /// Phase 42 — appliqué à tous les agents : Kage Bunshin, Oracle, Sensei.
+    /// (Gemini, OpenAI, DeepSeek, vLLM…). `false` = LLM local uniquement.
+    /// Phase 42 — appliqué à tous les agents : Kage Bunshin, Oracle, Sensei, Swarm.
     #[serde(default)]
     pub allow_external_llm: bool,
+
+    /// Phase 42-pre V2 — Surcharges de routage LLM par dépôt (défaut : `{}` = routes serveur).
+    /// Le Privacy Shield (`allow_external_llm`) prime toujours sur ce routage.
+    #[serde(default)]
+    pub llm_routes: crate::entities::llm_routing::RepoLlmRoutes,
 
     // ── Phase 43-D — Merge Guards 🛡️ ────────────────────────────────────────
 
@@ -155,6 +160,7 @@ impl Repository {
             deleted_at: None,
             forked_from_id: None,
             allow_external_llm: false,
+            llm_routes: Default::default(),
             merge_guards: MergeGuardRules::default(),
             branch_protection: Default::default(),
         }
