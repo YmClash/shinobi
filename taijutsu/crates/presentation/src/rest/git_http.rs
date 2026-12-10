@@ -40,7 +40,9 @@ use domain::entities::branch_protection::{PushDecision, RefRejection, RefUpdate,
 use domain::entities::operation::Operation;
 use domain::ports::vcs_engine::VcsEngine as _;
 
-use crate::rest::git_receive_report::{build_rejection_report, parse_capabilities, ClientCapabilities, RefStatus};
+use crate::rest::git_receive_report::{
+    ClientCapabilities, RefStatus, build_rejection_report, parse_capabilities,
+};
 use crate::state::GitHttpState;
 
 // ── Types ────────────────────────────────────────────────────────────
@@ -607,7 +609,10 @@ async fn git_receive_pack(
                 .into_response();
         }
     }
-    let bypassed = match state.authorize_branch_push.decide(&actor, &repository, &updates) {
+    let bypassed = match state
+        .authorize_branch_push
+        .decide(&actor, &repository, &updates)
+    {
         PushDecision::Rejected { rejections } => {
             drain_push_body(remaining_stream).await;
             return reject_push_response(&updates, &rejections, parse_capabilities(&prefix));
@@ -653,7 +658,12 @@ async fn git_receive_pack(
                 }
                 state_audit
                     .authorize_branch_push
-                    .record_bypasses(state_audit.vcs_engine.as_ref(), actor_id, repo_id, &bypassed)
+                    .record_bypasses(
+                        state_audit.vcs_engine.as_ref(),
+                        actor_id,
+                        repo_id,
+                        &bypassed,
+                    )
                     .await;
             });
         }
@@ -885,7 +895,10 @@ async fn drain_push_body(
 }
 
 /// Statuts `ng` (un **par ref du lot**, push atomique) et messages humains.
-fn rejection_statuses(updates: &[RefUpdate], rejections: &[RefRejection]) -> (Vec<RefStatus>, Vec<String>) {
+fn rejection_statuses(
+    updates: &[RefUpdate],
+    rejections: &[RefRejection],
+) -> (Vec<RefStatus>, Vec<String>) {
     let statuses = updates
         .iter()
         .map(|u| {
@@ -895,23 +908,36 @@ fn rejection_statuses(updates: &[RefUpdate], rejections: &[RefRejection]) -> (Ve
                 (true, _) => "🛡️ branche protégée",
                 (false, _) => "annulé : la poussée contient une branche protégée",
             };
-            RefStatus { ref_name: u.ref_name.clone(), reason: reason.to_string() }
+            RefStatus {
+                ref_name: u.ref_name.clone(),
+                reason: reason.to_string(),
+            }
         })
         .collect();
 
     let mut messages = vec!["🛡️ SHINOBI — push refusé (protection de branche)".to_string()];
     messages.extend(rejections.iter().map(|r| format!("   • {}", r.reason)));
-    messages.push("   Poussez une autre branche puis ouvrez une Merge Request (Merge Guards + Swarm).".to_string());
+    messages.push(
+        "   Poussez une autre branche puis ouvrez une Merge Request (Merge Guards + Swarm)."
+            .to_string(),
+    );
     (statuses, messages)
 }
 
 /// Réponse de refus : `report-status` natif si négocié, sinon `403` texte.
-fn reject_push_response(updates: &[RefUpdate], rejections: &[RefRejection], caps: ClientCapabilities) -> Response {
+fn reject_push_response(
+    updates: &[RefUpdate],
+    rejections: &[RefRejection],
+    caps: ClientCapabilities,
+) -> Response {
     let (statuses, messages) = rejection_statuses(updates, rejections);
     match build_rejection_report(&statuses, &messages, caps) {
         Some(body) => Response::builder()
             .status(StatusCode::OK)
-            .header(axum::http::header::CONTENT_TYPE, "application/x-git-receive-pack-result")
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                "application/x-git-receive-pack-result",
+            )
             .header(axum::http::header::CACHE_CONTROL, "no-cache")
             .body(Body::from(body))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
@@ -1055,9 +1081,7 @@ async fn sync_hook_post_push(
     //    (sequentiel pour maintenir la lignee parentale en PG)
     for pushed_ref in &refs_to_process {
         let branch_name = pushed_ref.branch_name().unwrap_or("unknown");
-        let content_id = domain::entities::content_id::ContentId::new(
-            pushed_ref.new_sha.clone(),
-        );
+        let content_id = domain::entities::content_id::ContentId::new(pushed_ref.new_sha.clone());
 
         info!(
             repo_id = %repo_id,
@@ -1066,9 +1090,9 @@ async fn sync_hook_post_push(
             "Sync Hook: traitement ref pushee"
         );
 
-        if let Err(e) = sync_hook_process_single_ref(
-            state, repository, &content_id, branch_name,
-        ).await {
+        if let Err(e) =
+            sync_hook_process_single_ref(state, repository, &content_id, branch_name).await
+        {
             warn!(
                 error = %e,
                 repo_id = %repo_id,
@@ -1294,7 +1318,11 @@ async fn sync_hook_process_single_ref(
             &[commit_info],
         );
 
-        let scheme = if state.federation_domain.contains("localhost") { "http" } else { "https" };
+        let scheme = if state.federation_domain.contains("localhost") {
+            "http"
+        } else {
+            "https"
+        };
         let repo_uri = format!(
             "{}://{}/repos/{}/{}",
             scheme, state.federation_domain, owner_handle, repository.name
@@ -1368,11 +1396,20 @@ async fn sync_hook_process_single_ref(
         let ref_jutsu = branch_name.to_string();
 
         tokio::spawn(async move {
-            match vcs_jutsu.read_blob(&repo_id_jutsu, &commit_sha, "jutsu.yml").await {
+            match vcs_jutsu
+                .read_blob(&repo_id_jutsu, &commit_sha, "jutsu.yml")
+                .await
+            {
                 Ok(_) => {
                     // jutsu.yml detecte : declencher le pipeline CI/CD
                     if let Err(e) = publisher_jutsu
-                        .publish_pipeline_requested_with_ref(repo_id_jutsu, &commit_sha, "push", None, Some(&ref_jutsu))
+                        .publish_pipeline_requested_with_ref(
+                            repo_id_jutsu,
+                            &commit_sha,
+                            "push",
+                            None,
+                            Some(&ref_jutsu),
+                        )
                         .await
                     {
                         warn!(
@@ -1473,9 +1510,7 @@ mod tests_pktline {
         let old = "1111111111111111111111111111111111111111";
         let new = "2222222222222222222222222222222222222222";
         // Premiere ligne contient les capabilities apres \0
-        let content = format!(
-            "{old} {new} refs/heads/main\0 report-status side-band-64k\n"
-        );
+        let content = format!("{old} {new} refs/heads/main\0 report-status side-band-64k\n");
         let mut buf = make_pktline(&content);
         buf.extend_from_slice(b"0000");
 
@@ -1551,8 +1586,14 @@ mod tests_branch_protection {
     #[test]
     fn atomic_batch_gets_one_ng_per_ref() {
         // Push de `main` (protégée) et `feat/x` d'un coup : les deux en `ng`.
-        let updates = vec![RefUpdate::new("refs/heads/main", A, B), RefUpdate::new("refs/heads/feat/x", ZERO_SHA, B)];
-        let rejections = vec![RefRejection { ref_name: "refs/heads/main".into(), reason: "`main` est protégée".into() }];
+        let updates = vec![
+            RefUpdate::new("refs/heads/main", A, B),
+            RefUpdate::new("refs/heads/feat/x", ZERO_SHA, B),
+        ];
+        let rejections = vec![RefRejection {
+            ref_name: "refs/heads/main".into(),
+            reason: "`main` est protégée".into(),
+        }];
         let (statuses, messages) = rejection_statuses(&updates, &rejections);
 
         assert_eq!(statuses.len(), 2);
@@ -1565,7 +1606,10 @@ mod tests_branch_protection {
     #[test]
     fn delete_rejection_has_specific_reason() {
         let updates = vec![RefUpdate::new("refs/heads/main", A, ZERO_SHA)];
-        let rejections = vec![RefRejection { ref_name: "refs/heads/main".into(), reason: "suppression".into() }];
+        let rejections = vec![RefRejection {
+            ref_name: "refs/heads/main".into(),
+            reason: "suppression".into(),
+        }];
         let (statuses, _) = rejection_statuses(&updates, &rejections);
         assert!(statuses[0].reason.contains("suppression interdite"));
     }
@@ -1573,9 +1617,16 @@ mod tests_branch_protection {
     #[test]
     fn response_is_native_report_when_negotiated_else_403() {
         let updates = vec![RefUpdate::new("refs/heads/main", A, B)];
-        let rejections = vec![RefRejection { ref_name: "refs/heads/main".into(), reason: "x".into() }];
+        let rejections = vec![RefRejection {
+            ref_name: "refs/heads/main".into(),
+            reason: "x".into(),
+        }];
 
-        let caps = ClientCapabilities { report_status: true, side_band_64k: true, side_band: false };
+        let caps = ClientCapabilities {
+            report_status: true,
+            side_band_64k: true,
+            side_band: false,
+        };
         let ok = reject_push_response(&updates, &rejections, caps);
         assert_eq!(ok.status(), StatusCode::OK);
         assert_eq!(
