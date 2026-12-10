@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/hooks/use-auth";
+import { getGitCloneUrl } from "@/lib/api";
 import { createPat, listPats, type PatInfo } from "@/lib/auth";
 import { Separator } from "@/components/ui/separator";
 
@@ -229,7 +230,7 @@ export default function TokensPage() {
         </p>
         <pre className="pat-code-block">
           <code>
-            {`git remote add shinobi ${process.env.NEXT_PUBLIC_GIT_URL || "https://api.jjshinobi.dev"}/${user.handle}/mon-repo.git
+            {`git remote add shinobi ${getGitCloneUrl(user.handle, "mon-repo")}
 git push shinobi main
 # Username: ${user.handle}
 # Password: shb_xxxxxxxxxxxxxxxxxxxxxxxx...`}

@@ -24,7 +24,7 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { exploreTree, listRefs, buildBreadcrumbs, buildTreeUrl, resolveRevisionAndPath } from "@/lib/explorer-api";
-import { getRepository, listOperations, getOperationReviews, buildRepoPrefix, getGitCloneUrl, SHINOBI_JWT_KEY } from "@/lib/api";
+import { getRepository, listOperations, getOperationReviews, buildRepoPrefix, getGitCloneUrl, getGitCloneUrlWithAuth, SHINOBI_JWT_KEY } from "@/lib/api";
 import BreadcrumbNav from "@/components/explorer/BreadcrumbNav";
 import BranchSelector from "@/components/explorer/BranchSelector";
 import FileBrowser from "@/components/explorer/FileBrowser";
@@ -256,8 +256,9 @@ export default async function ExplorerPage({ params }: PageProps) {
       errMsg.includes("500");
 
     if (isEmpty) {
-      // URL HTTP Git pour les commandes de clone
+      // URL HTTP Git pour les commandes de clone (parsées via `new URL()`)
       const httpUrl = getGitCloneUrl(owner, repo);
+      const httpAuthUrl = getGitCloneUrlWithAuth(owner, repo);
 
       return (
         <div className="ex-page">
@@ -329,7 +330,7 @@ git config --global credential.helper store
 #   Password: shb_votre_token_ici
 
 # Option B : URL avec token intégré
-git remote set-url origin http://${owner}:VOTRE_PAT@${process.env.NEXT_PUBLIC_GIT_URL || "api.jjshinobi.dev"}/${owner}/${repo}.git`}</pre>
+git remote set-url origin ${httpAuthUrl}`}</pre>
                 </div>
                 <p className="ex-step-hint">
                   🔑 Le token n&apos;est affiché qu&apos;une seule fois lors de sa création. Copiez-le avant de quitter la page.

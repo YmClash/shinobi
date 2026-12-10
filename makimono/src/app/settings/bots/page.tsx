@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { useAuth } from "@/hooks/use-auth";
+import { getGitCloneUrl } from "@/lib/api";
 import {
   createServiceAccount,
   listServiceAccounts,
@@ -356,7 +357,7 @@ export default function BotsPage() {
         <pre className="pat-code-block mt-4">
           <code>
             {`# Git push (Basic Auth) ou Commit Status API (Bearer PAT)
-git remote add shinobi ${process.env.NEXT_PUBLIC_GIT_URL || "https://api.jjshinobi.dev"}/${user.handle}/mon-repo.git
+git remote add shinobi ${getGitCloneUrl(user.handle, "mon-repo")}
 git push shinobi main
 # Username: ${user.handle.toLowerCase()}-ci-bot  |  Password: shb_xxxxxxxxxxxxxxxx...
 

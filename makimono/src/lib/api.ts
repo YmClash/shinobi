@@ -36,21 +36,11 @@ export function buildRepoPrefix(owner: string, repo: string): string {
 }
 
 /**
- * Retourne l'URL de base pour les opérations Git (clone, push).
- *
- * Pointe vers le backend Taijutsu (qui sert le Git Smart HTTP).
- * Configurable via `NEXT_PUBLIC_GIT_URL` pour les différents environnements :
- * - Prod (Cloudflare Tunnel) : `https://api.jjshinobi.dev`
- * - Dev local : `http://localhost:3000`
- *
- * @example
- * getGitCloneUrl("naruto", "kunai-calc")
- * // → "https://api.jjshinobi.dev/naruto/kunai-calc.git"
+ * Helpers centralisés d'URL Git Smart HTTP (voir `git-url.ts`).
+ * Défaut (Option 1B) : `https://api.jjshinobi.dev/{owner}/{repo}.git`,
+ * surchargeable par `NEXT_PUBLIC_GIT_URL` (ex. `https://jjshinobi.dev`).
  */
-export function getGitCloneUrl(owner: string, repo: string): string {
-  const base = process.env.NEXT_PUBLIC_GIT_URL || "https://api.jjshinobi.dev";
-  return `${base}/${owner}/${repo}.git`;
-}
+export { getGitCloneUrl, getGitCloneUrlWithAuth } from "./git-url";
 
 // ── Types ────────────────────────────────────────────────────
 
