@@ -29,6 +29,7 @@ import {
 } from "@/components/operations/unified-diff-viewer";
 import { MarkdownWithMentions } from "@/components/ui/markdown-with-mentions";
 import type { MrVerdict } from "@/lib/mr-api";
+import { resolveMrPresentation } from "@/lib/mr-links";
 
 type DetailTab = "conversation" | "diff" | "council";
 
@@ -94,6 +95,7 @@ export default function MrDetailPage() {
 
   const mr = mrActions.optimisticDetail;
   const isOptimistic = detail ? mr.status !== detail.status : false;
+  const mrView = resolveMrPresentation(mr, params.owner, params.repo, mr.repository_id);
 
   // ── Phase 43-D — Merge Guards 🛡️ (même source de vérité que le merge) ──
   const mergeGuard = useMergeGuard(params.owner, params.repo, mrNumber);
@@ -176,10 +178,24 @@ export default function MrDetailPage() {
 
         <div className="mr-detail-meta">
           <MrStatusBadge status={mr.status} optimistic={isOptimistic} />
+          {mrView.isCrossRepo && mrView.sourceRepoSlug && (
+            <Link
+              href={`/${encodeURIComponent(mr.source_owner ?? "")}/${encodeURIComponent(mr.source_repo ?? "")}`}
+              className="mr-crossrepo-pill mr-crossrepo-pill-incoming mr-crossrepo-pill-link"
+              title={`Ouvrir le fork source ${mrView.sourceRepoSlug}`}
+            >
+              🕳️ Cross-repo · {mrView.sourceRepoSlug}
+            </Link>
+          )}
+          {mrView.sourceUnavailable && (
+            <span className="mr-crossrepo-pill mr-crossrepo-pill-unavailable">
+              🕳️ Cross-repo · fork indisponible
+            </span>
+          )}
           <span className="mr-branch-arrow mr-branch-arrow-lg">
-            <span className="mr-branch-name">{mr.source_branch}</span>
+            <span className="mr-branch-name">{mrView.sourceBranchLabel}</span>
             <span className="mr-branch-separator">→</span>
-            <span className="mr-branch-name">{mr.target_branch}</span>
+            <span className="mr-branch-name">{mrView.targetBranchLabel}</span>
           </span>
           <span className="mr-item-dot">·</span>
           <span className="mr-detail-time">

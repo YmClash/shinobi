@@ -21,6 +21,8 @@ export interface SourceRepoRef {
 
 export interface MergeRequest {
   id: string;
+  /** UUID du dépôt cible où vit la MR (Phase P3). */
+  repository_id?: string;
   number: number;
   title: string;
   description: string | null;
@@ -37,6 +39,14 @@ export interface MergeRequest {
   source_repository_id?: string | null;
   /** True si la MR est cross-repo (fork → parent). */
   cross_repo?: boolean;
+  /** Owner du dépôt cible (Phase P3 ; null si parent privé inaccessible ou en corbeille). */
+  target_owner?: string | null;
+  /** Nom du dépôt cible (Phase P3 ; null si parent privé inaccessible ou en corbeille). */
+  target_repo?: string | null;
+  /** Owner du fork source (Phase P3 ; null si intra-repo ou fork privé inaccessible/supprimé). */
+  source_owner?: string | null;
+  /** Nom du fork source (Phase P3 ; null si intra-repo ou fork privé inaccessible/supprimé). */
+  source_repo?: string | null;
 }
 
 export interface MrReview {
@@ -73,6 +83,8 @@ export interface MrDetail extends MergeRequest {
 }
 
 export interface MrListResponse {
+  /** UUID du dépôt consulté (Phase P3 — distingue MR locale vs sortante). */
+  repository_id?: string;
   items: MergeRequest[];
   total: number;
 }

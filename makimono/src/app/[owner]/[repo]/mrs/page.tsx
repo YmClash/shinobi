@@ -11,6 +11,7 @@ import { useMergeRequests } from "@/hooks/use-mr";
 import { useAuth } from "@/hooks/use-auth";
 import { MrStatusBadge } from "@/components/mr/mr-status-badge";
 import type { MrStatus } from "@/lib/mr-api";
+import { resolveMrPresentation } from "@/lib/mr-links";
 
 type TabStatus = MrStatus | "all";
 
@@ -126,23 +127,46 @@ export default function MrListPage() {
         )}
 
         {data &&
-          data.items.map((mr, idx) => (
-            <Link
-              key={mr.id}
-              href={`/${params.owner}/${params.repo}/mrs/${mr.number}`}
-              className={`mr-list-item animate-fade-in-up stagger-${Math.min(idx + 1, 5)}`}
-            >
+          data.items.map((mr, idx) => {
+            const view = resolveMrPresentation(
+              mr,
+              params.owner,
+              params.repo,
+              data.repository_id,
+            );
+            const itemClassName = `mr-list-item animate-fade-in-up stagger-${Math.min(idx + 1, 5)}${view.href === null ? " mr-list-item-disabled" : ""}`;
+            const content = (
               <div className="mr-item-main">
                 <div className="mr-item-title-row">
                   <MrStatusBadge status={mr.status} />
                   <span className="mr-item-title">{mr.title}</span>
-                  <span className="mr-item-number">#{mr.number}</span>
+                  <span className="mr-item-number">{view.numberLabel}</span>
+                  {view.isOutgoing && view.targetRepoSlug && (
+                    <span className="mr-crossrepo-pill mr-crossrepo-pill-outgoing">
+                      🕳️ → {view.targetRepoSlug}
+                    </span>
+                  )}
+                  {view.targetUnavailable && (
+                    <span className="mr-crossrepo-pill mr-crossrepo-pill-unavailable">
+                      🕳️ Dépôt cible indisponible
+                    </span>
+                  )}
+                  {view.isIncomingCrossRepo && !view.sourceUnavailable && (
+                    <span className="mr-crossrepo-pill mr-crossrepo-pill-incoming">
+                      🕳️ Cross-repo
+                    </span>
+                  )}
+                  {view.sourceUnavailable && (
+                    <span className="mr-crossrepo-pill mr-crossrepo-pill-unavailable">
+                      🕳️ Cross-repo · fork indisponible
+                    </span>
+                  )}
                 </div>
                 <div className="mr-item-meta">
                   <span className="mr-branch-arrow">
-                    <span className="mr-branch-name">{mr.source_branch}</span>
+                    <span className="mr-branch-name">{view.sourceBranchLabel}</span>
                     <span className="mr-branch-separator">→</span>
-                    <span className="mr-branch-name">{mr.target_branch}</span>
+                    <span className="mr-branch-name">{view.targetBranchLabel}</span>
                   </span>
                   <span className="mr-item-dot">·</span>
                   <span className="mr-item-time">
@@ -150,8 +174,28 @@ export default function MrListPage() {
                   </span>
                 </div>
               </div>
-            </Link>
-          ))}
+            );
+
+            // Clé strictement sur `mr.id` (un fork peut partager `#1` avec son parent).
+            if (view.href === null) {
+              return (
+                <div
+                  key={mr.id}
+                  className={itemClassName}
+                  aria-disabled="true"
+                  title="Le dépôt cible de cette MR cross-repo est supprimé ou privé"
+                >
+                  {content}
+                </div>
+              );
+            }
+
+            return (
+              <Link key={mr.id} href={view.href} className={itemClassName}>
+                {content}
+              </Link>
+            );
+          })}
       </div>
 
       {/* ── Pagination hint ────────────────────────── */}

@@ -116,9 +116,33 @@
   text-decoration: none; color: inherit; transition: all 0.3s ease;
 }
 .mr-list-item:hover { border-color: var(--primary); box-shadow: 0 2px 8px oklch(0 0 0 / 8%); transform: translateY(-1px); }
+.mr-list-item-disabled { opacity: 0.65; cursor: not-allowed; }
+.mr-list-item-disabled:hover { border-color: var(--border); box-shadow: none; transform: none; }
 .mr-item-title-row { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
 .mr-item-title { font-size: 0.85rem; font-weight: 600; color: var(--foreground); }
 .mr-item-number { font-size: 0.75rem; color: var(--muted-foreground); font-family: var(--font-mono); }
+
+/* ── Cross-Repo Badges (Phase P3) ──────────────────────────── */
+.mr-crossrepo-pill {
+  display: inline-flex; align-items: center; gap: 0.25rem;
+  padding: 0.12rem 0.5rem; border-radius: 9999px;
+  font-size: 0.68rem; font-weight: 600; font-family: var(--font-mono);
+  white-space: nowrap;
+}
+.mr-crossrepo-pill-outgoing {
+  background: oklch(0.55 0.18 280 / 15%); color: oklch(0.78 0.18 280);
+  border: 1px solid oklch(0.55 0.18 280 / 30%);
+}
+.mr-crossrepo-pill-incoming {
+  background: oklch(0.55 0.18 150 / 14%); color: oklch(0.76 0.18 150);
+  border: 1px solid oklch(0.55 0.18 150 / 28%);
+}
+.mr-crossrepo-pill-unavailable {
+  background: var(--muted); color: var(--muted-foreground);
+  border: 1px dashed var(--border);
+}
+.mr-crossrepo-pill-link { text-decoration: none; transition: opacity 0.2s ease, border-color 0.2s ease; }
+.mr-crossrepo-pill-link:hover { opacity: 0.85; border-color: currentColor; }
 .mr-item-meta { display: flex; align-items: center; gap: 0.4rem; margin-top: 0.35rem; font-size: 0.7rem; color: var(--muted-foreground); flex-wrap: wrap; }
 .mr-item-dot { opacity: 0.4; }
 
@@ -465,6 +489,14 @@
 [data-theme="scroll"] .mr-status-open { background: oklch(0.75 0.12 150 / 20%); color: oklch(0.40 0.15 150); }
 [data-theme="scroll"] .mr-status-merged { background: oklch(0.65 0.12 280 / 20%); color: oklch(0.40 0.15 280); }
 [data-theme="scroll"] .mr-action-merge { background: linear-gradient(135deg, oklch(0.50 0.12 280), oklch(0.45 0.14 310)); }
+[data-theme="scroll"] .mr-crossrepo-pill-outgoing {
+  background: oklch(0.55 0.12 280 / 15%); color: oklch(0.36 0.14 280);
+  border-color: oklch(0.50 0.12 280 / 35%);
+}
+[data-theme="scroll"] .mr-crossrepo-pill-incoming {
+  background: oklch(0.55 0.12 150 / 15%); color: oklch(0.34 0.14 150);
+  border-color: oklch(0.50 0.12 150 / 35%);
+}
 
 /* ═══════════════════════════════════════════════════════════════
    Phase 43-D — Merge Guards 🛡️ (panneau + contournement owner)
