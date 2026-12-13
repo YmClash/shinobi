@@ -37,7 +37,8 @@ pub(crate) async fn get_merge_guard_handler(
     State(state): State<SharedState>,
     Path((owner, repo, number)): Path<(String, String, i32)>,
 ) -> Result<Json<MergeGuardResponse>, AppError> {
-    let repository = state.resolve_repo.execute(&owner, &repo).await?;
+    let repository =
+        crate::rest::routes::resolve_repo_with_access_check(&state, &owner, &repo, &auth).await?;
     let mr = state
         .mr_repo
         .find_by_repo_and_number(&repository.id, number)
