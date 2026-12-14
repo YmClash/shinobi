@@ -177,6 +177,95 @@ pub struct JujutsuEngine {
     handles: DashMap<Uuid, (Uuid, Arc<Mutex<WorkspaceHandle>>)>,
 }
 
+/// Localise un workspace jj **déjà existant sur disque** sans jamais rien créer (Phase P2).
+///
+/// Parcourt uniquement le niveau 1 de `workspace_root` :
+/// - Si `workspace_root` n'existe pas encore (`ErrorKind::NotFound`) → `Ok(None)` (jamais 500 I/O).
+/// - Ignore tout fichier parasite (`.DS_Store`, `Thumbs.db`), tout lien symbolique
+///   (`entry.file_type()?.is_dir()` ne suit pas les symlinks) et tout dossier hors UUID.
+/// - Vérifie que `{owner_uuid}/{repo_id}/.jj/repo` existe réellement en tant que dossier.
+fn find_existing_workspace_on_disk_in(
+    workspace_root: &std::path::Path,
+    repo_id: &Uuid,
+) -> Result<Option<(Uuid, PathBuf)>, DomainError> {
+    let entries = match std::fs::read_dir(workspace_root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(DomainError::VcsError(format!(
+                "Cannot read workspace root {}: {e}",
+                workspace_root.display()
+            )));
+        }
+    };
+
+    let repo_id_str = repo_id.to_string();
+
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        // `file_type()` ne suit pas les liens symboliques et filtre les fichiers parasites.
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_dir() {
+            continue;
+        }
+        let Some(owner_str) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(owner_id) = Uuid::parse_str(&owner_str) else {
+            continue;
+        };
+
+        let repo_dir = entry.path().join(&repo_id_str);
+        // Ne pas suivre un éventuel symlink sur `repo_dir` ; exiger `.jj/repo` présent.
+        let is_real_repo_dir = std::fs::symlink_metadata(&repo_dir)
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        if is_real_repo_dir && repo_dir.join(".jj").join("repo").is_dir() {
+            return Ok(Some((owner_id, repo_dir)));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Ouvre un workspace jj existant en lecture/transaction sans rien initialiser sur disque (Phase P2).
+///
+/// À appeler exclusivement depuis `tokio::task::spawn_blocking`.
+/// Refuse les dépôts legacy `SimpleBackend` sans jamais supprimer `.jj/` silencieusement.
+fn open_existing_workspace(
+    workspace_path: &std::path::Path,
+    repo_id: &Uuid,
+) -> Result<WorkspaceHandle, DomainError> {
+    let jj_dir = workspace_path.join(".jj");
+    let store_type_path = jj_dir.join("repo").join("store").join("type");
+    let is_simple_backend = std::fs::read_to_string(&store_type_path)
+        .map(|t| t.trim() == "Simple")
+        .unwrap_or(false);
+    if is_simple_backend {
+        return Err(DomainError::VcsError(format!(
+            "Legacy SimpleBackend detected for repo {repo_id} — call init_workspace to migrate"
+        )));
+    }
+
+    let settings = JujutsuEngine::create_settings()?;
+    let store_factories = jj_lib::repo::StoreFactories::default();
+    let repo_loader = jj_lib::repo::RepoLoader::init_from_file_system(
+        &settings,
+        &jj_dir.join("repo"),
+        &store_factories,
+    )
+    .map_err(|e| DomainError::VcsError(format!("RepoLoader init_from_file_system failed: {e}")))?;
+
+    let repo = pollster::block_on(repo_loader.load_at_head())
+        .map_err(|e| DomainError::VcsError(format!("RepoLoader load_at_head failed: {e}")))?;
+
+    Ok(WorkspaceHandle {
+        workspace: None,
+        repo,
+        settings,
+    })
+}
+
 impl JujutsuEngine {
     /// Construit un nouvel adaptateur pour le workspace donné.
     ///
@@ -207,16 +296,68 @@ impl JujutsuEngine {
         }
     }
 
-    /// Récupérer le handle pour un repo donné (cheap Arc clone).
-    fn get_handle(&self, repo_id: &Uuid) -> Option<Arc<Mutex<WorkspaceHandle>>> {
-        self.handles
-            .get(repo_id)
-            .map(|entry| entry.value().1.clone())
-    }
-
-    /// Récupérer l'owner_id associé à un repo (cheap Uuid copy).
+    /// Récupérer l'owner_id associé à un repo en cache mémoire (cheap Uuid copy).
     fn get_owner_id(&self, repo_id: &Uuid) -> Option<Uuid> {
         self.handles.get(repo_id).map(|entry| entry.value().0)
+    }
+
+    /// Résout `(owner_id, handle)` depuis le cache mémoire (O(1)) ou ouvre
+    /// paresseusement le workspace **déjà existant sur disque** (Phase P2).
+    ///
+    /// ## Garanties
+    /// - **Zéro dépôt fantôme** : ne crée jamais de répertoire ni de `.jj/`.
+    ///   Retourne `DomainError::NotFound { entity_type: "Workspace", id }` si absent.
+    /// - **Anti-race** : `DashMap::entry().or_insert_with(...)` garantit un unique
+    ///   `Arc<Mutex<WorkspaceHandle>>` même en cas d'accès concurrents au démarrage à froid.
+    /// - **Sécurité `Send + Sync`** : l'ouverture `RepoLoader` s'exécute dans `spawn_blocking`.
+    async fn get_or_open(
+        &self,
+        repo_id: &Uuid,
+    ) -> Result<(Uuid, Arc<Mutex<WorkspaceHandle>>), DomainError> {
+        // Fast-path O(1) — zéro I/O disque
+        if let Some(entry) = self.handles.get(repo_id) {
+            let (owner_id, handle) = entry.value();
+            return Ok((*owner_id, handle.clone()));
+        }
+
+        let workspace_root = self.workspace_root.clone();
+        let rid = *repo_id;
+
+        let opened = tokio::task::spawn_blocking(move || {
+            let Some((owner_id, workspace_path)) =
+                find_existing_workspace_on_disk_in(&workspace_root, &rid)?
+            else {
+                return Err(DomainError::NotFound {
+                    entity_type: "Workspace",
+                    id: rid,
+                });
+            };
+
+            let wh = open_existing_workspace(&workspace_path, &rid)?;
+            Ok((owner_id, wh))
+        })
+        .await
+        .map_err(|e| DomainError::Internal(format!("spawn_blocking join error: {e}")))??;
+
+        let (owner_id, wh) = opened;
+        let mut inserted = false;
+        let entry = self.handles.entry(rid).or_insert_with(|| {
+            inserted = true;
+            (owner_id, Arc::new(Mutex::new(wh)))
+        });
+        let resolved_owner = entry.value().0;
+        let handle_arc = entry.value().1.clone();
+        drop(entry);
+
+        if inserted {
+            info!(
+                repo_id = %rid,
+                owner_id = %resolved_owner,
+                "🔓 Workspace jj ouvert paresseusement depuis le disque (Phase P2)"
+            );
+        }
+
+        Ok((resolved_owner, handle_arc))
     }
 
     /// Construit le chemin physique d'un repo à partir de owner_id + repo_id.
@@ -225,6 +366,16 @@ impl JujutsuEngine {
         self.workspace_root
             .join(owner_id.to_string())
             .join(repo_id.to_string())
+    }
+
+    /// Source unique du chemin bare Git pour un couple `(owner_id, repo_id)` :
+    /// `{workspace_root}/{owner_id}/{repo_id}/.jj/repo/store/git`.
+    fn git_dir_for_owner(&self, owner_id: &Uuid, repo_id: &Uuid) -> PathBuf {
+        self.repo_path(owner_id, repo_id)
+            .join(".jj")
+            .join("repo")
+            .join("store")
+            .join("git")
     }
 
     /// Crée un `UserSettings` minimal pour jj-lib.
@@ -265,23 +416,34 @@ behavior = "drop"
     /// Utilise par le Git Bridge HTTP pour passer `GIT_PROJECT_ROOT`
     /// au CGI `git http-backend`.
     ///
-    /// ## Phase 21 — Multi-Tenant
-    /// Retrouve l'`owner_id` depuis le registre DashMap pour reconstruire
-    /// le chemin complet `{workspace_root}/{owner_id}/{repo_id}/.jj/repo/store/git`.
-    /// Si le repo n'est pas dans le registre, fallback sur le chemin plat
-    /// (compatibilité avec les repos non encore initialisés via le nouveau système).
+    /// ## Phase 21 + Phase P2 — Multi-Tenant & démarrage à froid
+    /// Retrouve l'`owner_id` depuis le registre DashMap (O(1)), sinon tente
+    /// une découverte bornée sur disque (`find_existing_workspace_on_disk_in`)
+    /// sans jamais créer de dossier, en partageant `git_dir_for_owner` pour
+    /// garantir exactement le même layout `.jj/repo/store/git`.
+    /// Fallback sur le chemin plat uniquement si absent partout.
     pub fn git_repo_path(&self, repo_id: &Uuid) -> PathBuf {
-        let base = if let Some(owner_id) = self.get_owner_id(repo_id) {
-            self.repo_path(&owner_id, repo_id)
-        } else {
-            // Fallback : chemin plat legacy (ne devrait pas arriver en production)
-            warn!(
-                repo_id = %repo_id,
-                "git_repo_path: repo non trouvé dans le registre, fallback chemin plat"
-            );
-            self.workspace_root.join(repo_id.to_string())
-        };
-        base.join(".jj").join("repo").join("store").join("git")
+        if let Some(owner_id) = self.get_owner_id(repo_id) {
+            return self.git_dir_for_owner(&owner_id, repo_id);
+        }
+
+        if let Ok(Some((owner_id, _))) =
+            find_existing_workspace_on_disk_in(&self.workspace_root, repo_id)
+        {
+            return self.git_dir_for_owner(&owner_id, repo_id);
+        }
+
+        // Fallback : chemin plat legacy (ne devrait pas arriver en production)
+        warn!(
+            repo_id = %repo_id,
+            "git_repo_path: repo non trouvé dans le registre ni sur disque, fallback chemin plat"
+        );
+        self.workspace_root
+            .join(repo_id.to_string())
+            .join(".jj")
+            .join("repo")
+            .join("store")
+            .join("git")
     }
 
     /// Corrige le HEAD du bare Git repo pour pointer sur `refs/heads/main`
@@ -478,12 +640,7 @@ behavior = "drop"
     /// Respecte le contrat `unsafe impl Send + Sync` : l'operation est
     /// executee dans `spawn_blocking` sous `parking_lot::Mutex::lock()`.
     pub async fn reload_repo(&self, repo_id: &Uuid) -> Result<(), DomainError> {
-        let handle_arc = self.get_handle(repo_id).ok_or_else(|| {
-            DomainError::VcsError(format!("workspace not initialized for repo {repo_id}"))
-        })?;
-        let owner_id = self.get_owner_id(repo_id).ok_or_else(|| {
-            DomainError::VcsError(format!("owner_id not found in registry for repo {repo_id}"))
-        })?;
+        let (owner_id, handle_arc) = self.get_or_open(repo_id).await?;
         let rid = *repo_id;
         // Calculer le chemin du repo jj (Phase 21: owner_id/repo_id)
         let jj_repo_path = self.repo_path(&owner_id, &rid).join(".jj").join("repo");
@@ -575,9 +732,7 @@ behavior = "drop"
         repo_id: &Uuid,
         content_id: &ContentId,
     ) -> Result<CommitSnapshot, DomainError> {
-        let handle_arc = self.get_handle(repo_id).ok_or_else(|| {
-            DomainError::VcsError(format!("workspace not initialized for repo {repo_id}"))
-        })?;
+        let (_owner_id, handle_arc) = self.get_or_open(repo_id).await?;
         let cid_hex = content_id.to_string();
 
         tokio::task::spawn_blocking(move || {
@@ -784,16 +939,18 @@ fn resolve_revision_internal(
             if parts.len() >= 2 {
                 if parts[1] == ref_name {
                     return CommitId::try_from_hex(parts[0]).ok_or_else(|| {
-                        DomainError::VcsError(format!("invalid SHA in packed-refs for '{revision}'"))
-
-                    
+                        DomainError::VcsError(format!(
+                            "invalid SHA in packed-refs for '{revision}'"
+                        ))
                     });
                 }
                 // Check remote ref in packed-refs
                 if let Some(ref rr) = remote_ref_name {
                     if parts[1] == rr.as_str() {
                         return CommitId::try_from_hex(parts[0]).ok_or_else(|| {
-                            DomainError::VcsError(format!("invalid SHA in packed-refs (remote) for '{revision}'"))
+                            DomainError::VcsError(format!(
+                                "invalid SHA in packed-refs (remote) for '{revision}'"
+                            ))
                         });
                     }
                 }
@@ -977,10 +1134,15 @@ impl VcsEngine for JujutsuEngine {
             || branch.contains("..")
             || branch.contains(char::is_whitespace)
         {
-            return Err(DomainError::VcsError(format!("nom de branche invalide: '{branch}'")));
+            return Err(DomainError::VcsError(format!(
+                "nom de branche invalide: '{branch}'"
+            )));
         }
 
-        let git_dir = self.git_repo_path(repo_id);
+        // Phase P2 — Ouvrir paresseusement le workspace (NotFound si absent sur disque,
+        // zéro fallback chemin plat silencieux au démarrage à froid).
+        let (owner_id, _handle_arc) = self.get_or_open(repo_id).await?;
+        let git_dir = self.git_dir_for_owner(&owner_id, repo_id);
         let full_ref = format!("refs/heads/{branch}");
 
         // 1. La ref existe-t-elle ? (exit 0 = oui)
@@ -1022,6 +1184,13 @@ impl VcsEngine for JujutsuEngine {
         let workspace_path = self.repo_path(owner_id, repo_id);
         let rid = *repo_id;
         let oid = *owner_id;
+
+        // Fast-path O(1) : si déjà chargé dans le registre pour cet owner et toujours présent
+        // sur disque, éviter de réouvrir RepoLoader ni de scinder le Arc<Mutex<WorkspaceHandle>>.
+        if self.get_owner_id(&rid) == Some(oid) && workspace_path.join(".jj").join("repo").is_dir()
+        {
+            return Ok(());
+        }
 
         let workspace_handle = tokio::task::spawn_blocking({
             let workspace_path = workspace_path.clone();
@@ -1141,7 +1310,11 @@ impl VcsEngine for JujutsuEngine {
         .map_err(|e| DomainError::Internal(format!("spawn_blocking join error: {e}")))?;
 
         let wh = workspace_handle?;
-        self.handles.insert(rid, (oid, Arc::new(Mutex::new(wh))));
+        // Phase P2 (anti-race) : `or_insert_with` préserve un unique `Arc<Mutex<WorkspaceHandle>>`
+        // en cas de course entre un `init_workspace` défensif et un `get_or_open` concurrent.
+        self.handles
+            .entry(rid)
+            .or_insert_with(|| (oid, Arc::new(Mutex::new(wh))));
 
         // Corriger le HEAD du bare Git si nécessaire (master → main)
         // Doit être appelé APRÈS insert dans le DashMap car fix_bare_head_to_main
@@ -1159,9 +1332,7 @@ impl VcsEngine for JujutsuEngine {
         _parent_ids: &[String],
         files: &[(String, Vec<u8>)],
     ) -> Result<ContentId, DomainError> {
-        let handle_arc = self.get_handle(repo_id).ok_or_else(|| {
-            DomainError::VcsError(format!("workspace not initialized for repo {repo_id}"))
-        })?;
+        let (_owner_id, handle_arc) = self.get_or_open(repo_id).await?;
         let desc = description.to_string();
         let files_owned: Vec<(String, Vec<u8>)> = files.to_vec();
 
@@ -1264,12 +1435,13 @@ impl VcsEngine for JujutsuEngine {
 
     #[instrument(skip(self))]
     async fn resolve_head(&self, repo_id: &Uuid) -> Result<Option<ContentId>, DomainError> {
-        let handle_arc = match self.get_handle(repo_id) {
-            Some(h) => h,
-            None => {
-                warn!(repo_id = %repo_id, "resolve_head: workspace non initialisé");
+        let (_owner_id, handle_arc) = match self.get_or_open(repo_id).await {
+            Ok(pair) => pair,
+            Err(DomainError::NotFound { .. }) => {
+                warn!(repo_id = %repo_id, "resolve_head: workspace introuvable sur disque");
                 return Ok(None);
             }
+            Err(e) => return Err(e),
         };
 
         tokio::task::spawn_blocking(move || {
@@ -1331,9 +1503,7 @@ impl VcsEngine for JujutsuEngine {
         content_id: &ContentId,
     ) -> Result<Vec<String>, DomainError> {
         let cid_hex = content_id.to_string();
-        let handle_arc = self.get_handle(repo_id).ok_or_else(|| {
-            DomainError::VcsError(format!("workspace not initialized for repo {repo_id}"))
-        })?;
+        let (_owner_id, handle_arc) = self.get_or_open(repo_id).await?;
 
         tokio::task::spawn_blocking(move || {
             let guard = handle_arc.lock();
@@ -1418,13 +1588,11 @@ impl VcsEngine for JujutsuEngine {
         revision: &str,
         path: &str,
     ) -> Result<Vec<TreeEntry>, DomainError> {
-        let handle_arc = self.get_handle(repo_id).ok_or_else(|| {
-            DomainError::VcsError(format!("workspace not initialized for repo {repo_id}"))
-        })?;
+        let (owner_id, handle_arc) = self.get_or_open(repo_id).await?;
         let rid = *repo_id;
         let revision_owned = revision.to_string();
         let path_owned = path.trim_end_matches('/').to_string();
-        let git_dir = self.git_repo_path(repo_id);
+        let git_dir = self.git_dir_for_owner(&owner_id, repo_id);
 
         tokio::task::spawn_blocking(move || {
             let guard = handle_arc.lock();
@@ -1538,12 +1706,10 @@ impl VcsEngine for JujutsuEngine {
         revision: &str,
         path: &str,
     ) -> Result<Vec<u8>, DomainError> {
-        let handle_arc = self.get_handle(repo_id).ok_or_else(|| {
-            DomainError::VcsError(format!("workspace not initialized for repo {repo_id}"))
-        })?;
+        let (owner_id, handle_arc) = self.get_or_open(repo_id).await?;
         let revision_owned = revision.to_string();
         let path_owned = path.to_string();
-        let git_dir = self.git_repo_path(repo_id);
+        let git_dir = self.git_dir_for_owner(&owner_id, repo_id);
 
         tokio::task::spawn_blocking(move || {
             let guard = handle_arc.lock();
@@ -1620,10 +1786,8 @@ impl VcsEngine for JujutsuEngine {
 
     #[instrument(skip(self))]
     async fn list_refs(&self, repo_id: &Uuid) -> Result<Vec<RefInfo>, DomainError> {
-        let handle_arc = self.get_handle(repo_id).ok_or_else(|| {
-            DomainError::VcsError(format!("workspace not initialized for repo {repo_id}"))
-        })?;
-        let git_dir = self.git_repo_path(repo_id);
+        let (owner_id, handle_arc) = self.get_or_open(repo_id).await?;
+        let git_dir = self.git_dir_for_owner(&owner_id, repo_id);
         let rid = *repo_id;
 
         tokio::task::spawn_blocking(move || {
@@ -1702,9 +1866,7 @@ impl VcsEngine for JujutsuEngine {
     ) -> Result<Vec<domain::ports::vcs_engine::FileDiff>, DomainError> {
         use domain::ports::vcs_engine::{DiffHunk, DiffLine, DiffLineKind, DiffStatus, FileDiff};
 
-        let handle_arc = self.get_handle(repo_id).ok_or_else(|| {
-            DomainError::VcsError(format!("workspace not initialized for repo {repo_id}"))
-        })?;
+        let (_owner_id, handle_arc) = self.get_or_open(repo_id).await?;
         let cid_hex = content_id.to_string();
 
         tokio::task::spawn_blocking(move || {
@@ -1934,11 +2096,9 @@ impl VcsEngine for JujutsuEngine {
         source_ref: &str,
         target_ref: &str,
     ) -> Result<bool, DomainError> {
-        let handle_arc = self.get_handle(repo_id).ok_or_else(|| {
-            DomainError::VcsError(format!("workspace not initialized for repo {repo_id}"))
-        })?;
+        let (owner_id, handle_arc) = self.get_or_open(repo_id).await?;
 
-        let git_dir = self.git_repo_path(repo_id);
+        let git_dir = self.git_dir_for_owner(&owner_id, repo_id);
         let source = source_ref.to_string();
         let target = target_ref.to_string();
 
@@ -1992,11 +2152,9 @@ impl VcsEngine for JujutsuEngine {
         source_ref: &str,
         target_ref: &str,
     ) -> Result<ContentId, DomainError> {
-        let handle_arc = self.get_handle(repo_id).ok_or_else(|| {
-            DomainError::VcsError(format!("workspace not initialized for repo {repo_id}"))
-        })?;
+        let (owner_id, handle_arc) = self.get_or_open(repo_id).await?;
 
-        let git_dir = self.git_repo_path(repo_id);
+        let git_dir = self.git_dir_for_owner(&owner_id, repo_id);
         let source = source_ref.to_string();
         let target = target_ref.to_string();
         let rid = *repo_id;
@@ -2015,15 +2173,12 @@ impl VcsEngine for JujutsuEngine {
 
             // S'assurer que le répertoire parent existe (pour les branches imbriquées)
             if let Some(parent) = target_ref_path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    DomainError::VcsError(format!("Cannot create ref dir: {e}"))
-                })?;
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| DomainError::VcsError(format!("Cannot create ref dir: {e}")))?;
             }
 
             std::fs::write(&target_ref_path, format!("{source_hex}\n")).map_err(|e| {
-                DomainError::VcsError(format!(
-                    "Failed to update ref {target} → {source_hex}: {e}"
-                ))
+                DomainError::VcsError(format!("Failed to update ref {target} → {source_hex}: {e}"))
             })?;
 
             // Recharger le repo jj pour synchroniser les refs
@@ -2053,9 +2208,9 @@ impl VcsEngine for JujutsuEngine {
             let mut tx = reloaded_repo.start_transaction();
             let _ = pollster::block_on(jj_lib::git::import_refs(tx.repo_mut(), &import_options));
 
-            let new_repo = pollster::block_on(
-                tx.commit(format!("SHINOBI: fast-forward merge {source} → {target} for {rid}")),
-            )
+            let new_repo = pollster::block_on(tx.commit(format!(
+                "SHINOBI: fast-forward merge {source} → {target} for {rid}"
+            )))
             .map_err(|e| DomainError::VcsError(format!("merge tx.commit failed: {e}")))?;
 
             wh.update_repo(new_repo);
@@ -2093,7 +2248,8 @@ impl VcsEngine for JujutsuEngine {
             message = %message,
             "squash_merge: fallback sur fast-forward (V1)"
         );
-        self.merge_fast_forward(repo_id, source_ref, target_ref).await
+        self.merge_fast_forward(repo_id, source_ref, target_ref)
+            .await
     }
 
     // ── Phase 37B — Fork Local (Le Dédoublement) ────────────────────────
@@ -2139,12 +2295,10 @@ impl VcsEngine for JujutsuEngine {
         // Copie récursive dans spawn_blocking (Vegapunk Tweak)
         let src = source_path.clone();
         let dst = target_path.clone();
-        tokio::task::spawn_blocking(move || {
-            copy_dir_recursive(&src, &dst)
-        })
-        .await
-        .map_err(|e| DomainError::Internal(format!("spawn_blocking join error: {e}")))?
-        .map_err(|e| DomainError::VcsError(format!("clone_workspace copy failed: {e}")))?;
+        tokio::task::spawn_blocking(move || copy_dir_recursive(&src, &dst))
+            .await
+            .map_err(|e| DomainError::Internal(format!("spawn_blocking join error: {e}")))?
+            .map_err(|e| DomainError::VcsError(format!("clone_workspace copy failed: {e}")))?;
 
         info!(
             target = %target_path.display(),
@@ -2164,16 +2318,16 @@ impl VcsEngine for JujutsuEngine {
         source_ref: &str,
         target_ref: &str,
     ) -> Result<Vec<domain::ports::vcs_engine::FileDiff>, DomainError> {
-        let handle_arc = self.get_handle(repo_id).ok_or_else(|| {
-            DomainError::VcsError(format!("workspace not initialized for repo {repo_id}"))
-        })?;
+        let (owner_id, handle_arc) = self.get_or_open(repo_id).await?;
 
-        let git_dir = self.git_repo_path(repo_id);
+        let git_dir = self.git_dir_for_owner(&owner_id, repo_id);
         let source = source_ref.to_string();
         let target = target_ref.to_string();
 
         tokio::task::spawn_blocking(move || {
-            use domain::ports::vcs_engine::{DiffHunk, DiffLine, DiffLineKind, DiffStatus, FileDiff};
+            use domain::ports::vcs_engine::{
+                DiffHunk, DiffLine, DiffLineKind, DiffStatus, FileDiff,
+            };
 
             let guard = handle_arc.lock();
             let wh = &*guard;
@@ -2231,7 +2385,8 @@ impl VcsEngine for JujutsuEngine {
                         Ok(mut reader) => {
                             let mut buf = Vec::new();
                             match pollster::block_on(tokio::io::AsyncReadExt::read_to_end(
-                                &mut reader, &mut buf,
+                                &mut reader,
+                                &mut buf,
                             )) {
                                 Ok(_) => Some(buf),
                                 Err(_) => None,
@@ -2250,7 +2405,8 @@ impl VcsEngine for JujutsuEngine {
                         Ok(mut reader) => {
                             let mut buf = Vec::new();
                             match pollster::block_on(tokio::io::AsyncReadExt::read_to_end(
-                                &mut reader, &mut buf,
+                                &mut reader,
+                                &mut buf,
                             )) {
                                 Ok(_) => Some(buf),
                                 Err(_) => None,
@@ -2305,8 +2461,7 @@ impl VcsEngine for JujutsuEngine {
                         .unwrap_or((1, 1));
                     let old_count = old_end.saturating_sub(old_start - 1);
                     let new_count = new_end.saturating_sub(new_start - 1);
-                    let header =
-                        format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@");
+                    let header = format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@");
 
                     for op in &group {
                         for change in text_diff.iter_changes(op) {
@@ -2388,15 +2543,16 @@ impl VcsEngine for JujutsuEngine {
         parent_repo_id: &Uuid,
         source_repo_id: &Uuid,
     ) -> Result<(), DomainError> {
-        let source_git_dir = self.git_repo_path(source_repo_id);
         let remote_name_str = format!("fork-{source_repo_id}");
         let src_id = *source_repo_id;
         let par_id = *parent_repo_id;
 
-        // Handle jj nécessaire — on travaille directement avec MutableRepo
-        let handle_arc = self.get_handle(parent_repo_id).ok_or_else(|| {
-            DomainError::VcsError(format!("workspace not initialized for repo {parent_repo_id}"))
-        })?;
+        // Phase P2 — Ouvrir parent ET fork avant toute acquisition de verrou
+        // (aucun Mutex tenu pendant l'ouverture de l'autre dépôt → zéro interblocage AB/BA).
+        let (parent_owner_id, handle_arc) = self.get_or_open(parent_repo_id).await?;
+        let (source_owner_id, _source_handle) = self.get_or_open(source_repo_id).await?;
+        let parent_git_dir = self.git_dir_for_owner(&parent_owner_id, parent_repo_id);
+        let source_git_dir = self.git_dir_for_owner(&source_owner_id, source_repo_id);
 
         info!(
             parent = %parent_repo_id,
@@ -2413,25 +2569,21 @@ impl VcsEngine for JujutsuEngine {
             )));
         }
 
-        let parent_git_dir = self.git_repo_path(parent_repo_id);
-
         tokio::task::spawn_blocking(move || {
             let mut guard = handle_arc.lock();
             let wh = &mut *guard;
 
             // Normaliser le chemin source pour Git (forward slashes, même sur Windows)
-            let source_url = source_git_dir
-                .to_string_lossy()
-                .replace('\\', "/");
+            let source_url = source_git_dir.to_string_lossy().replace('\\', "/");
 
             // ── Recharger le repo jj pour ouvrir une transaction ──────
             let settings = JujutsuEngine::create_settings()?;
             let jj_repo_path = parent_git_dir
                 .parent() // store
                 .and_then(|p| p.parent()) // repo
-                .ok_or_else(|| DomainError::VcsError(
-                    "Cannot resolve jj repo path from git dir".to_string()
-                ))?;
+                .ok_or_else(|| {
+                    DomainError::VcsError("Cannot resolve jj repo path from git dir".to_string())
+                })?;
 
             let store_factories = jj_lib::repo::StoreFactories::default();
             let repo_loader = jj_lib::repo::RepoLoader::init_from_file_system(
@@ -2439,14 +2591,10 @@ impl VcsEngine for JujutsuEngine {
                 &jj_repo_path,
                 &store_factories,
             )
-            .map_err(|e| DomainError::VcsError(format!(
-                "RepoLoader reload failed: {e}"
-            )))?;
+            .map_err(|e| DomainError::VcsError(format!("RepoLoader reload failed: {e}")))?;
 
             let reloaded_repo = pollster::block_on(repo_loader.load_at_head())
-                .map_err(|e| DomainError::VcsError(format!(
-                    "reload load_at_head failed: {e}"
-                )))?;
+                .map_err(|e| DomainError::VcsError(format!("reload load_at_head failed: {e}")))?;
 
             let import_options = jj_lib::git::GitImportOptions {
                 auto_local_bookmark: true,
@@ -2496,22 +2644,25 @@ impl VcsEngine for JujutsuEngine {
                 pollster::block_on(tx.commit(format!(
                     "SHINOBI: add fork remote fork-{src_id} in {par_id} (Phase D6-fix)"
                 )))
-                .map_err(|e| DomainError::VcsError(format!(
-                    "fetch_fork_refs add_remote tx.commit failed: {e}"
-                )))?;
+                .map_err(|e| {
+                    DomainError::VcsError(format!(
+                        "fetch_fork_refs add_remote tx.commit failed: {e}"
+                    ))
+                })?;
 
                 let refreshed_loader = jj_lib::repo::RepoLoader::init_from_file_system(
                     &settings,
                     &jj_repo_path,
                     &store_factories,
                 )
-                .map_err(|e| DomainError::VcsError(format!(
-                    "RepoLoader reload after add_remote failed: {e}"
-                )))?;
-                pollster::block_on(refreshed_loader.load_at_head())
-                    .map_err(|e| DomainError::VcsError(format!(
+                .map_err(|e| {
+                    DomainError::VcsError(format!("RepoLoader reload after add_remote failed: {e}"))
+                })?;
+                pollster::block_on(refreshed_loader.load_at_head()).map_err(|e| {
+                    DomainError::VcsError(format!(
                         "reload load_at_head after add_remote failed: {e}"
-                    )))?
+                    ))
+                })?
             } else {
                 drop(tx);
                 reloaded_repo
@@ -2528,17 +2679,12 @@ impl VcsEngine for JujutsuEngine {
             // un conflit d'emprunt (get_git_repo emprunte tx en immutable,
             // GitFetch::new emprunte tx.repo_mut() en mutable).
             let git_repo = jj_lib::git::get_git_repo(tx.repo().store())
-                .map_err(|e| DomainError::VcsError(format!(
-                    "get_git_repo failed: {e}"
-                )))?;
+                .map_err(|e| DomainError::VcsError(format!("get_git_repo failed: {e}")))?;
 
-            let (_ignored, bookmark_expr) = jj_lib::git::load_default_fetch_bookmarks(
-                jj_remote_name,
-                &git_repo,
-            )
-            .map_err(|e| DomainError::VcsError(format!(
-                "load_default_fetch_bookmarks failed: {e}"
-            )))?;
+            let (_ignored, bookmark_expr) =
+                jj_lib::git::load_default_fetch_bookmarks(jj_remote_name, &git_repo).map_err(
+                    |e| DomainError::VcsError(format!("load_default_fetch_bookmarks failed: {e}")),
+                )?;
 
             let fetch_expr = jj_lib::git::GitFetchRefExpression {
                 bookmark: bookmark_expr,
@@ -2546,64 +2692,67 @@ impl VcsEngine for JujutsuEngine {
             };
 
             let expanded = jj_lib::git::expand_fetch_refspecs(jj_remote_name, fetch_expr)
-                .map_err(|e| DomainError::VcsError(format!(
-                    "expand_fetch_refspecs failed: {e}"
-                )))?;
+                .map_err(|e| DomainError::VcsError(format!("expand_fetch_refspecs failed: {e}")))?;
 
             drop(git_repo); // Libérer l'emprunt immutable avant le mut
 
             let subprocess_options = jj_lib::git::GitSubprocessOptions::from_settings(&settings)
-                .map_err(|e| DomainError::VcsError(format!(
-                    "GitSubprocessOptions failed: {e}"
-                )))?;
+                .map_err(|e| DomainError::VcsError(format!("GitSubprocessOptions failed: {e}")))?;
 
-            let mut git_fetch = jj_lib::git::GitFetch::new(
-                tx.repo_mut(),
-                subprocess_options,
-                &import_options,
-            )
-            .map_err(|e| DomainError::VcsError(format!(
-                "GitFetch::new failed: {e}"
-            )))?;
+            let mut git_fetch =
+                jj_lib::git::GitFetch::new(tx.repo_mut(), subprocess_options, &import_options)
+                    .map_err(|e| DomainError::VcsError(format!("GitFetch::new failed: {e}")))?;
 
             // Callback no-op pour le fetch local (pas besoin de progress/auth)
             struct NoopCallback;
             impl jj_lib::git::GitSubprocessCallback for NoopCallback {
-                fn needs_progress(&self) -> bool { false }
-                fn progress(&mut self, _: &jj_lib::git::GitProgress) -> std::io::Result<()> { Ok(()) }
-                fn local_sideband(&mut self, _: &[u8], _: Option<jj_lib::git::GitSidebandLineTerminator>) -> std::io::Result<()> { Ok(()) }
-                fn remote_sideband(&mut self, _: &[u8], _: Option<jj_lib::git::GitSidebandLineTerminator>) -> std::io::Result<()> { Ok(()) }
+                fn needs_progress(&self) -> bool {
+                    false
+                }
+                fn progress(&mut self, _: &jj_lib::git::GitProgress) -> std::io::Result<()> {
+                    Ok(())
+                }
+                fn local_sideband(
+                    &mut self,
+                    _: &[u8],
+                    _: Option<jj_lib::git::GitSidebandLineTerminator>,
+                ) -> std::io::Result<()> {
+                    Ok(())
+                }
+                fn remote_sideband(
+                    &mut self,
+                    _: &[u8],
+                    _: Option<jj_lib::git::GitSidebandLineTerminator>,
+                ) -> std::io::Result<()> {
+                    Ok(())
+                }
             }
             let mut callback = NoopCallback;
 
-            git_fetch.fetch(
-                jj_remote_name,
-                expanded,
-                &mut callback,
-                None, // depth = None (full fetch)
-                None, // fetch_tags_override = None
-            )
-            .map_err(|e| DomainError::VcsError(format!(
-                "jj git fetch fork-{src_id} failed: {e}"
-            )))?;
+            git_fetch
+                .fetch(
+                    jj_remote_name,
+                    expanded,
+                    &mut callback,
+                    None, // depth = None (full fetch)
+                    None, // fetch_tags_override = None
+                )
+                .map_err(|e| {
+                    DomainError::VcsError(format!("jj git fetch fork-{src_id} failed: {e}"))
+                })?;
 
             // import_refs intégré dans GitFetch — synchronise jj avec les nouvelles refs
-            let _stats = pollster::block_on(git_fetch.import_refs())
-                .map_err(|e| DomainError::VcsError(format!(
-                    "jj git import_refs after fetch failed: {e}"
-                )))?;
+            let _stats = pollster::block_on(git_fetch.import_refs()).map_err(|e| {
+                DomainError::VcsError(format!("jj git import_refs after fetch failed: {e}"))
+            })?;
 
             drop(git_fetch); // Libérer l'emprunt mut sur tx
 
             // ── Étape 3 : Commit de la transaction jj ────────────────
-            let new_repo = pollster::block_on(
-                tx.commit(format!(
-                    "SHINOBI: fetch fork refs fork-{src_id} into {par_id} (Phase 37E — Trou de Ver)"
-                )),
-            )
-            .map_err(|e| DomainError::VcsError(format!(
-                "fetch_fork_refs tx.commit failed: {e}"
-            )))?;
+            let new_repo = pollster::block_on(tx.commit(format!(
+                "SHINOBI: fetch fork refs fork-{src_id} into {par_id} (Phase 37E — Trou de Ver)"
+            )))
+            .map_err(|e| DomainError::VcsError(format!("fetch_fork_refs tx.commit failed: {e}")))?;
 
             // ── Étape 4 : Mettre à jour le handle jj ────────────────
             wh.update_repo(new_repo);
@@ -2630,9 +2779,7 @@ impl VcsEngine for JujutsuEngine {
         let par_id = *parent_repo_id;
 
         // Handle jj nécessaire pour la transaction
-        let handle_arc = self.get_handle(parent_repo_id).ok_or_else(|| {
-            DomainError::VcsError(format!("workspace not initialized for repo {parent_repo_id}"))
-        })?;
+        let (parent_owner_id, handle_arc) = self.get_or_open(parent_repo_id).await?;
 
         info!(
             parent = %parent_repo_id,
@@ -2641,7 +2788,7 @@ impl VcsEngine for JujutsuEngine {
             "🧹 Nettoyage du Trou de Ver via jj-lib natif"
         );
 
-        let parent_git_dir = self.git_repo_path(parent_repo_id);
+        let parent_git_dir = self.git_dir_for_owner(&parent_owner_id, parent_repo_id);
 
         tokio::task::spawn_blocking(move || {
             let mut guard = handle_arc.lock();
@@ -2652,9 +2799,9 @@ impl VcsEngine for JujutsuEngine {
             let jj_repo_path = parent_git_dir
                 .parent() // store
                 .and_then(|p| p.parent()) // repo
-                .ok_or_else(|| DomainError::VcsError(
-                    "Cannot resolve jj repo path from git dir".to_string()
-                ))?;
+                .ok_or_else(|| {
+                    DomainError::VcsError("Cannot resolve jj repo path from git dir".to_string())
+                })?;
 
             let store_factories = jj_lib::repo::StoreFactories::default();
             let repo_loader = jj_lib::repo::RepoLoader::init_from_file_system(
@@ -2662,14 +2809,13 @@ impl VcsEngine for JujutsuEngine {
                 jj_repo_path,
                 &store_factories,
             )
-            .map_err(|e| DomainError::VcsError(format!(
-                "RepoLoader reload failed after cleanup: {e}"
-            )))?;
+            .map_err(|e| {
+                DomainError::VcsError(format!("RepoLoader reload failed after cleanup: {e}"))
+            })?;
 
-            let reloaded_repo = pollster::block_on(repo_loader.load_at_head())
-                .map_err(|e| DomainError::VcsError(format!(
-                    "reload load_at_head failed after cleanup: {e}"
-                )))?;
+            let reloaded_repo = pollster::block_on(repo_loader.load_at_head()).map_err(|e| {
+                DomainError::VcsError(format!("reload load_at_head failed after cleanup: {e}"))
+            })?;
 
             let mut tx = reloaded_repo.start_transaction();
 
@@ -2677,10 +2823,7 @@ impl VcsEngine for JujutsuEngine {
             // Supprime le remote + ses refs + ses bookmarks jj en une opération.
             // Idempotent : si le remote n'existe pas, on skip.
             let jj_remote_name = jj_lib::ref_name::RemoteName::new(&remote_name_str);
-            let remove_result = jj_lib::git::remove_remote(
-                tx.repo_mut(),
-                jj_remote_name,
-            );
+            let remove_result = jj_lib::git::remove_remote(tx.repo_mut(), jj_remote_name);
 
             match remove_result {
                 Ok(()) => {
@@ -2688,7 +2831,10 @@ impl VcsEngine for JujutsuEngine {
                 }
                 Err(e) => {
                     let err_msg = format!("{e}");
-                    if err_msg.contains("NoSuchRemote") || err_msg.contains("not found") || err_msg.contains("no such remote") {
+                    if err_msg.contains("NoSuchRemote")
+                        || err_msg.contains("not found")
+                        || err_msg.contains("no such remote")
+                    {
                         info!(remote = %remote_name_str, "🧹 Remote déjà absent — noop");
                         return Ok(());
                     } else {
@@ -2700,14 +2846,12 @@ impl VcsEngine for JujutsuEngine {
             }
 
             // ── Étape 2 : Commit de la transaction jj ────────────────
-            let new_repo = pollster::block_on(
-                tx.commit(format!(
-                    "SHINOBI: cleanup fork remote fork-{src_id} from {par_id} (Phase 37E)"
-                )),
-            )
-            .map_err(|e| DomainError::VcsError(format!(
-                "cleanup_fork_remote tx.commit failed: {e}"
-            )))?;
+            let new_repo = pollster::block_on(tx.commit(format!(
+                "SHINOBI: cleanup fork remote fork-{src_id} from {par_id} (Phase 37E)"
+            )))
+            .map_err(|e| {
+                DomainError::VcsError(format!("cleanup_fork_remote tx.commit failed: {e}"))
+            })?;
 
             // ── Étape 3 : Mettre à jour le handle jj ────────────────
             wh.update_repo(new_repo);
@@ -2966,11 +3110,19 @@ mod tests {
             .await;
         assert!(result.is_err(), "create_operation should fail without init");
 
-        let err = result.unwrap_err();
-        let err_str = err.to_string();
-        assert!(
-            err_str.contains("workspace not initialized"),
-            "Error should mention workspace not initialized, got: {err_str}"
+        // Phase P2 (2A) : un workspace inexistant sur disque renvoie NotFound
+        // et ne crée aucun dossier fantôme.
+        match result.unwrap_err() {
+            DomainError::NotFound { entity_type, id } => {
+                assert_eq!(entity_type, "Workspace");
+                assert_eq!(id, repo_id);
+            }
+            other => panic!("Expected DomainError::NotFound for missing workspace, got: {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_dir(tmp.path()).unwrap().count(),
+            0,
+            "aucun dépôt fantôme ne doit être créé sur disque"
         );
     }
 
@@ -3426,10 +3578,18 @@ mod tests {
 
         assert!(result.is_err(), "reload_repo should fail without init");
 
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("workspace not initialized"),
-            "Error should mention workspace not initialized: {err}"
+        // Phase P2 (2A) : NotFound sans création de dossier fantôme.
+        match result.unwrap_err() {
+            DomainError::NotFound { entity_type, id } => {
+                assert_eq!(entity_type, "Workspace");
+                assert_eq!(id, repo_id);
+            }
+            other => panic!("Expected DomainError::NotFound for missing workspace, got: {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_dir(tmp.path()).unwrap().count(),
+            0,
+            "aucun dépôt fantôme ne doit être créé sur disque"
         );
     }
 
@@ -3565,19 +3725,31 @@ mod tests {
         let fork_id = Uuid::new_v4();
 
         // 1. Initialiser le parent avec un commit sur `refs/heads/main`.
-        engine.init_workspace(&parent_owner, &parent_id).await.unwrap();
+        engine
+            .init_workspace(&parent_owner, &parent_id)
+            .await
+            .unwrap();
         let base_cid = engine
             .create_operation(
                 &parent_id,
                 "Initial commit",
                 &[],
-                &[("src/calc.rs".to_string(), b"pub fn add(a: i32, b: i32) -> i32 { a + b }\n".to_vec())],
+                &[(
+                    "src/calc.rs".to_string(),
+                    b"pub fn add(a: i32, b: i32) -> i32 { a + b }\n".to_vec(),
+                )],
             )
             .await
             .unwrap();
         let parent_git = engine.git_repo_path(&parent_id);
         let status = std::process::Command::new("git")
-            .args(["--git-dir", parent_git.to_str().unwrap(), "update-ref", "refs/heads/main", base_cid.as_str()])
+            .args([
+                "--git-dir",
+                parent_git.to_str().unwrap(),
+                "update-ref",
+                "refs/heads/main",
+                base_cid.as_str(),
+            ])
             .status()
             .unwrap();
         assert!(status.success(), "git update-ref main failed");
@@ -3601,7 +3773,13 @@ mod tests {
             .unwrap();
         let fork_git = engine.git_repo_path(&fork_id);
         let status = std::process::Command::new("git")
-            .args(["--git-dir", fork_git.to_str().unwrap(), "update-ref", "refs/heads/feat/d6-test", fork_cid.as_str()])
+            .args([
+                "--git-dir",
+                fork_git.to_str().unwrap(),
+                "update-ref",
+                "refs/heads/feat/d6-test",
+                fork_cid.as_str(),
+            ])
             .status()
             .unwrap();
         assert!(status.success(), "git update-ref feat/d6-test failed");
@@ -3625,5 +3803,342 @@ mod tests {
             .fetch_fork_refs(&parent_id, &fork_id)
             .await
             .expect("second fetch_fork_refs must be idempotent");
+    }
+
+    // ── Phase P2 — Ouverture paresseuse `get_or_open` au démarrage à froid ──
+
+    #[tokio::test]
+    async fn test_lazy_open_after_cold_restart_reads_writes_and_deletes_without_init() {
+        let tmp = short_temp_dir();
+        let owner_id = test_owner_id();
+        let repo_id = test_repo_id();
+
+        // 1. Instance 1 : initialiser, commiter, créer 2 branches Git (`main` + `feat/cold`)
+        let commit_cid = {
+            let engine1 = JujutsuEngine::new(tmp.path());
+            engine1.init_workspace(&owner_id, &repo_id).await.unwrap();
+            let cid = engine1
+                .create_operation(
+                    &repo_id,
+                    "Cold restart test commit",
+                    &[],
+                    &[("README.md".to_string(), b"# Shinobi Cold Open\n".to_vec())],
+                )
+                .await
+                .unwrap();
+
+            let git_dir = engine1.git_repo_path(&repo_id);
+            for ref_name in ["refs/heads/main", "refs/heads/feat/cold"] {
+                let status = std::process::Command::new("git")
+                    .args([
+                        "--git-dir",
+                        git_dir.to_str().unwrap(),
+                        "update-ref",
+                        ref_name,
+                        cid.as_str(),
+                    ])
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "git update-ref {ref_name} failed");
+            }
+            engine1.reload_repo(&repo_id).await.unwrap();
+            cid
+        }; // `engine1` droppé : simule un redémarrage à froid
+
+        // 2. Instance 2 vierge (DashMap vide) — AUCUN appel `init_workspace` !
+        let engine2 = JujutsuEngine::new(tmp.path());
+
+        let refs = engine2
+            .list_refs(&repo_id)
+            .await
+            .expect("list_refs at cold start");
+        assert!(refs.iter().any(|r| r.name == "main"), "main ref expected");
+        assert!(
+            refs.iter().any(|r| r.name == "feat/cold"),
+            "feat/cold ref expected"
+        );
+
+        let tree = engine2
+            .list_tree(&repo_id, "main", "")
+            .await
+            .expect("list_tree at cold start");
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].path, "README.md");
+
+        let blob = engine2
+            .read_blob(&repo_id, "main", "README.md")
+            .await
+            .expect("read_blob at cold start");
+        assert_eq!(blob, b"# Shinobi Cold Open\n");
+
+        let head = engine2
+            .resolve_head(&repo_id)
+            .await
+            .expect("resolve_head at cold start");
+        assert_eq!(head.as_ref().map(|c| c.as_str()), Some(commit_cid.as_str()));
+
+        // `delete_branch` sur une 3e instance froide (prouve zéro fallback plat silencieux)
+        let engine3 = JujutsuEngine::new(tmp.path());
+        let deleted = engine3
+            .delete_branch(&repo_id, "feat/cold")
+            .await
+            .expect("delete_branch at cold start");
+        assert!(deleted, "feat/cold must be deleted at cold start");
+
+        let refs_after = engine3.list_refs(&repo_id).await.unwrap();
+        assert!(!refs_after.iter().any(|r| r.name == "feat/cold"));
+    }
+
+    #[tokio::test]
+    async fn test_lazy_open_fetch_fork_refs_cold_parent_and_cold_fork() {
+        let tmp = short_temp_dir();
+        let parent_owner = test_owner_id();
+        let parent_id = test_repo_id();
+        let fork_owner = test_owner_id();
+        let fork_id = test_repo_id();
+
+        // 1. Instance 1 : créer parent + fork + commit fork
+        {
+            let engine1 = JujutsuEngine::new(tmp.path());
+            engine1
+                .init_workspace(&parent_owner, &parent_id)
+                .await
+                .unwrap();
+            let base_cid = engine1
+                .create_operation(
+                    &parent_id,
+                    "Initial commit",
+                    &[],
+                    &[(
+                        "src/lib.rs".to_string(),
+                        b"pub fn one() -> i32 { 1 }\n".to_vec(),
+                    )],
+                )
+                .await
+                .unwrap();
+            let parent_git = engine1.git_repo_path(&parent_id);
+            let status = std::process::Command::new("git")
+                .args([
+                    "--git-dir",
+                    parent_git.to_str().unwrap(),
+                    "update-ref",
+                    "refs/heads/main",
+                    base_cid.as_str(),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            engine1.reload_repo(&parent_id).await.unwrap();
+
+            engine1
+                .clone_workspace(&parent_owner, &parent_id, &fork_owner, &fork_id)
+                .await
+                .unwrap();
+            let fork_cid = engine1
+                .create_operation(
+                    &fork_id,
+                    "Fork change",
+                    &[base_cid.as_str().to_string()],
+                    &[(
+                        "src/lib.rs".to_string(),
+                        b"pub fn one() -> i32 { 1 }\npub fn two() -> i32 { 2 }\n".to_vec(),
+                    )],
+                )
+                .await
+                .unwrap();
+            let fork_git = engine1.git_repo_path(&fork_id);
+            let status = std::process::Command::new("git")
+                .args([
+                    "--git-dir",
+                    fork_git.to_str().unwrap(),
+                    "update-ref",
+                    "refs/heads/feat/cold-fork",
+                    fork_cid.as_str(),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        // 2. Instance 2 froide : parent ET fork absents du DashMap
+        let engine2 = JujutsuEngine::new(tmp.path());
+        engine2
+            .fetch_fork_refs(&parent_id, &fork_id)
+            .await
+            .expect("fetch_fork_refs must lazily open both parent and fork");
+
+        let diffs = engine2
+            .diff_merge_base(
+                &parent_id,
+                &format!("fork-{fork_id}/feat/cold-fork"),
+                "main",
+            )
+            .await
+            .expect("diff_merge_base after cold fetch_fork_refs");
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].path, "src/lib.rs");
+
+        // 3. Instance 3 froide : cleanup_fork_remote sans init préalable
+        let engine3 = JujutsuEngine::new(tmp.path());
+        engine3
+            .cleanup_fork_remote(&parent_id, &fork_id)
+            .await
+            .expect("cleanup_fork_remote must lazily open parent");
+    }
+
+    #[tokio::test]
+    async fn test_lazy_open_missing_workspace_and_missing_root_return_not_found_without_phantom_dir()
+     {
+        let tmp = short_temp_dir();
+        let missing_id = test_repo_id();
+
+        // Cas A (Garde-fou #1) : workspace_root supprimé / inexistant → NotFound (jamais 500 I/O)
+        let missing_root = tmp.path().join("never-created-root");
+        let engine_missing = JujutsuEngine::new(&missing_root);
+        std::fs::remove_dir_all(&missing_root).unwrap();
+        assert!(!missing_root.exists());
+
+        let err = engine_missing.list_refs(&missing_id).await.unwrap_err();
+        assert!(
+            matches!(err, DomainError::NotFound { entity_type: "Workspace", id } if id == missing_id),
+            "expected NotFound on missing workspace_root, got: {err:?}"
+        );
+        assert!(
+            !missing_root.exists(),
+            "workspace_root ne doit pas être recréé en lecture"
+        );
+
+        // Cas B (Garde-fou #1) : fichiers parasites + dossiers non-UUID ignorés, zéro dossier fantôme
+        let tmp_noise = short_temp_dir();
+        std::fs::write(tmp_noise.path().join(".DS_Store"), b"noise").unwrap();
+        std::fs::write(tmp_noise.path().join("Thumbs.db"), b"noise").unwrap();
+        std::fs::create_dir_all(
+            tmp_noise
+                .path()
+                .join("not-a-uuid")
+                .join(missing_id.to_string()),
+        )
+        .unwrap();
+
+        let engine_noise = JujutsuEngine::new(tmp_noise.path());
+        let err_refs = engine_noise.list_refs(&missing_id).await.unwrap_err();
+        assert!(
+            matches!(err_refs, DomainError::NotFound { entity_type: "Workspace", id } if id == missing_id)
+        );
+
+        let err_blob = engine_noise
+            .read_blob(&missing_id, "main", "README.md")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_blob, DomainError::NotFound { entity_type: "Workspace", id } if id == missing_id)
+        );
+
+        let err_del = engine_noise
+            .delete_branch(&missing_id, "main")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_del, DomainError::NotFound { entity_type: "Workspace", id } if id == missing_id)
+        );
+
+        // Aucun dossier UUID fantôme créé
+        let entries_count = std::fs::read_dir(tmp_noise.path()).unwrap().count();
+        assert_eq!(
+            entries_count, 3,
+            "seuls .DS_Store, Thumbs.db et not-a-uuid doivent exister"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lazy_open_concurrent_and_init_workspace_share_single_mutex_handle() {
+        let tmp = short_temp_dir();
+        let owner_id = test_owner_id();
+        let repo_id = test_repo_id();
+
+        {
+            let engine1 = JujutsuEngine::new(tmp.path());
+            engine1.init_workspace(&owner_id, &repo_id).await.unwrap();
+        }
+
+        // Garde-fou #2 : course simultanée get_or_open × 2 + init_workspace défensif
+        let engine2 = JujutsuEngine::new(tmp.path());
+        let (r1, r2, r3) = tokio::join!(
+            engine2.get_or_open(&repo_id),
+            engine2.get_or_open(&repo_id),
+            engine2.init_workspace(&owner_id, &repo_id),
+        );
+
+        let (o1, h1) = r1.expect("first concurrent get_or_open");
+        let (o2, h2) = r2.expect("second concurrent get_or_open");
+        r3.expect("concurrent defensive init_workspace");
+        let (o3, h3) = engine2.get_or_open(&repo_id).await.unwrap();
+
+        assert_eq!(o1, owner_id);
+        assert_eq!(o2, owner_id);
+        assert_eq!(o3, owner_id);
+        assert!(
+            Arc::ptr_eq(&h1, &h2),
+            "les accès concurrents doivent partager le même Mutex"
+        );
+        assert!(
+            Arc::ptr_eq(&h1, &h3),
+            "init_workspace ne doit jamais scinder le Arc<Mutex>"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lazy_open_rejects_legacy_simple_backend_without_deleting_jj_dir() {
+        let tmp = short_temp_dir();
+        let owner_id = test_owner_id();
+        let repo_id = test_repo_id();
+
+        let store_dir = tmp
+            .path()
+            .join(owner_id.to_string())
+            .join(repo_id.to_string())
+            .join(".jj")
+            .join("repo")
+            .join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let type_file = store_dir.join("type");
+        std::fs::write(&type_file, "Simple\n").unwrap();
+
+        let engine = JujutsuEngine::new(tmp.path());
+        let err = match engine.get_or_open(&repo_id).await {
+            Err(e) => e,
+            Ok(_) => panic!("expected SimpleBackend error, got Ok"),
+        };
+        assert!(
+            matches!(err, DomainError::VcsError(ref msg) if msg.contains("SimpleBackend")),
+            "expected explicit SimpleBackend VcsError, got: {err:?}"
+        );
+        assert!(
+            type_file.exists(),
+            "get_or_open ne doit jamais supprimer .jj/ silencieusement"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_git_repo_path_cold_matches_hot_layout() {
+        let tmp = short_temp_dir();
+        let owner_id = test_owner_id();
+        let repo_id = test_repo_id();
+
+        // 1. Chemin chaud (en cache DashMap)
+        let hot_path = {
+            let engine1 = JujutsuEngine::new(tmp.path());
+            engine1.init_workspace(&owner_id, &repo_id).await.unwrap();
+            engine1.git_repo_path(&repo_id)
+        };
+        assert!(hot_path.is_dir(), "bare git dir must exist on disk");
+
+        // 2. Garde-fou #4 : moteur neuf (DashMap vide) → même layout exact `.jj/repo/store/git`
+        let engine2 = JujutsuEngine::new(tmp.path());
+        let cold_path = engine2.git_repo_path(&repo_id);
+        assert_eq!(
+            cold_path, hot_path,
+            "cold git_repo_path must match hot DashMap layout"
+        );
     }
 }

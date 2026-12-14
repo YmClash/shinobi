@@ -467,13 +467,12 @@ async fn main() -> anyhow::Result<()> {
     let github_service: Arc<dyn domain::ports::github_service::GitHubService> =
         Arc::new(GitHubClient::new());
 
-    let vcs_concrete = Arc::new(JujutsuEngine::new(&config.vcs_workspace_root));
-
+    // Phase P2 (3A) — Partager l'instance unique `vcs` (plus de 2ᵉ DashMap isolé `vcs_concrete`).
     let import_github_repo = Arc::new(ImportGitHubRepoUseCase::new(
         github_service.clone(),
         actor_repo.clone(),
         repo_repo.clone(),
-        vcs_concrete.clone(),
+        vcs.clone(),
         repo.clone(),
         content_store.clone(),
         event_publisher.clone(),
