@@ -82,3 +82,41 @@
   padding: 0.05rem 0.4rem; border-radius: 4px; font-size: 0.85em;
   border: 1px dashed var(--border); color: var(--muted-foreground); text-decoration: none;
 }
+
+/* ── Theme: Parchemin (Scroll) — Phase P4 (option 2A) ──────── */
+[data-theme="scroll"] :where(.shinobi-markdown) a:not(.mention-link):not(.safe-md-img-link) {
+  color: #1d4ed8;
+}
+[data-theme="scroll"] :where(.shinobi-markdown) a:not(.mention-link):not(.safe-md-img-link):hover {
+  color: #1e3a8a;
+}
+[data-theme="scroll"] :where(.shinobi-markdown) li::marker {
+  color: var(--primary);
+}
+[data-theme="scroll"] :where(.shinobi-markdown) input[type="checkbox"] {
+  accent-color: var(--primary);
+}
+[data-theme="scroll"] :where(.shinobi-markdown) code {
+  background: oklch(0.88 0.028 76);
+  color: oklch(0.24 0.04 48);
+  border: 1px solid oklch(0.76 0.04 70 / 60%);
+}
+[data-theme="scroll"] :where(.shinobi-markdown) pre {
+  background: oklch(0.90 0.026 78);
+  border-color: var(--border);
+}
+/* Garde-fou #3 : aucun double encadré sur `pre code` */
+[data-theme="scroll"] :where(.shinobi-markdown) pre code {
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: oklch(0.24 0.03 50);
+}
+[data-theme="scroll"] :where(.shinobi-markdown) blockquote {
+  border-left-color: var(--primary);
+  background: oklch(0.88 0.03 76 / 65%);
+  color: oklch(0.34 0.04 50);
+}
+[data-theme="scroll"] :where(.shinobi-markdown) .katex {
+  color: var(--foreground);
+}

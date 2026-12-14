@@ -211,42 +211,46 @@ html * {
 }
 
 /* ═══════════════════════════════════════════════════════════════
-   SHIKI — Dual Theme CSS Variables (vitesse-dark / vitesse-light)
-   Dark themes → use --shiki-dark inline colors
-   Light themes → use --shiki-light inline colors
+   SHIKI — Dual Theme CSS Variables (vitesse-dark / github-light)
+   Phase P4 : `defaultColor: false` émet --shiki-dark & --shiki-light.
+   Dark themes  → --shiki-dark  (Ninja, Cyberpunk, Glass, défaut SSR)
+   Light theme  → --shiki-light (Parchemin / Scroll)
    ═══════════════════════════════════════════════════════════════ */
 
-/* ── Dark themes (Ninja, Cyberpunk, Glass) — use dark variant ─ */
+/* ── Dark themes (Ninja, Cyberpunk, Glass + SSR fallback) ──── */
+:root:not([data-theme="scroll"]) .shiki,
 [data-theme="ninja"] .shiki,
 [data-theme="cyberpunk"] .shiki,
-[data-theme="glass"] .shiki,
-:root .shiki {
+[data-theme="glass"] .shiki {
   background-color: var(--shiki-dark-bg, #121212) !important;
   color: var(--shiki-dark, #dbd7ca) !important;
 }
 
+:root:not([data-theme="scroll"]) .shiki span,
 [data-theme="ninja"] .shiki span,
 [data-theme="cyberpunk"] .shiki span,
-[data-theme="glass"] .shiki span,
-:root .shiki span {
+[data-theme="glass"] .shiki span {
   color: var(--shiki-dark) !important;
 }
 
-/* ── Light theme (Parchemin/Scroll) — use light variant ─────── */
+/* ── Light theme (Parchemin / Scroll) — github-light ───────── */
 [data-theme="scroll"] .shiki {
-  background-color: var(--shiki-light-bg, #ffffff) !important;
-  color: var(--shiki-light, #393a34) !important;
+  background-color: var(--card, #faf6ee) !important;
+  color: var(--shiki-light, #24292e) !important;
 }
 
 [data-theme="scroll"] .shiki span {
   color: var(--shiki-light) !important;
 }
 
+[data-theme="scroll"] .shiki-block .shiki code .line::before {
+  opacity: 0.65;
+}
+
 /* ── Shiki block styling ───────────────────────────────────── */
 .shiki-block .shiki {
   margin: 0;
   padding: 0.75rem 1rem;
-  background: var(--shiki-color-background) !important;
   overflow-x: auto;
 }
 
@@ -2941,6 +2945,349 @@ html * {
   font-size: 0.72rem;
   line-height: 1.5;
   font-style: italic;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   THEME: PARCHEMIN (SCROLL) — Explorateur de Code (Phase P4)
+   Surfaces claires, contrastes ≥ 4.5:1 et états :hover / :focus-visible
+   ═══════════════════════════════════════════════════════════════ */
+
+/* ── Header dépôt & actions ─────────────────────────────────── */
+[data-theme="scroll"] .ex-repo-header {
+  border-bottom-color: var(--border);
+}
+
+[data-theme="scroll"] .ex-repo-link:hover .ex-reponame {
+  color: var(--primary);
+}
+
+[data-theme="scroll"] .ex-visibility-badge {
+  background: var(--muted);
+  color: var(--foreground);
+  border-color: var(--border);
+}
+
+[data-theme="scroll"] .ex-btn-ghost {
+  background: var(--card);
+  border-color: var(--border);
+  color: var(--foreground);
+}
+
+[data-theme="scroll"] .ex-btn-ghost:hover,
+[data-theme="scroll"] .ex-btn-ghost:focus-visible {
+  background: var(--muted);
+  border-color: var(--primary);
+  color: var(--foreground);
+  outline: none;
+}
+
+[data-theme="scroll"] .ex-btn-emerald:hover,
+[data-theme="scroll"] .ex-btn-emerald:focus-visible {
+  background: oklch(from var(--primary) l c h / 20%);
+  outline: none;
+}
+
+[data-theme="scroll"] .ex-btn-destructive {
+  background: oklch(0.55 0.18 25 / 12%);
+  border-color: oklch(0.50 0.18 25 / 35%);
+  color: #b42318;
+}
+
+[data-theme="scroll"] .ex-fork-count {
+  background: var(--muted);
+  color: var(--foreground);
+}
+
+[data-theme="scroll"] .mention-link-local {
+  color: #6b21a8;
+}
+
+[data-theme="scroll"] .mention-link-local:hover {
+  color: #581c87;
+  background: oklch(0.45 0.17 290 / 10%);
+}
+
+[data-theme="scroll"] .mention-link-remote {
+  color: #1d4ed8;
+}
+
+[data-theme="scroll"] .mention-link-remote:hover {
+  color: #1e3a8a;
+  background: oklch(0.45 0.16 255 / 10%);
+}
+
+[data-theme="scroll"] .clone-dropdown {
+  box-shadow: 0 12px 28px oklch(0.25 0.03 50 / 16%), 0 2px 6px oklch(0.25 0.03 50 / 8%);
+}
+
+[data-theme="scroll"] .clone-cmd {
+  color: oklch(0.30 0.08 48);
+  border: 1px solid var(--border);
+}
+
+[data-theme="scroll"] .ex-error h1 {
+  color: #b42318;
+}
+
+[data-theme="scroll"] .ex-error-back {
+  border-color: var(--border);
+}
+
+[data-theme="scroll"] .ex-error-back:hover,
+[data-theme="scroll"] .ex-error-back:focus-visible {
+  background: var(--muted);
+  border-color: var(--primary);
+  color: var(--foreground);
+  outline: none;
+}
+
+/* ── Barre fil d'Ariane & sélecteur de branches ─────────────── */
+[data-theme="scroll"] .ex-controls-bar {
+  background: oklch(0.93 0.024 78 / 92%);
+  border-bottom-color: var(--border);
+}
+
+[data-theme="scroll"] .bc-link {
+  color: oklch(0.40 0.05 52);
+}
+
+[data-theme="scroll"] .bc-link:hover,
+[data-theme="scroll"] .bc-link:focus-visible {
+  color: var(--primary);
+  background: var(--muted);
+  outline: none;
+}
+
+[data-theme="scroll"] .bc-sep {
+  color: oklch(0.50 0.04 55 / 70%);
+}
+
+[data-theme="scroll"] .branch-trigger {
+  background: var(--card);
+  border-color: var(--border);
+  color: var(--foreground);
+}
+
+[data-theme="scroll"] .branch-trigger:hover,
+[data-theme="scroll"] .branch-trigger:focus-visible {
+  background: var(--muted);
+  border-color: var(--primary);
+  color: var(--foreground);
+  outline: none;
+  box-shadow: 0 0 0 2px oklch(from var(--primary) l c h / 22%);
+}
+
+[data-theme="scroll"] .branch-dropdown {
+  background: var(--popover);
+  border: 1px solid var(--border);
+  box-shadow: 0 12px 28px oklch(0.25 0.03 50 / 16%), 0 2px 6px oklch(0.25 0.03 50 / 8%);
+}
+
+[data-theme="scroll"] .branch-group + .branch-group {
+  border-top-color: var(--border);
+}
+
+[data-theme="scroll"] .branch-option {
+  color: var(--popover-foreground);
+}
+
+[data-theme="scroll"] .branch-option:hover,
+[data-theme="scroll"] .branch-option:focus-visible {
+  background: var(--muted);
+  color: var(--foreground);
+  outline: none;
+}
+
+[data-theme="scroll"] .option-check {
+  color: var(--primary);
+}
+
+[data-theme="scroll"] .option-sha {
+  background: var(--muted);
+  color: var(--muted-foreground);
+  border: 1px solid var(--border);
+}
+
+/* ── Cartes latérales (« À propos », « Oracle Tensai », « Dernière opération ») ── */
+[data-theme="scroll"] .ex-sidebar-card {
+  background: var(--card);
+  border-color: var(--border);
+  box-shadow: 0 1px 4px oklch(0.25 0.03 50 / 6%);
+}
+
+[data-theme="scroll"] .ex-sidebar-card-commit {
+  border-color: oklch(0.45 0.11 152 / 35%);
+}
+
+[data-theme="scroll"] .ex-sidebar-card-oracle {
+  border-color: oklch(0.45 0.15 290 / 35%);
+}
+
+[data-theme="scroll"] .ex-sidebar-divider {
+  border-top-color: var(--border);
+}
+
+[data-theme="scroll"] .ex-sidebar-item-oracle,
+[data-theme="scroll"] .ex-sidebar-icon-oracle {
+  color: #6b21a8;
+}
+
+[data-theme="scroll"] .ex-oracle-good {
+  color: #156b3f;
+}
+
+[data-theme="scroll"] .ex-oracle-mid {
+  color: #8a5200;
+}
+
+[data-theme="scroll"] .ex-oracle-low {
+  color: #b42318;
+}
+
+[data-theme="scroll"] .ex-oracle-model {
+  background: oklch(0.48 0.15 290 / 12%);
+  color: #5b21b6;
+  border: 1px solid oklch(0.48 0.15 290 / 28%);
+}
+
+/* ── FileBrowser ────────────────────────────────────────────── */
+[data-theme="scroll"] .fb-panel {
+  border-color: var(--border);
+  box-shadow: 0 2px 12px oklch(0.25 0.03 50 / 8%);
+}
+
+[data-theme="scroll"] .fb-commit-bar {
+  background: var(--muted);
+  border-bottom-color: var(--border);
+}
+
+[data-theme="scroll"] .fb-oracle-badge {
+  background: oklch(0.48 0.15 290 / 10%);
+  border-color: oklch(0.48 0.15 290 / 30%);
+  color: #6b21a8;
+}
+
+[data-theme="scroll"] .fb-commit-hash:hover {
+  color: oklch(0.24 0.08 45);
+}
+
+[data-theme="scroll"] .fb-row {
+  border-bottom-color: oklch(0.84 0.03 74);
+}
+
+[data-theme="scroll"] .fb-row:hover,
+[data-theme="scroll"] .fb-row:focus-visible {
+  background: oklch(0.90 0.025 76);
+  outline: none;
+}
+
+[data-theme="scroll"] .fb-icon-code {
+  color: #0e6b7c;
+}
+
+[data-theme="scroll"] .fb-row:hover .fb-icon-code {
+  color: #0a5361;
+}
+
+[data-theme="scroll"] .fb-icon-text {
+  color: #1e6b43;
+}
+
+[data-theme="scroll"] .fb-row:hover .fb-icon-dir,
+[data-theme="scroll"] .fb-row:hover .fb-name-dir {
+  color: oklch(0.28 0.10 42);
+}
+
+[data-theme="scroll"] .fb-row:hover .fb-name-file {
+  color: var(--foreground);
+}
+
+/* ── CodeViewer (en-tête fichier, corps, gouttière Raw) ─────── */
+[data-theme="scroll"] .cv-root {
+  border-color: var(--border);
+  box-shadow: 0 2px 12px oklch(0.25 0.03 50 / 8%);
+}
+
+[data-theme="scroll"] .cv-header {
+  background: var(--muted);
+  border-bottom-color: var(--border);
+}
+
+[data-theme="scroll"] .cv-separator {
+  color: oklch(0.62 0.04 58);
+}
+
+[data-theme="scroll"] .cv-btn-icon,
+[data-theme="scroll"] .cv-btn {
+  background: var(--card);
+  border-color: var(--border);
+  color: var(--foreground);
+}
+
+[data-theme="scroll"] .cv-btn-icon:hover,
+[data-theme="scroll"] .cv-btn-icon:focus-visible,
+[data-theme="scroll"] .cv-btn:hover,
+[data-theme="scroll"] .cv-btn:focus-visible {
+  background: var(--secondary);
+  border-color: var(--primary);
+  color: var(--foreground);
+  outline: none;
+}
+
+[data-theme="scroll"] .cv-btn-tensai {
+  background: oklch(0.48 0.15 290 / 10%);
+  border-color: oklch(0.48 0.15 290 / 30%);
+  color: #6b21a8;
+}
+
+[data-theme="scroll"] .cv-btn-tensai:hover,
+[data-theme="scroll"] .cv-btn-tensai:focus-visible {
+  background: oklch(0.48 0.15 290 / 18%);
+  border-color: #6b21a8;
+  color: #581c87;
+  outline: none;
+}
+
+[data-theme="scroll"] .cv-body {
+  background: var(--card);
+}
+
+[data-theme="scroll"] .cv-gutter {
+  background: var(--muted);
+  border-right-color: var(--border);
+}
+
+[data-theme="scroll"] .cv-ln {
+  color: var(--muted-foreground);
+}
+
+/* ── Onboarding dépôt vide ──────────────────────────────────── */
+[data-theme="scroll"] .ex-empty-step {
+  background: var(--card);
+  border-color: var(--border);
+}
+
+[data-theme="scroll"] .ex-step-header {
+  background: var(--muted);
+  border-bottom-color: var(--border);
+}
+
+[data-theme="scroll"] .ex-step-link {
+  color: var(--primary);
+}
+
+[data-theme="scroll"] .ex-code-block {
+  background: oklch(0.90 0.026 78);
+}
+
+[data-theme="scroll"] .ex-code-block pre {
+  color: var(--foreground);
+}
+
+[data-theme="scroll"] .ex-empty-hint {
+  color: var(--muted-foreground);
+  background: var(--muted);
+  border-color: var(--border);
 }
 
 /* ═══════════════════════════════════════════════════════════════

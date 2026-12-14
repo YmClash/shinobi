@@ -2,6 +2,11 @@
 
 import { useEffect, useState } from "react";
 import { CopyButton } from "@/components/ui/copy-button";
+import {
+  SHIKI_BUNDLED_THEMES,
+  SHIKI_DUAL_THEME_OPTIONS,
+  normalizeShikiLanguage,
+} from "@/lib/shiki";
 import type { Highlighter } from "shiki";
 
 interface CodeViewerProps {
@@ -22,7 +27,7 @@ async function getHighlighter(lang: string): Promise<Highlighter> {
   if (!highlighterPromise) {
     highlighterPromise = import("shiki").then(({ createHighlighter }) =>
       createHighlighter({
-        themes: ["vitesse-dark", "vitesse-light"],
+        themes: [...SHIKI_BUNDLED_THEMES],
         langs: [lang],
       })
     );
@@ -70,14 +75,11 @@ export function CodeViewer({
 
     async function highlight() {
       try {
-        const lang = normalizeLanguage(language);
+        const lang = normalizeShikiLanguage(language);
         const hl = await getHighlighter(lang);
         const html = hl.codeToHtml(code, {
           lang,
-          themes: {
-            dark: "vitesse-dark",
-            light: "vitesse-light",
-          },
+          ...SHIKI_DUAL_THEME_OPTIONS,
         });
         if (!cancelled) setHighlightedHtml(html);
       } catch (err) {
@@ -136,27 +138,4 @@ export function CodeViewer({
       </div>
     </div>
   );
-}
-
-// ── Language normaliser (shared with shiki.ts) ──────────────
-
-type ShikiLang = string;
-
-function normalizeLanguage(lang: string): ShikiLang {
-  const map: Record<string, string> = {
-    rust: "rust", rs: "rust",
-    typescript: "typescript", ts: "typescript",
-    tsx: "tsx",
-    javascript: "javascript", js: "javascript",
-    jsx: "jsx",
-    css: "css",
-    python: "python", py: "python",
-    json: "json", toml: "toml",
-    yaml: "yaml", yml: "yaml",
-    markdown: "markdown", md: "markdown",
-    bash: "bash", sh: "bash",
-    sql: "sql", html: "html",
-    diff: "diff",
-  };
-  return map[lang.toLowerCase()] ?? "text";
 }
