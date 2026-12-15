@@ -177,6 +177,25 @@ pub trait VcsEngine: Send + Sync {
         path: &str,
     ) -> Result<Vec<u8>, DomainError>;
 
+    /// Phase P5 — Retourne le contenu brut d'un fichier plafonné à `max_bytes` octets.
+    ///
+    /// Retourne `DomainError::PayloadTooLarge` si le fichier dépasse `max_bytes`
+    /// sans charger la totalité en RAM côté implémentation réelle.
+    /// Implémentation par défaut rétro-compatible pour les mocks de test.
+    async fn read_blob_limited(
+        &self,
+        repo_id: &Uuid,
+        revision: &str,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, DomainError> {
+        let content = self.read_blob(repo_id, revision, path).await?;
+        if content.len() as u64 > max_bytes {
+            return Err(DomainError::PayloadTooLarge { max_bytes });
+        }
+        Ok(content)
+    }
+
     /// Liste toutes les branches (bookmarks jj) et tags du dépôt.
     ///
     /// Combine les bookmarks locaux jj (issus de `import_refs` post-push)

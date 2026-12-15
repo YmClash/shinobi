@@ -76,4 +76,8 @@ pub enum DomainError {
     /// Phase 43-D — Merge Guards 🛡️
     #[error("🛡️ Merge bloqué : {reasons}")]
     MergeBlocked { reasons: String },
+
+    /// Contenu dépassant le plafond de taille autorisé (ex. route `raw` 10 Mio — Phase P5).
+    #[error("Fichier trop volumineux (limite : {max_bytes} octets)")]
+    PayloadTooLarge { max_bytes: u64 },
 }

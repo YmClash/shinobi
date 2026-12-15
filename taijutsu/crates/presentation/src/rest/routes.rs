@@ -351,6 +351,11 @@ pub fn create_router(state: SharedState) -> Router {
             "/api/v1/repos/{owner}/{repo}/tree/{*revision}",
             get(explorer_tree_handler),
         )
+        // Phase P5 — Contenu brut sécurisé (images relatives README, anti-XSS SVG/HTML)
+        .route(
+            "/api/v1/repos/{owner}/{repo}/raw/{*revision}",
+            get(explorer_raw_handler),
+        )
         .route(
             "/api/v1/repos/{owner}/{repo}/refs",
             get(explorer_refs_handler),
@@ -1578,6 +1583,305 @@ async fn explorer_tree_handler(
         }
         Err(e) => return Err(AppError::from(e)),
     }
+}
+
+// ── Phase P5 — Route raw sécurisée (images relatives README & téléchargement) ──
+
+/// Plafond de lecture brute (10 Mio) appliqué en streaming via `.take(limit + 1)`.
+const MAX_RAW_BLOB_BYTES: u64 = 10 * 1024 * 1024;
+const RAW_CSP_STRICT: &str = "default-src 'none'; sandbox";
+/// Garde-fou #1 : autorise les `<style>` internes des SVG (Mermaid/Excalidraw/Draw.io)
+/// dans `<img>` tout en bloquant strictement scripts et ressources externes.
+const RAW_CSP_SVG: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+
+/// Politique d'en-têtes HTTP d'un blob servi par `GET …/raw/{*revision}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawResponsePolicy {
+    content_type: &'static str,
+    disposition: String,
+    csp: &'static str,
+}
+
+/// Décodage pourcent prudent d'une passe (UTF-8 strict ; rejette `%XX` invalide).
+fn percent_decode_once(input: &str) -> Result<String, DomainError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(DomainError::BusinessRule("Encodage URL invalide dans le chemin".into()));
+            }
+            let hex_str = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| DomainError::BusinessRule("Encodage URL invalide dans le chemin".into()))?;
+            let decoded = u8::from_str_radix(hex_str, 16)
+                .map_err(|_| DomainError::BusinessRule("Encodage URL invalide dans le chemin".into()))?;
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| DomainError::BusinessRule("Chemin UTF-8 invalide après décodage".into()))
+}
+
+/// Valide et normalise le paramètre `path` de la route `raw` (défense en profondeur P5).
+///
+/// Rejette :
+/// - chemin vide ;
+/// - caractères de contrôle / NUL / backslashes `\` (avant et après décodage pourcent) ;
+/// - path-traversal `..` (y compris `%2e%2e` ou double-encodé `%252e%252e`) ;
+/// - internals VCS `.jj` / `.git` (insensible à la casse).
+fn validate_raw_path(raw: &str) -> Result<String, DomainError> {
+    if raw.chars().any(|c| c.is_control() || c == '\\') {
+        return Err(DomainError::BusinessRule("Chemin de fichier invalide".into()));
+    }
+
+    // Décodage défensif (max 2 passes pour déjouer `%2e%2e` et `%252e%252e` tout en supportant `%20`).
+    let mut current = raw.to_string();
+    for _ in 0..2 {
+        if !current.contains('%') {
+            break;
+        }
+        let next = percent_decode_once(&current)?;
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+
+    if current.chars().any(|c| c.is_control() || c == '\\') {
+        return Err(DomainError::BusinessRule("Chemin de fichier invalide".into()));
+    }
+
+    let trimmed = current.trim_matches('/');
+    if trimmed.is_empty() {
+        return Err(DomainError::BusinessRule("Paramètre 'path' requis".into()));
+    }
+
+    let mut clean_segments: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(DomainError::BusinessRule(
+                "Traversée de répertoire ('..') interdite".into(),
+            ));
+        }
+        if seg.eq_ignore_ascii_case(".jj") || seg.eq_ignore_ascii_case(".git") {
+            return Err(DomainError::BusinessRule(
+                "Accès aux métadonnées VCS interdit".into(),
+            ));
+        }
+        clean_segments.push(seg);
+    }
+
+    if clean_segments.is_empty() {
+        return Err(DomainError::BusinessRule("Paramètre 'path' requis".into()));
+    }
+
+    Ok(clean_segments.join("/"))
+}
+
+/// Nettoie un nom de fichier pour `Content-Disposition` (anti header-injection / CRLF / quotes).
+fn sanitize_disposition_filename(path: &str) -> String {
+    let base = path.rsplit('/').next().unwrap_or("file");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        "file".to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
+/// Détermine `Content-Type`, `Content-Disposition` et `Content-Security-Policy`
+/// sûrs pour un fichier servi par `raw` (Option 1A + Garde-fou #1) :
+/// - Images raster (`png`/`jpg`/`gif`/`webp`/`avif`/`ico`) → `image/*`, `inline`, CSP strict.
+/// - `.svg` → `image/svg+xml`, `attachment` (téléchargement si ouvert en onglet, affiché dans `<img>`),
+///   CSP `default-src 'none'; style-src 'unsafe-inline'; sandbox`.
+/// - HTML / XHTML / XML / JS / CSS / PDF / autres → **jamais** inline exécutable :
+///   `application/octet-stream` (ou `text/plain` pour texte sûr hors HTML/XML/JS) + `attachment` + CSP strict.
+fn classify_raw_content(path: &str, content: &[u8]) -> RawResponsePolicy {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .filter(|_| path.contains('.'))
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let filename = sanitize_disposition_filename(path);
+
+    let raster_mime = match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "avif" => Some("image/avif"),
+        "ico" => Some("image/x-icon"),
+        _ => None,
+    };
+
+    if let Some(mime) = raster_mime {
+        return RawResponsePolicy {
+            content_type: mime,
+            disposition: format!("inline; filename=\"{filename}\""),
+            csp: RAW_CSP_STRICT,
+        };
+    }
+
+    if ext == "svg" {
+        return RawResponsePolicy {
+            content_type: "image/svg+xml",
+            disposition: format!("attachment; filename=\"{filename}\""),
+            csp: RAW_CSP_SVG,
+        };
+    }
+
+    // Tout format actif/navigable (HTML, XHTML, XML, JS, CSS, PDF, SWF, MHTML…) → octet-stream + attachment.
+    let active_or_binary_ext = matches!(
+        ext.as_str(),
+        "html" | "htm" | "xhtml" | "xml" | "xsl" | "xslt" | "svgz"
+            | "js" | "mjs" | "cjs" | "css" | "pdf" | "swf" | "mhtml" | "mht" | "wasm"
+    );
+
+    let is_plain_text = !active_or_binary_ext
+        && !content.contains(&0)
+        && std::str::from_utf8(content).is_ok();
+
+    RawResponsePolicy {
+        content_type: if is_plain_text {
+            "text/plain; charset=utf-8"
+        } else {
+            "application/octet-stream"
+        },
+        disposition: format!("attachment; filename=\"{filename}\""),
+        csp: RAW_CSP_STRICT,
+    }
+}
+
+/// Calcule `Cache-Control` : `private, no-store` sur dépôt privé, `immutable` sur SHA-1 public.
+fn raw_cache_control(is_public: bool, revision: &str) -> &'static str {
+    if !is_public {
+        return "private, no-store";
+    }
+    let is_sha = revision.len() == 40 && revision.chars().all(|c| c.is_ascii_hexdigit());
+    if is_sha {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=300"
+    }
+}
+
+/// Extrait strictement la valeur d'un cookie nommé `name` dans les en-têtes `Cookie`
+/// (paires `;`-séparées, correspondance exacte `key.trim() == name`).
+fn extract_cookie_value(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    for raw_header in headers.get_all(axum::http::header::COOKIE) {
+        let Ok(cookie_str) = raw_header.to_str() else {
+            continue;
+        };
+        for pair in cookie_str.split(';') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            if k.trim() == name {
+                let value = v.trim();
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Résout l'identité effective pour `GET …/raw` (Option 2A + Garde-fou #4) :
+/// - Si un en-tête `Authorization` est présent (même invalide), il fait strictement foi
+///   (aucun repli silencieux sur un vieux cookie).
+/// - Sinon, fallback sur le cookie `shinobi_jwt` vérifié par `AuthService::verify_jwt`
+///   afin que `<img src="/api/v1/repos/…/raw/…">` fonctionne sur les dépôts privés.
+// TODO(P6): supprimer ce fallback local dès que MaybeAuth lira le cookie HttpOnly shinobi_jwt globalement.
+fn resolve_raw_auth(
+    headers: &axum::http::HeaderMap,
+    auth: MaybeAuth,
+    auth_service: &dyn domain::ports::auth_service::AuthService,
+) -> MaybeAuth {
+    if headers.contains_key(axum::http::header::AUTHORIZATION) || auth.0.is_some() {
+        return auth;
+    }
+    let claims = extract_cookie_value(headers, "shinobi_jwt")
+        .and_then(|token| auth_service.verify_jwt(&token).ok());
+    MaybeAuth(claims)
+}
+
+/// Contenu brut sécurisé — `GET /api/v1/repos/{owner}/{repo}/raw/{*revision}?path=`
+///
+/// Sert les fichiers du dépôt (notamment les images relatives des `README.md`) avec :
+/// - contrôle d'accès dépôt privé (`404` aux tiers) ;
+/// - plafond streaming 10 Mio (`413`) et `404` sur fichier absent ;
+/// - en-têtes anti-XSS (`nosniff`, `CSP: sandbox`, `attachment` sur SVG/HTML/JS/binaires).
+async fn explorer_raw_handler(
+    State(state): State<SharedState>,
+    Path(path): Path<RepoRevPath>,
+    Query(params): Query<ExplorerPathQuery>,
+    headers: axum::http::HeaderMap,
+    auth: MaybeAuth,
+) -> Result<axum::response::Response, AppError> {
+    let revision = path.revision.trim_start_matches('/');
+    let effective_auth = resolve_raw_auth(&headers, auth, state.auth_service.as_ref());
+
+    // Contrôle visibilité AVANT validation fine du chemin (un tiers sur dépôt privé obtient toujours 404).
+    let repository =
+        resolve_repo_with_access_check(&state, &path.owner, &path.repo, &effective_auth).await?;
+
+    let clean_path = validate_raw_path(&params.path)?;
+
+    let content = state
+        .get_blob
+        .execute_for_repo_limited(&repository.id, revision, &clean_path, MAX_RAW_BLOB_BYTES)
+        .await?;
+
+    let policy = classify_raw_content(&clean_path, &content);
+    let cache_control = raw_cache_control(repository.is_public(), revision);
+
+    info!(
+        owner = %path.owner,
+        repo = %path.repo,
+        revision = %revision,
+        path = %clean_path,
+        bytes = content.len(),
+        content_type = %policy.content_type,
+        "🖼️ Phase P5: explorer_raw servi"
+    );
+
+    let mut builder = axum::response::Response::builder()
+        .status(axum::http::StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, policy.content_type)
+        .header(axum::http::header::CONTENT_DISPOSITION, policy.disposition)
+        .header(axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(axum::http::header::CONTENT_SECURITY_POLICY, policy.csp)
+        .header("cross-origin-resource-policy", "same-origin")
+        .header(axum::http::header::REFERRER_POLICY, "no-referrer")
+        .header(axum::http::header::CACHE_CONTROL, cache_control);
+
+    if !repository.is_public() {
+        builder = builder.header(axum::http::header::VARY, "Cookie, Authorization");
+    }
+
+    builder
+        .body(axum::body::Body::from(content))
+        .map_err(|e| AppError::from(DomainError::Internal(format!("raw response build error: {e}"))))
 }
 
 /// Phase D6-fix2 — Résout le SHA et la description du commit pointé par une
@@ -3953,5 +4257,133 @@ mod tests {
         assert_eq!(json["target_repo"], serde_json::json!("kunai-calc"));
         assert!(json["source_owner"].is_null());
         assert!(json["source_repo"].is_null());
+    }
+
+    // ── Tests Phase P5 — Route raw sécurisée ─────────────────────────
+
+    #[test]
+    fn validate_raw_path_blocks_traversal_percent_encoding_backslashes_and_vcs_internals() {
+        assert_eq!(validate_raw_path("docs/schema.png").unwrap(), "docs/schema.png");
+        assert_eq!(validate_raw_path("/docs/./my%20logo.png").unwrap(), "docs/my logo.png");
+        assert_eq!(validate_raw_path("README.md").unwrap(), "README.md");
+
+        for bad in [
+            "",
+            "/",
+            "../secret.txt",
+            "docs/../../secret.txt",
+            "%2e%2e/secret.txt",
+            "docs/%2e%2e/secret.txt",
+            "%252e%252e/secret.txt",
+            "docs\\logo.png",
+            "docs%5clogo.png",
+            ".jj/repo/store/git/config",
+            "sub/.JJ/op_heads",
+            ".git/HEAD",
+            "docs/a%00b.png",
+            "docs/a\nb.png",
+            "docs/%ZZinvalid.png",
+        ] {
+            assert!(
+                validate_raw_path(bad).is_err(),
+                "path '{bad}' should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_raw_content_enforces_anti_xss_headers_for_raster_svg_html_and_text() {
+        // Images raster → inline + CSP strict
+        let png = classify_raw_content("docs/arch.png", b"\x89PNG\r\n\x1a\n");
+        assert_eq!(png.content_type, "image/png");
+        assert_eq!(png.disposition, "inline; filename=\"arch.png\"");
+        assert_eq!(png.csp, RAW_CSP_STRICT);
+
+        // SVG (Option 1A + Garde-fou #1) → image/svg+xml + attachment + style-src 'unsafe-inline'; sandbox
+        let svg = classify_raw_content("docs/diagram.svg", b"<svg><style>.a{fill:red}</style></svg>");
+        assert_eq!(svg.content_type, "image/svg+xml");
+        assert_eq!(svg.disposition, "attachment; filename=\"diagram.svg\"");
+        assert_eq!(svg.csp, RAW_CSP_SVG);
+        assert!(svg.csp.contains("style-src 'unsafe-inline'"));
+        assert!(svg.csp.contains("sandbox"));
+
+        // HTML & JS → JAMAIS inline exécutable
+        for (path, body) in [
+            ("evil.html", b"<script>alert(1)</script>".as_slice()),
+            ("page.htm", b"<html></html>".as_slice()),
+            ("payload.js", b"alert(1)".as_slice()),
+            ("doc.xml", b"<?xml version='1.0'?>".as_slice()),
+            ("file.pdf", b"%PDF-1.7".as_slice()),
+        ] {
+            let policy = classify_raw_content(path, body);
+            assert_eq!(policy.content_type, "application/octet-stream", "{path}");
+            assert!(policy.disposition.starts_with("attachment;"), "{path}");
+            assert_eq!(policy.csp, RAW_CSP_STRICT, "{path}");
+        }
+
+        // Texte simple UTF-8 → text/plain + attachment + CSP strict
+        let txt = classify_raw_content("notes/readme.txt", b"hello shinobi");
+        assert_eq!(txt.content_type, "text/plain; charset=utf-8");
+        assert_eq!(txt.disposition, "attachment; filename=\"readme.txt\"");
+        assert_eq!(txt.csp, RAW_CSP_STRICT);
+
+        // Sanitisation anti CRLF / quotes dans filename
+        let tricky = classify_raw_content("a/my \"weird\";name.png", b"data");
+        assert!(!tricky.disposition.contains('\r'));
+        assert!(!tricky.disposition.contains('\n'));
+        assert_eq!(tricky.disposition, "inline; filename=\"my__weird__name.png\"");
+    }
+
+    #[test]
+    fn raw_auth_fallback_uses_cookie_only_when_authorization_header_is_absent() {
+        struct MockAuth;
+        impl domain::ports::auth_service::AuthService for MockAuth {
+            fn hash_password(&self, _: &str) -> Result<String, DomainError> { unimplemented!() }
+            fn verify_password(&self, _: &str, _: &str) -> Result<bool, DomainError> { unimplemented!() }
+            fn generate_jwt(&self, _: &AuthClaims) -> Result<String, DomainError> { unimplemented!() }
+            fn verify_jwt(&self, token: &str) -> Result<AuthClaims, DomainError> {
+                if token == "good-cookie-jwt" {
+                    Ok(AuthClaims::new(Uuid::nil(), "naruto".into(), ActorType::Human, 3600))
+                } else {
+                    Err(DomainError::Unauthorized("invalid".into()))
+                }
+            }
+            fn generate_pat(&self) -> (String, String) { unimplemented!() }
+            fn verify_pat(&self, _: &str, _: &str) -> bool { false }
+            fn hash_pat_for_lookup(&self, _: &str) -> String { unimplemented!() }
+        }
+
+        // 1. Pas d'Authorization + cookie shinobi_jwt valide (entouré d'autres cookies) → authentifié
+        let mut h_cookie = axum::http::HeaderMap::new();
+        h_cookie.insert(
+            axum::http::header::COOKIE,
+            "not_shinobi_jwt=bad; theme=scroll; shinobi_jwt=good-cookie-jwt; foo=bar"
+                .parse()
+                .unwrap(),
+        );
+        let res = resolve_raw_auth(&h_cookie, MaybeAuth(None), &MockAuth);
+        assert_eq!(res.0.as_ref().map(|c| c.handle.as_str()), Some("naruto"));
+
+        // 2. Garde-fou #4 : Authorization présent (même invalide → MaybeAuth(None)) + cookie valide
+        //    → NE DOIT PAS retomber sur le cookie !
+        let mut h_both = h_cookie.clone();
+        h_both.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer invalid-token".parse().unwrap(),
+        );
+        let res_no_fallback = resolve_raw_auth(&h_both, MaybeAuth(None), &MockAuth);
+        assert!(res_no_fallback.0.is_none(), "invalid Authorization must not fall back to cookie");
+
+        // 3. Cache-Control public (branche / SHA) vs privé
+        assert_eq!(raw_cache_control(false, "main"), "private, no-store");
+        assert_eq!(
+            raw_cache_control(false, "0123456789abcdef0123456789abcdef01234567"),
+            "private, no-store"
+        );
+        assert_eq!(raw_cache_control(true, "main"), "public, max-age=300");
+        assert_eq!(
+            raw_cache_control(true, "0123456789abcdef0123456789abcdef01234567"),
+            "public, max-age=31536000, immutable"
+        );
     }
 }

@@ -360,6 +360,111 @@ impl JujutsuEngine {
         Ok((resolved_owner, handle_arc))
     }
 
+    /// Phase P5 — Helper interne partagé par `read_blob` et `read_blob_limited`.
+    ///
+    /// Lorsque `max_bytes` est `Some(limit)`, utilise `AsyncReadExt::take(limit + 1)`
+    /// pour interrompre la lecture dès dépassement sans pic RAM.
+    /// Retourne `DomainError::NotFound { entity_type: "File", id }` si le fichier est absent.
+    async fn read_blob_internal(
+        &self,
+        repo_id: &Uuid,
+        revision: &str,
+        path: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<Vec<u8>, DomainError> {
+        let (owner_id, handle_arc) = self.get_or_open(repo_id).await?;
+        let rid = *repo_id;
+        let revision_owned = revision.to_string();
+        let path_owned = path.to_string();
+        let git_dir = self.git_dir_for_owner(&owner_id, repo_id);
+
+        tokio::task::spawn_blocking(move || {
+            let guard = handle_arc.lock();
+            let wh = &*guard;
+            let repo = &wh.repo;
+            let store = repo.store();
+
+            // 1. Résoudre la révision
+            let commit_id = resolve_revision_internal(&revision_owned, &git_dir)?;
+            let commit = store
+                .get_commit(&commit_id)
+                .map_err(|e| DomainError::CommitNotFound { id: format!("{e}") })?;
+            let commit_tree = commit.tree();
+            let empty_tree = store.empty_merged_tree();
+
+            // 2. Chercher le fichier dans le diff (même pattern que read_commit_snapshot)
+            let diff_stream = empty_tree.diff_stream(&commit_tree, &EverythingMatcher);
+            let all_entries: Vec<_> = pollster::block_on(diff_stream.collect::<Vec<_>>());
+
+            for entry in all_entries {
+                let file_path = entry.path.as_internal_file_string().to_string();
+                if file_path != path_owned {
+                    continue;
+                }
+
+                let diff = match entry.values {
+                    Ok(d) => d,
+                    Err(_) => continue,
+                };
+
+                let tree_value = match diff.after.as_resolved() {
+                    Some(Some(tv)) => tv,
+                    _ => continue,
+                };
+
+                let file_id = match tree_value {
+                    TreeValue::File { id, .. } => id,
+                    _ => {
+                        return Err(DomainError::VcsError(format!(
+                            "le chemin '{path_owned}' n'est pas un fichier régulier"
+                        )));
+                    }
+                };
+
+                let repo_path = RepoPathBuf::from_internal_string(&path_owned)
+                    .map_err(|e| DomainError::VcsError(format!("chemin invalide: {e}")))?;
+
+                let mut reader = pollster::block_on(store.read_file(&repo_path, file_id))
+                    .map_err(|e| DomainError::VcsError(format!("read_file failed: {e}")))?;
+
+                let mut content = Vec::new();
+                if let Some(limit) = max_bytes {
+                    let mut limited =
+                        tokio::io::AsyncReadExt::take(reader, limit.saturating_add(1));
+                    pollster::block_on(tokio::io::AsyncReadExt::read_to_end(
+                        &mut limited,
+                        &mut content,
+                    ))
+                    .map_err(|e| DomainError::VcsError(format!("read_to_end failed: {e}")))?;
+                    if content.len() as u64 > limit {
+                        return Err(DomainError::PayloadTooLarge { max_bytes: limit });
+                    }
+                } else {
+                    pollster::block_on(tokio::io::AsyncReadExt::read_to_end(
+                        &mut reader,
+                        &mut content,
+                    ))
+                    .map_err(|e| DomainError::VcsError(format!("read_to_end failed: {e}")))?;
+                }
+
+                info!(
+                    path = %path_owned,
+                    bytes = content.len(),
+                    "read_blob: fichier lu depuis le store jj"
+                );
+
+                return Ok(content);
+            }
+
+            Err(DomainError::NotFound {
+                entity_type: "File",
+                id: rid,
+            })
+        })
+        .await
+        .map_err(|e| DomainError::Internal(format!("spawn_blocking join error: {e}")))?
+    }
+
     /// Construit le chemin physique d'un repo à partir de owner_id + repo_id.
     /// Layout : `{workspace_root}/{owner_id}/{repo_id}/`
     fn repo_path(&self, owner_id: &Uuid, repo_id: &Uuid) -> PathBuf {
@@ -1706,82 +1811,19 @@ impl VcsEngine for JujutsuEngine {
         revision: &str,
         path: &str,
     ) -> Result<Vec<u8>, DomainError> {
-        let (owner_id, handle_arc) = self.get_or_open(repo_id).await?;
-        let revision_owned = revision.to_string();
-        let path_owned = path.to_string();
-        let git_dir = self.git_dir_for_owner(&owner_id, repo_id);
+        self.read_blob_internal(repo_id, revision, path, None).await
+    }
 
-        tokio::task::spawn_blocking(move || {
-            let guard = handle_arc.lock();
-            let wh = &*guard;
-            let repo = &wh.repo;
-            let store = repo.store();
-
-            // 1. Résoudre la révision
-            let commit_id = resolve_revision_internal(&revision_owned, &git_dir)?;
-            let commit = store
-                .get_commit(&commit_id)
-                .map_err(|e| DomainError::CommitNotFound { id: format!("{e}") })?;
-            let commit_tree = commit.tree();
-            let empty_tree = store.empty_merged_tree();
-
-            // 2. Chercher le fichier dans le diff (même pattern que read_commit_snapshot)
-            let diff_stream = empty_tree.diff_stream(&commit_tree, &EverythingMatcher);
-            let all_entries: Vec<_> = pollster::block_on(diff_stream.collect::<Vec<_>>());
-
-            for entry in all_entries {
-                let file_path = entry.path.as_internal_file_string().to_string();
-                if file_path != path_owned {
-                    continue;
-                }
-
-                let diff = match entry.values {
-                    Ok(d) => d,
-                    Err(_) => continue,
-                };
-
-                let tree_value = match diff.after.as_resolved() {
-                    Some(Some(tv)) => tv,
-                    _ => continue,
-                };
-
-                let file_id = match tree_value {
-                    TreeValue::File { id, .. } => id,
-                    _ => {
-                        return Err(DomainError::VcsError(format!(
-                            "le chemin '{path_owned}' n'est pas un fichier régulier"
-                        )));
-                    }
-                };
-
-                let repo_path = RepoPathBuf::from_internal_string(&path_owned)
-                    .map_err(|e| DomainError::VcsError(format!("chemin invalide: {e}")))?;
-
-                let mut reader = pollster::block_on(store.read_file(&repo_path, file_id))
-                    .map_err(|e| DomainError::VcsError(format!("read_file failed: {e}")))?;
-
-                let mut content = Vec::new();
-                pollster::block_on(tokio::io::AsyncReadExt::read_to_end(
-                    &mut reader,
-                    &mut content,
-                ))
-                .map_err(|e| DomainError::VcsError(format!("read_to_end failed: {e}")))?;
-
-                info!(
-                    path = %path_owned,
-                    bytes = content.len(),
-                    "read_blob: fichier lu depuis le store jj"
-                );
-
-                return Ok(content);
-            }
-
-            Err(DomainError::VcsError(format!(
-                "fichier '{path_owned}' introuvable à la révision '{revision_owned}'"
-            )))
-        })
-        .await
-        .map_err(|e| DomainError::Internal(format!("spawn_blocking join error: {e}")))?
+    #[instrument(skip(self))]
+    async fn read_blob_limited(
+        &self,
+        repo_id: &Uuid,
+        revision: &str,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, DomainError> {
+        self.read_blob_internal(repo_id, revision, path, Some(max_bytes))
+            .await
     }
 
     #[instrument(skip(self))]
@@ -4139,6 +4181,69 @@ mod tests {
         assert_eq!(
             cold_path, hot_path,
             "cold git_repo_path must match hot DashMap layout"
+        );
+    }
+
+    // ── Phase P5 — read_blob NotFound + read_blob_limited (.take) ──────────
+
+    #[tokio::test]
+    async fn test_read_blob_missing_file_returns_not_found_and_limited_enforces_cap() {
+        let tmp = short_temp_dir();
+        let owner_id = test_owner_id();
+        let repo_id = test_repo_id();
+
+        let engine = JujutsuEngine::new(tmp.path());
+        engine.init_workspace(&owner_id, &repo_id).await.unwrap();
+
+        let payload = vec![b'A'; 1024];
+        let cid = engine
+            .create_operation(
+                &repo_id,
+                "Add 1 KiB blob",
+                &[],
+                &[("docs/schema.bin".to_string(), payload.clone())],
+            )
+            .await
+            .unwrap();
+        let git_dir = engine.git_repo_path(&repo_id);
+        let status = std::process::Command::new("git")
+            .args([
+                "--git-dir",
+                git_dir.to_str().unwrap(),
+                "update-ref",
+                "refs/heads/main",
+                cid.as_str(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        engine.reload_repo(&repo_id).await.unwrap();
+
+        // 1. Fichier absent → DomainError::NotFound (jamais 500 VcsError)
+        let missing = engine
+            .read_blob(&repo_id, "main", "docs/missing.png")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(missing, DomainError::NotFound { entity_type: "File", id } if id == repo_id),
+            "expected File NotFound, got: {missing:?}"
+        );
+
+        // 2. Limite exacte (1024 octets) → OK
+        let exact = engine
+            .read_blob_limited(&repo_id, "main", "docs/schema.bin", 1024)
+            .await
+            .expect("exact limit must succeed");
+        assert_eq!(exact.len(), 1024);
+
+        // 3. Limite dépassée (1023 octets) → PayloadTooLarge via .take(limit + 1)
+        let too_big = engine
+            .read_blob_limited(&repo_id, "main", "docs/schema.bin", 1023)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(too_big, DomainError::PayloadTooLarge { max_bytes: 1023 }),
+            "expected PayloadTooLarge, got: {too_big:?}"
         );
     }
 }

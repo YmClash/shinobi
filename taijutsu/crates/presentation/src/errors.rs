@@ -29,6 +29,10 @@ impl IntoResponse for AppError {
             DomainError::MergeConflict { .. } => (StatusCode::CONFLICT, self.0.to_string()),
             // Phase 43-D — Merge Guards 🛡️ (motifs lisibles pour le toast Makimono)
             DomainError::MergeBlocked { .. } => (StatusCode::CONFLICT, self.0.to_string()),
+            // Phase P5 — Plafond de lecture brute (route raw)
+            DomainError::PayloadTooLarge { .. } => {
+                (StatusCode::PAYLOAD_TOO_LARGE, self.0.to_string())
+            }
             DomainError::IsFile { .. } => {
                 // Ne devrait pas arriver : le handler gère IsFile avant d'appeler From<DomainError>
                 (StatusCode::UNPROCESSABLE_ENTITY, self.0.to_string())
@@ -83,6 +87,7 @@ pub fn domain_error_to_status(err: DomainError) -> tonic::Status {
         DomainError::Duplicate(_) => tonic::Status::already_exists(err.to_string()),
         DomainError::MergeConflict { .. } => tonic::Status::failed_precondition(err.to_string()),
         DomainError::MergeBlocked { .. } => tonic::Status::failed_precondition(err.to_string()),
+        DomainError::PayloadTooLarge { .. } => tonic::Status::resource_exhausted(err.to_string()),
         DomainError::IsFile { .. } => tonic::Status::invalid_argument(err.to_string()),
         DomainError::External(_) => tonic::Status::unavailable(err.to_string()),
         DomainError::Persistence(_)

@@ -91,7 +91,11 @@ const InPreContext = createContext(false);
 
 const cx = (...parts: (string | undefined)[]) => parts.filter(Boolean).join(" ") || undefined;
 
-function buildComponents(cls: SafeMarkdownClassNames, allowImages: boolean): Components {
+function buildComponents(
+  cls: SafeMarkdownClassNames,
+  allowImages: boolean,
+  resolveImageUrl?: (src: string) => string,
+): Components {
   // `node` (AST hast) est retiré partout pour ne pas finir en attribut DOM.
   const simple = (Tag: "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "li" | "strong" | "em" | "blockquote" | "table") =>
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -162,10 +166,14 @@ function buildComponents(cls: SafeMarkdownClassNames, allowImages: boolean): Com
       const url = typeof src === "string" ? src : "";
       const label = alt || title || "image";
       if (allowImages && url) {
-        return (
-          // eslint-disable-next-line @next/next/no-img-element -- contenu Markdown d'auteur humain, domaines arbitraires
-          <img src={url} alt={alt ?? ""} title={title} className={cls.img} loading="lazy" referrerPolicy="no-referrer" />
-        );
+        const finalUrl = resolveImageUrl ? resolveImageUrl(url) : url;
+        if (finalUrl) {
+          return (
+            // eslint-disable-next-line @next/next/no-img-element -- contenu Markdown d'auteur humain, domaines arbitraires ou route raw même origine
+            <img src={finalUrl} alt={alt ?? ""} title={title} className={cls.img} loading="lazy" referrerPolicy="no-referrer" />
+          );
+        }
+        return <span className={cx("safe-md-img-link", cls.img)}>🖼️ {label}</span>;
       }
       if (url && isExternal(url)) {
         return (
@@ -200,6 +208,12 @@ export interface SafeMarkdownProps {
   extraRemarkPlugins?: RemarkPlugin[];
   /** Formules KaTeX `$…$` / `$$…$$` (défaut : non — aperçu de fichiers uniquement). */
   math?: boolean;
+  /**
+   * Phase P5 : résolveur optionnel d'URL d'image (ex. chemins relatifs → route
+   * `raw` du dépôt). Réservé exclusivement aux fichiers du dépôt (`CodeViewer`),
+   * JAMAIS aux contenus LLM. Un retour `""` neutralise l'image.
+   */
+  resolveImageUrl?: (src: string) => string;
 }
 
 const NO_CLASSES: SafeMarkdownClassNames = {};
@@ -212,8 +226,12 @@ export const SafeMarkdown = memo(function SafeMarkdown({
   allowImages = false,
   extraRemarkPlugins = NO_PLUGINS,
   math = false,
+  resolveImageUrl,
 }: SafeMarkdownProps) {
-  const components = useMemo(() => buildComponents(classNames, allowImages), [classNames, allowImages]);
+  const components = useMemo(
+    () => buildComponents(classNames, allowImages, resolveImageUrl),
+    [classNames, allowImages, resolveImageUrl],
+  );
   const plugins = useMemo(() => {
     const base = math ? MATH_PLUGINS : BASE_PLUGINS;
     return extraRemarkPlugins.length ? [...base, ...extraRemarkPlugins] : base;

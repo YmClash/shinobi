@@ -479,6 +479,7 @@ git push -u origin main`}</pre>
               size={data.size}
               owner={owner}
               repo={repo}
+              revision={revision}
             />
           ) : (
             <FileBrowser

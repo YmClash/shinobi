@@ -3,6 +3,7 @@
 //! Orchestre : `ResolveRepoUseCase` → `VcsEngine::read_blob()`.
 
 use std::sync::Arc;
+use uuid::Uuid;
 
 use domain::errors::DomainError;
 use domain::ports::vcs_engine::VcsEngine;
@@ -35,5 +36,19 @@ impl GetBlobUseCase {
     ) -> Result<Vec<u8>, DomainError> {
         let repository = self.resolve_repo.execute(owner, repo).await?;
         self.vcs.read_blob(&repository.id, revision, path).await
+    }
+
+    /// Phase P5 — Lecture brute plafonnée à `max_bytes` pour un dépôt déjà résolu
+    /// (évite un 2ᵉ lookup SQL `(owner, repo)` et protège la RAM via `.take(limit + 1)`).
+    pub async fn execute_for_repo_limited(
+        &self,
+        repo_id: &Uuid,
+        revision: &str,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, DomainError> {
+        self.vcs
+            .read_blob_limited(repo_id, revision, path, max_bytes)
+            .await
     }
 }

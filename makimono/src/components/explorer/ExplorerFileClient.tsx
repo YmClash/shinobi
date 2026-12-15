@@ -21,6 +21,8 @@ interface ExplorerFileClientProps {
   owner: string;
   /** Nom du dépôt (ex: "hello-world") — Phase 15: Sensei context. */
   repo: string;
+  /** Révision courante (branche, tag ou SHA) — Phase P5: résolution images `raw`. */
+  revision: string;
 }
 
 export default function ExplorerFileClient({
@@ -31,6 +33,7 @@ export default function ExplorerFileClient({
   size,
   owner,
   repo,
+  revision,
 }: ExplorerFileClientProps) {
   const [isSenseiOpen, setIsSenseiOpen] = useState(false);
 
@@ -47,6 +50,8 @@ export default function ExplorerFileClient({
         onTensaiClick={() => setIsSenseiOpen(true)}
         // Phase D8 (Q2) : fichiers du dépôt = contenu d'auteur humain → images chargées
         allowMarkdownImages
+        // Phase P5 : résolution des images relatives Markdown + aperçu fichiers images via route `raw`
+        repoContext={{ owner, repo, revision }}
       />
       <SenseiPanel
         isOpen={isSenseiOpen}
