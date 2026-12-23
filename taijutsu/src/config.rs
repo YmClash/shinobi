@@ -91,6 +91,10 @@ pub struct Config {
     /// Durée de validité des JWT en secondes. Défaut: 604800 (7 jours).
     pub jwt_duration_secs: i64,
 
+    /// Politique de l'attribut `Secure` sur le cookie `shinobi_jwt` (Phase P6).
+    /// Valeurs : `auto` (défaut, via `X-Forwarded-Proto: https`), `true`, `false`.
+    pub cookie_secure: presentation::rest::auth_middleware::CookieSecure,
+
     // ── Phase 20 — GitHub OAuth ────────────────────────────────────
     /// GitHub OAuth Application Client ID (optionnel).
     /// Si absent, les routes OAuth sont désactivées (graceful degradation).
@@ -307,6 +311,7 @@ impl Config {
             // ── Phase 19A — Auth ────────────────────────
             jwt_secret: env_or("JWT_SECRET", "shinobi-dev-secret-change-me-in-production!"),
             jwt_duration_secs: env_parse("JWT_DURATION_SECS", 604_800), // 7 days
+            cookie_secure: parse_cookie_secure(env_opt("COOKIE_SECURE").as_deref()),
             // ── Phase 20 — GitHub OAuth ────────────────────
             github_client_id: env::var("GITHUB_CLIENT_ID").ok(),
             github_client_secret: env::var("GITHUB_CLIENT_SECRET").ok(),
@@ -469,6 +474,7 @@ impl Config {
         );
         eprintln!("│ Ollama (Sensei) : {} ({})", self.sensei_ollama_url, self.sensei_ollama_model);
         eprintln!("│ JWT secret      : {}...", &self.jwt_secret[..8.min(self.jwt_secret.len())]);
+        eprintln!("│ Cookie Secure   : {} (Max-Age: {}s)", self.cookie_secure.as_str(), self.jwt_duration_secs);
         eprintln!("│ Federation      : {} ({})", self.federation_domain, if self.federation_enabled { "enabled" } else { "disabled" });
         eprintln!("│ GitHub OAuth    : {}", if self.github_client_id.is_some() { "configured" } else { "not configured" });
         eprintln!("│ Tensai          : {}", if self.tensai_consumer_enabled { "enabled" } else { "disabled" });
@@ -574,6 +580,21 @@ fn parse_u32_with_default(raw: Option<&str>, key: &str, default: u32) -> u32 {
         Err(_) => {
             eprintln!("⚠️  {key} invalide ({s:?}) — défaut {default} utilisé");
             default
+        }
+    }
+}
+
+/// Parse `COOKIE_SECURE` (`auto` | `true` | `false`, Phase P6).
+/// Défaut `Auto` si absent, vide ou invalide (avec avertissement).
+fn parse_cookie_secure(
+    raw: Option<&str>,
+) -> presentation::rest::auth_middleware::CookieSecure {
+    use presentation::rest::auth_middleware::CookieSecure;
+    match CookieSecure::parse(raw) {
+        Some(policy) => policy,
+        None => {
+            eprintln!("⚠️  COOKIE_SECURE invalide ({raw:?}) — défaut 'auto' utilisé");
+            CookieSecure::Auto
         }
     }
 }
@@ -688,6 +709,17 @@ mod tests {
         assert_eq!(parse_u32_with_default(Some(" 8192 "), "OLLAMA_NUM_CTX", 4096), 8192);
         assert_eq!(parse_u32_with_default(Some("8k"), "OLLAMA_NUM_CTX", 8192), 8192);
         assert_eq!(parse_u32_with_default(Some("-1"), "OLLAMA_NUM_CTX", 8192), 8192);
+    }
+
+    #[test]
+    fn test_parse_cookie_secure_defaults_to_auto() {
+        use presentation::rest::auth_middleware::CookieSecure;
+        assert_eq!(parse_cookie_secure(None), CookieSecure::Auto);
+        assert_eq!(parse_cookie_secure(Some("")), CookieSecure::Auto);
+        assert_eq!(parse_cookie_secure(Some("auto")), CookieSecure::Auto);
+        assert_eq!(parse_cookie_secure(Some("true")), CookieSecure::Always);
+        assert_eq!(parse_cookie_secure(Some("false")), CookieSecure::Never);
+        assert_eq!(parse_cookie_secure(Some("bogus")), CookieSecure::Auto);
     }
 }
 

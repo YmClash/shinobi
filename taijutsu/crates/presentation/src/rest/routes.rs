@@ -263,9 +263,10 @@ pub fn create_router(state: SharedState) -> Router {
         // Health & status
         .route("/health", get(health_check))
         .route("/api/v1/status", get(status))
-        // Auth (pré-authentification)
+        // Auth (pré-authentification + déconnexion idempotente protégée CSRF)
         .route("/api/v1/auth/register", post(crate::rest::auth_routes::register_handler))
         .route("/api/v1/auth/login", post(crate::rest::auth_routes::login_handler))
+        .route("/api/v1/auth/logout", post(crate::rest::auth_routes::logout_handler))
         // GitHub OAuth (pré-authentification)
         .route("/api/v1/auth/github", get(crate::rest::auth_routes::github_auth_url_handler))
         .route("/api/v1/auth/github/callback", post(crate::rest::auth_routes::github_callback_handler))
@@ -399,7 +400,7 @@ pub fn create_router(state: SharedState) -> Router {
         .route(
             "/api/v1/repos/{owner}/{repo}/checkpoints",
             get(list_checkpoints_handler)
-                .post(create_checkpoint_handler)
+                .post(create_checkpoint_handler.layer(auth_layer()))
                 .layer(DefaultBodyLimit::max(250 * 1024 * 1024)), // 250 MB
         )
         .route(
@@ -1784,66 +1785,24 @@ fn raw_cache_control(is_public: bool, revision: &str) -> &'static str {
     }
 }
 
-/// Extrait strictement la valeur d'un cookie nommé `name` dans les en-têtes `Cookie`
-/// (paires `;`-séparées, correspondance exacte `key.trim() == name`).
-fn extract_cookie_value(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
-    for raw_header in headers.get_all(axum::http::header::COOKIE) {
-        let Ok(cookie_str) = raw_header.to_str() else {
-            continue;
-        };
-        for pair in cookie_str.split(';') {
-            let Some((k, v)) = pair.split_once('=') else {
-                continue;
-            };
-            if k.trim() == name {
-                let value = v.trim();
-                if !value.is_empty() {
-                    return Some(value.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Résout l'identité effective pour `GET …/raw` (Option 2A + Garde-fou #4) :
-/// - Si un en-tête `Authorization` est présent (même invalide), il fait strictement foi
-///   (aucun repli silencieux sur un vieux cookie).
-/// - Sinon, fallback sur le cookie `shinobi_jwt` vérifié par `AuthService::verify_jwt`
-///   afin que `<img src="/api/v1/repos/…/raw/…">` fonctionne sur les dépôts privés.
-// TODO(P6): supprimer ce fallback local dès que MaybeAuth lira le cookie HttpOnly shinobi_jwt globalement.
-fn resolve_raw_auth(
-    headers: &axum::http::HeaderMap,
-    auth: MaybeAuth,
-    auth_service: &dyn domain::ports::auth_service::AuthService,
-) -> MaybeAuth {
-    if headers.contains_key(axum::http::header::AUTHORIZATION) || auth.0.is_some() {
-        return auth;
-    }
-    let claims = extract_cookie_value(headers, "shinobi_jwt")
-        .and_then(|token| auth_service.verify_jwt(&token).ok());
-    MaybeAuth(claims)
-}
-
 /// Contenu brut sécurisé — `GET /api/v1/repos/{owner}/{repo}/raw/{*revision}?path=`
 ///
 /// Sert les fichiers du dépôt (notamment les images relatives des `README.md`) avec :
-/// - contrôle d'accès dépôt privé (`404` aux tiers) ;
+/// - contrôle d'accès dépôt privé (`404` aux tiers ; `MaybeAuth` lit désormais le cookie
+///   `HttpOnly` `shinobi_jwt` globalement en l'absence d'`Authorization`, Phase P6) ;
 /// - plafond streaming 10 Mio (`413`) et `404` sur fichier absent ;
 /// - en-têtes anti-XSS (`nosniff`, `CSP: sandbox`, `attachment` sur SVG/HTML/JS/binaires).
 async fn explorer_raw_handler(
     State(state): State<SharedState>,
     Path(path): Path<RepoRevPath>,
     Query(params): Query<ExplorerPathQuery>,
-    headers: axum::http::HeaderMap,
     auth: MaybeAuth,
 ) -> Result<axum::response::Response, AppError> {
     let revision = path.revision.trim_start_matches('/');
-    let effective_auth = resolve_raw_auth(&headers, auth, state.auth_service.as_ref());
 
     // Contrôle visibilité AVANT validation fine du chemin (un tiers sur dépôt privé obtient toujours 404).
     let repository =
-        resolve_repo_with_access_check(&state, &path.owner, &path.repo, &effective_auth).await?;
+        resolve_repo_with_access_check(&state, &path.owner, &path.repo, &auth).await?;
 
     let clean_path = validate_raw_path(&params.path)?;
 
@@ -4335,46 +4294,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_auth_fallback_uses_cookie_only_when_authorization_header_is_absent() {
-        struct MockAuth;
-        impl domain::ports::auth_service::AuthService for MockAuth {
-            fn hash_password(&self, _: &str) -> Result<String, DomainError> { unimplemented!() }
-            fn verify_password(&self, _: &str, _: &str) -> Result<bool, DomainError> { unimplemented!() }
-            fn generate_jwt(&self, _: &AuthClaims) -> Result<String, DomainError> { unimplemented!() }
-            fn verify_jwt(&self, token: &str) -> Result<AuthClaims, DomainError> {
-                if token == "good-cookie-jwt" {
-                    Ok(AuthClaims::new(Uuid::nil(), "naruto".into(), ActorType::Human, 3600))
-                } else {
-                    Err(DomainError::Unauthorized("invalid".into()))
-                }
-            }
-            fn generate_pat(&self) -> (String, String) { unimplemented!() }
-            fn verify_pat(&self, _: &str, _: &str) -> bool { false }
-            fn hash_pat_for_lookup(&self, _: &str) -> String { unimplemented!() }
-        }
-
-        // 1. Pas d'Authorization + cookie shinobi_jwt valide (entouré d'autres cookies) → authentifié
-        let mut h_cookie = axum::http::HeaderMap::new();
-        h_cookie.insert(
-            axum::http::header::COOKIE,
-            "not_shinobi_jwt=bad; theme=scroll; shinobi_jwt=good-cookie-jwt; foo=bar"
-                .parse()
-                .unwrap(),
-        );
-        let res = resolve_raw_auth(&h_cookie, MaybeAuth(None), &MockAuth);
-        assert_eq!(res.0.as_ref().map(|c| c.handle.as_str()), Some("naruto"));
-
-        // 2. Garde-fou #4 : Authorization présent (même invalide → MaybeAuth(None)) + cookie valide
-        //    → NE DOIT PAS retomber sur le cookie !
-        let mut h_both = h_cookie.clone();
-        h_both.insert(
-            axum::http::header::AUTHORIZATION,
-            "Bearer invalid-token".parse().unwrap(),
-        );
-        let res_no_fallback = resolve_raw_auth(&h_both, MaybeAuth(None), &MockAuth);
-        assert!(res_no_fallback.0.is_none(), "invalid Authorization must not fall back to cookie");
-
-        // 3. Cache-Control public (branche / SHA) vs privé
+    fn raw_cache_control_distinguishes_private_branch_and_sha() {
         assert_eq!(raw_cache_control(false, "main"), "private, no-store");
         assert_eq!(
             raw_cache_control(false, "0123456789abcdef0123456789abcdef01234567"),

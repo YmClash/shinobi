@@ -90,6 +90,12 @@ pub struct SharedState {
     /// Service d'authentification (JWT + Argon2 + PAT).
     pub auth_service: Arc<dyn domain::ports::auth_service::AuthService>,
 
+    /// Durée de validité des JWT / `Max-Age` du cookie `shinobi_jwt` (secondes, Phase P6).
+    pub jwt_duration_secs: i64,
+
+    /// Politique de l'attribut `Secure` sur le cookie `shinobi_jwt` (Phase P6).
+    pub cookie_secure: crate::rest::auth_middleware::CookieSecure,
+
     /// Repository des acteurs (pour /me, PAT lookup, etc.).
     pub actor_repo: Arc<dyn domain::ports::actor_repository::ActorRepository>,
 

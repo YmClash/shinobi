@@ -1052,8 +1052,10 @@ async fn main() -> anyhow::Result<()> {
         // Phase 17 — Diff Colorisé
         vcs_engine: vcs.clone(),
         operation_repo: repo.clone(),
-        // Phase 19A — Auth & RBAC
+        // Phase 19A — Auth & RBAC (Phase P6 : cookie HttpOnly)
         auth_service: auth_service.clone(),
+        jwt_duration_secs: config.jwt_duration_secs,
+        cookie_secure: config.cookie_secure,
         actor_repo: actor_repo.clone(),
         repo_repo: repo_repo.clone(),
         register_actor,
@@ -1064,7 +1066,10 @@ async fn main() -> anyhow::Result<()> {
         github_service: github_service.clone(),
         // Phase 20 — GitHub OAuth
         oauth_github,
-        frontend_url: std::env::var("FRONTEND_URL").ok(),
+        frontend_url: std::env::var("FRONTEND_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty()),
         // Phase 20B — Le Clonage Massif
         list_github_repos,
         bulk_import_github,
