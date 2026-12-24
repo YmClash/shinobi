@@ -7,7 +7,7 @@
 
 import { useState, useCallback } from "react";
 import { getBaseUrl } from "@/lib/api";
-import { authHeaders } from "@/lib/auth";
+import { apiRequestInit } from "@/lib/auth";
 
 interface GitHubPreview {
   full_name: string;
@@ -47,7 +47,7 @@ export function ImportGitHubForm({ onImported }: ImportGitHubFormProps) {
     try {
       const res = await fetch(
         `${base}/api/v1/github/preview?url=${encodeURIComponent(url.trim())}`,
-        { headers: authHeaders() }
+        apiRequestInit(),
       );
 
       if (!res.ok) {
@@ -75,14 +75,16 @@ export function ImportGitHubForm({ onImported }: ImportGitHubFormProps) {
     setStep("importing");
 
     try {
-      const res = await fetch(`${base}/api/v1/repos/import-github`, {
-        method: "POST",
-        headers: authHeaders(),
-        body: JSON.stringify({
-          github_url: url.trim(),
-          name_override: nameOverride.trim() || null,
+      const res = await fetch(
+        `${base}/api/v1/repos/import-github`,
+        apiRequestInit({
+          method: "POST",
+          body: JSON.stringify({
+            github_url: url.trim(),
+            name_override: nameOverride.trim() || null,
+          }),
         }),
-      });
+      );
 
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));

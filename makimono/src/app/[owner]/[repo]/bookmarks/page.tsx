@@ -4,8 +4,9 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { notFound } from "next/navigation";
+import { cookies } from "next/headers";
 import { buildTreeUrl, listRefs, type RefItem } from "@/lib/explorer-api";
-import { getRepository } from "@/lib/api";
+import { getRepository, SHINOBI_JWT_KEY } from "@/lib/api";
 import type { Metadata } from "next";
 import Link from "next/link";
 
@@ -25,14 +26,16 @@ export async function generateMetadata({
 
 export default async function BookmarksPage({ params }: PageProps) {
   const { owner, repo } = await params;
+  // Phase P6 (4A) : lecture SSR du cookie HttpOnly pour les dépôts privés.
+  const token = (await cookies()).get(SHINOBI_JWT_KEY)?.value ?? null;
 
   let refs;
   let defaultBranch = "main";
 
   try {
     const [refsData, repoMeta] = await Promise.all([
-      listRefs(owner, repo),
-      getRepository(owner, repo),
+      listRefs(owner, repo, token),
+      getRepository(owner, repo, token),
     ]);
     refs = refsData;
     defaultBranch = repoMeta.default_branch || "main";

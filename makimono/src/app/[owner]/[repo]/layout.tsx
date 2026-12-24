@@ -10,7 +10,8 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { RepoTabBar } from "@/components/layout/repo-tab-bar";
 import { getBaseUrl, type Repository } from "@/lib/api";
-import { getToken } from "@/lib/auth";
+import { apiRequestInit } from "@/lib/auth";
+import { useAuth } from "@/hooks/use-auth";
 
 export default function RepoLayout({
   children,
@@ -19,24 +20,22 @@ export default function RepoLayout({
 }) {
   const params = useParams<{ owner: string; repo: string }>();
   const [repo, setRepo] = useState<Repository | null>(null);
+  const { user } = useAuth();
+  const userId = user?.id ?? null;
 
-  const token = getToken();
-
-  // Fetch repo metadata (for fork badge)
+  // Fetch repo metadata (for fork badge) — cookie HttpOnly same-origin.
   useEffect(() => {
     if (!params.owner || !params.repo) return;
 
     const url = `${getBaseUrl()}/api/v1/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}`;
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (token) headers["Authorization"] = `Bearer ${token}`;
 
-    fetch(url, { headers })
+    fetch(url, apiRequestInit())
       .then((res) => (res.ok ? res.json() : null))
       .then((data: Repository | null) => {
         if (data) setRepo(data);
       })
       .catch(() => {});
-  }, [params.owner, params.repo, token]);
+  }, [params.owner, params.repo, userId]);
 
   const isFork = Boolean(repo?.forked_from_id);
   const parentOwner = repo?.forked_from_owner;

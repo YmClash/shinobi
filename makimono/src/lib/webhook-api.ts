@@ -4,7 +4,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { getBaseUrl, buildRepoPrefix } from "./api";
-import { authHeaders } from "./auth";
+import { apiRequestInit } from "./auth";
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -74,7 +74,7 @@ async function handleResponse<T>(res: Response): Promise<T> {
 export async function listWebhooks(
   owner: string, repo: string
 ): Promise<Webhook[]> {
-  const res = await fetch(hooksPrefix(owner, repo), { headers: authHeaders() });
+  const res = await fetch(hooksPrefix(owner, repo), apiRequestInit());
   return handleResponse(res);
 }
 
@@ -82,7 +82,7 @@ export async function listWebhooks(
 export async function getWebhook(
   owner: string, repo: string, id: string
 ): Promise<Webhook> {
-  const res = await fetch(`${hooksPrefix(owner, repo)}/${id}`, { headers: authHeaders() });
+  const res = await fetch(`${hooksPrefix(owner, repo)}/${id}`, apiRequestInit());
   return handleResponse(res);
 }
 
@@ -90,9 +90,10 @@ export async function getWebhook(
 export async function createWebhook(
   owner: string, repo: string, data: CreateWebhookRequest
 ): Promise<Webhook> {
-  const res = await fetch(hooksPrefix(owner, repo), {
-    method: "POST", headers: authHeaders(), body: JSON.stringify(data),
-  });
+  const res = await fetch(
+    hooksPrefix(owner, repo),
+    apiRequestInit({ method: "POST", body: JSON.stringify(data) }),
+  );
   return handleResponse(res);
 }
 
@@ -100,9 +101,10 @@ export async function createWebhook(
 export async function updateWebhook(
   owner: string, repo: string, id: string, data: UpdateWebhookRequest
 ): Promise<Webhook> {
-  const res = await fetch(`${hooksPrefix(owner, repo)}/${id}`, {
-    method: "PATCH", headers: authHeaders(), body: JSON.stringify(data),
-  });
+  const res = await fetch(
+    `${hooksPrefix(owner, repo)}/${id}`,
+    apiRequestInit({ method: "PATCH", body: JSON.stringify(data) }),
+  );
   return handleResponse(res);
 }
 
@@ -110,9 +112,10 @@ export async function updateWebhook(
 export async function deleteWebhook(
   owner: string, repo: string, id: string
 ): Promise<{ deleted: boolean }> {
-  const res = await fetch(`${hooksPrefix(owner, repo)}/${id}`, {
-    method: "DELETE", headers: authHeaders(),
-  });
+  const res = await fetch(
+    `${hooksPrefix(owner, repo)}/${id}`,
+    apiRequestInit({ method: "DELETE" }),
+  );
   return handleResponse(res);
 }
 
@@ -120,7 +123,7 @@ export async function deleteWebhook(
 export async function listDeliveries(
   owner: string, repo: string, id: string
 ): Promise<WebhookDelivery[]> {
-  const res = await fetch(`${hooksPrefix(owner, repo)}/${id}/deliveries`, { headers: authHeaders() });
+  const res = await fetch(`${hooksPrefix(owner, repo)}/${id}/deliveries`, apiRequestInit());
   return handleResponse(res);
 }
 
@@ -128,9 +131,10 @@ export async function listDeliveries(
 export async function pingWebhook(
   owner: string, repo: string, id: string
 ): Promise<{ pong: boolean }> {
-  const res = await fetch(`${hooksPrefix(owner, repo)}/${id}/ping`, {
-    method: "POST", headers: authHeaders(),
-  });
+  const res = await fetch(
+    `${hooksPrefix(owner, repo)}/${id}/ping`,
+    apiRequestInit({ method: "POST" }),
+  );
   return handleResponse(res);
 }
 
@@ -138,8 +142,9 @@ export async function pingWebhook(
 export async function regenerateSecret(
   owner: string, repo: string, id: string
 ): Promise<Webhook> {
-  const res = await fetch(`${hooksPrefix(owner, repo)}/${id}/regenerate-secret`, {
-    method: "POST", headers: authHeaders(),
-  });
+  const res = await fetch(
+    `${hooksPrefix(owner, repo)}/${id}/regenerate-secret`,
+    apiRequestInit({ method: "POST" }),
+  );
   return handleResponse(res);
 }

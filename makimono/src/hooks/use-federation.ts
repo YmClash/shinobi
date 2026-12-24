@@ -17,7 +17,6 @@ import {
 import { CacheTTL } from "@/lib/cache";
 import { useCachedResource, type CachedResource } from "@/hooks/use-cached-resource";
 import { useAuth } from "@/hooks/use-auth";
-import { getToken } from "@/lib/auth";
 
 // ── Generic SWR hook — Phase D3 : délègue à useCachedResource ─────
 // La clé de cache sérialise tous les paramètres du fetcher (plus de tableau deps).
@@ -65,15 +64,14 @@ export function useFederationFollowers(handle: string | null) {
  */
 export function useInboxActivities(handle: string | null, limit = 50) {
   const { user } = useAuth();
-  const token = getToken();
-  const hasAuth = !!user && !!token;
+  const hasAuth = !!user;
 
   return useFedApi<InboxActivitiesResponse>(
     // La clé inclut le handle et la limite ; null = pas d'auth → aucun fetch.
     hasAuth && handle
       ? `fed:inbox:${handle}:${limit}`
       : null,
-    () => getInboxActivities(handle ?? "", token ?? "", limit),
+    () => getInboxActivities(handle ?? "", limit),
     CacheTTL.SHORT,
     15_000,
   );

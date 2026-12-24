@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useAuth } from "@/hooks/use-auth";
 import { useHealth } from "@/hooks/use-api";
 import { Badge } from "@/components/ui/badge";
@@ -10,6 +10,13 @@ export function Header() {
   const { data: health } = useHealth();
   const { user, loading: authLoading, logout } = useAuth();
   const pathname = usePathname();
+  const router = useRouter();
+
+  const handleLogout = async () => {
+    await logout();
+    // Revalide un éventuel RSC privé affiché après suppression du cookie HttpOnly.
+    router.refresh();
+  };
 
   // Detect repo context from URL: /[owner]/[repo]/...
   const segments = pathname.split("/").filter(Boolean);
@@ -70,7 +77,7 @@ export function Header() {
                   <span className="header-user-handle">{user.handle}</span>
                 </Link>
                 <button
-                  onClick={logout}
+                  onClick={handleLogout}
                   className="header-logout-btn"
                   title="Déconnexion"
                 >

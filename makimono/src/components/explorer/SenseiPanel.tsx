@@ -42,7 +42,6 @@ import {
   type SenseiModelInfo,
   type SenseiLlmInfo,
 } from "@/lib/api";
-import { getToken } from "@/lib/auth";
 
 interface SenseiPanelProps {
   isOpen: boolean;
@@ -119,17 +118,16 @@ export default function SenseiPanel({
     if (!isOpen) return;
     let cancelled = false;
     setTimeout(() => inputRef.current?.focus(), 200);
-    const token = getToken();
     const repoCtx = { owner, repo };
     // Charger le modèle effectif du dépôt (route par dépôt + Privacy Shield) et déclencher le warmup
-    getSenseiModels(token, repoCtx)
+    getSenseiModels(repoCtx)
       .then((data) => {
         if (cancelled) return;
         setAvailableModels(data.models);
         setActiveModel(data.active || null);
         if (data.active) {
           setIsWarmingUp(true);
-          warmupSenseiModel(data.active, token, repoCtx)
+          warmupSenseiModel(data.active, repoCtx)
             .catch(() => {}) // silencieux
             .finally(() => {
               if (!cancelled) setIsWarmingUp(false);
@@ -147,7 +145,7 @@ export default function SenseiPanel({
     setActiveModel(modelName);
     setIsWarmingUp(true);
     try {
-      await warmupSenseiModel(modelName, getToken(), { owner, repo });
+      await warmupSenseiModel(modelName, { owner, repo });
     } catch {
       // silencieux
     } finally {
@@ -309,7 +307,6 @@ export default function SenseiPanel({
             );
           },
         },
-        getToken(),
       );
 
       abortControllerRef.current = controller;

@@ -12,7 +12,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import { getBaseUrl, type Repository } from "@/lib/api";
-import { getToken } from "@/lib/auth";
+import { apiRequestInit } from "@/lib/auth";
 import { useAuth } from "@/hooks/use-auth";
 import {
   detectJutsuConfig,
@@ -47,20 +47,19 @@ export default function GeneralSettingsPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const userId = user?.id ?? null;
+
   // Repo metadata (cache désactivé : on veut la valeur réelle du toggle)
   useEffect(() => {
     if (!params.owner || !params.repo) return;
     const url = `${getBaseUrl()}/api/v1/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}`;
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    const token = getToken();
-    if (token) headers["Authorization"] = `Bearer ${token}`;
 
-    fetch(url, { headers, cache: "no-store" })
+    fetch(url, apiRequestInit({ cache: "no-store" }))
       .then((res) => (res.ok ? res.json() : null))
       .then((data: Repository | null) => setRepo(data))
       .catch(() => setRepo(null))
       .finally(() => setLoading(false));
-  }, [params.owner, params.repo]);
+  }, [params.owner, params.repo, userId]);
 
   const isOwner = Boolean(user && repo && user.id === repo.owner_id);
   const enabled = Boolean(repo?.allow_external_llm);

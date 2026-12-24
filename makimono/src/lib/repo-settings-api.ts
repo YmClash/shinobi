@@ -11,7 +11,7 @@ import {
   type LlmTaskKey,
   type RepoLlmRoutes,
 } from "./api";
-import { authHeaders } from "./auth";
+import { apiRequestInit } from "./auth";
 import { encodePathSegments } from "./explorer-api";
 
 /** Phase D1 — Mode de la protection CI (miroir de `CiGuardMode`). */
@@ -62,10 +62,10 @@ export interface LlmProvidersResponse {
 /** GET /api/v1/llm/providers — catalogue logique des fournisseurs actifs (authentifié). */
 export async function fetchLlmProviders(): Promise<LlmProvidersResponse | null> {
   try {
-    const res = await fetch(`${getBaseUrl()}/api/v1/llm/providers`, {
-      headers: authHeaders(),
-      cache: "no-store",
-    });
+    const res = await fetch(
+      `${getBaseUrl()}/api/v1/llm/providers`,
+      apiRequestInit({ cache: "no-store" }),
+    );
     if (!res.ok) return null;
     return res.json();
   } catch {
@@ -81,7 +81,7 @@ export async function updateRepoSettings(
 ): Promise<RepoSettingsResponse> {
   const res = await fetch(
     `${getBaseUrl()}${buildRepoPrefix(owner, repo)}/settings`,
-    { method: "PATCH", headers: authHeaders(), body: JSON.stringify(data) }
+    apiRequestInit({ method: "PATCH", body: JSON.stringify(data) }),
   );
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -110,17 +110,17 @@ export async function detectJutsuConfig(
 ): Promise<JutsuConfigPresence> {
   const prefix = `${getBaseUrl()}${buildRepoPrefix(owner, repo)}`;
   try {
-    const refsRes = await fetch(`${prefix}/refs`, { headers: authHeaders(), cache: "no-store" });
+    const refsRes = await fetch(`${prefix}/refs`, apiRequestInit({ cache: "no-store" }));
     if (!refsRes.ok) return "unknown";
     const refs: { branches?: { name: string }[] } = await refsRes.json();
     const branches = refs.branches ?? [];
     if (branches.length === 0) return "empty";
     if (!branches.some((b) => b.name === defaultBranch)) return "empty";
 
-    const treeRes = await fetch(`${prefix}/tree/${encodePathSegments(defaultBranch)}`, {
-      headers: authHeaders(),
-      cache: "no-store",
-    });
+    const treeRes = await fetch(
+      `${prefix}/tree/${encodePathSegments(defaultBranch)}`,
+      apiRequestInit({ cache: "no-store" }),
+    );
     if (!treeRes.ok) return "unknown";
     const tree: { kind?: string; entries?: { name: string; kind: string }[] } = await treeRes.json();
     if (tree.kind !== "directory") return "unknown";

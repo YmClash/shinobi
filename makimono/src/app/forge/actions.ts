@@ -8,6 +8,9 @@
 // serveur depuis le token — jamais envoyé par le client.
 // ═══════════════════════════════════════════════════════════════
 
+import { cookies } from "next/headers";
+import { SHINOBI_JWT_KEY } from "@/lib/api";
+
 const TAIJUTSU_URL = process.env.TAIJUTSU_URL || "http://localhost:3000";
 
 export interface ForgeRepoResult {
@@ -22,7 +25,8 @@ export async function forgeRepository(formData: FormData): Promise<ForgeRepoResu
     const displayName = formData.get("display_name") as string;
     const description = formData.get("description") as string;
     const visibility = formData.get("visibility") as string;
-    const token = formData.get("token") as string | null;
+    // Phase P6 : lecture côté serveur du cookie HttpOnly (jamais via FormData/client).
+    const token = (await cookies()).get(SHINOBI_JWT_KEY)?.value ?? null;
 
     if (!name?.trim() || !displayName?.trim()) {
       return { success: false, error: "Le nom et le nom d'affichage sont requis." };

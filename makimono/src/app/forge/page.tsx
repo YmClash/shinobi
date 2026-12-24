@@ -9,7 +9,6 @@ import { GitHubReposList } from "@/components/forge/github-repos-list";
 import { useRepositories, emitRepoCreated } from "@/hooks/use-api";
 import { useAuth } from "@/hooks/use-auth";
 import { TrashSection } from "@/components/forge/trash-section";
-import { getToken } from "@/lib/auth";
 
 import { forgeRepository } from "./actions";
 
@@ -121,12 +120,11 @@ export default function ForgePage() {
 
           {/* Tab Content */}
           {activeTab === "create" && (
-            <CreateRepoForm onCreated={handleCreated} forgeAction={(formData: FormData) => {
-              // 🔒 Passer le JWT — le backend extrait l'owner_id du token
-              const jwt = getToken();
-              if (jwt) formData.set("token", jwt);
-              return forgeRepository(formData);
-            }} ownerHandle={ownerHandle ?? "system"} />
+            <CreateRepoForm
+              onCreated={handleCreated}
+              forgeAction={forgeRepository}
+              ownerHandle={ownerHandle ?? "system"}
+            />
           )}
 
           {activeTab === "import" && (

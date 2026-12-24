@@ -1,8 +1,8 @@
 "use client";
 
 // ═══════════════════════════════════════════════════════════════
-// SHINOBI — Auth Hook (Phase 19A)
-// React context + hook for auth state management
+// SHINOBI — Auth Hook (Phase 19A / P6)
+// React context + hook for auth state management (cookie HttpOnly)
 // ═══════════════════════════════════════════════════════════════
 
 import {
@@ -11,22 +11,24 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
   type ReactNode,
 } from "react";
 import {
   type AuthActor,
-  getToken,
   getStoredUser,
-  setToken,
   setStoredUser,
-  clearToken,
+  clearStoredUser,
+  purgeLegacyJwt,
+  isSessionInvalidError,
   fetchMe,
   login as apiLogin,
+  logout as apiLogout,
   register as apiRegister,
 } from "@/lib/auth";
-import { invalidateCacheByPrefix } from "@/lib/cache";
+import { clearCache } from "@/lib/cache";
 
 // ── Context ──────────────────────────────────────────────────
 
@@ -35,17 +37,17 @@ interface AuthContextValue {
   user: AuthActor | null;
   /** True while hydrating auth state from storage/API. */
   loading: boolean;
-  /** Login with email/password. */
+  /** Login with email/password (le serveur pose le cookie HttpOnly). */
   login: (email: string, password: string) => Promise<void>;
-  /** Register a new account. */
+  /** Register a new account (le serveur pose le cookie HttpOnly). */
   register: (data: {
     handle: string;
     display_name: string;
     email: string;
     password: string;
   }) => Promise<void>;
-  /** Logout — clears token and user. */
-  logout: () => void;
+  /** Logout — appelle POST /api/v1/auth/logout puis purge le cache local. */
+  logout: () => Promise<void>;
   /** Refresh user data from /me endpoint. */
   refresh: () => Promise<void>;
 }
@@ -63,29 +65,33 @@ type ResolvedAuth = { user: AuthActor | null } | null;
 export function AuthProvider({ children }: { children: ReactNode }) {
   const hydrated = useSyncExternalStore(noopSubscribe, () => true, () => false);
   const [resolved, setResolved] = useState<ResolvedAuth>(null);
+  // Compteur anti-race : ignore tout `/me` parti avant un login/logout/auth-change.
+  const authSeqRef = useRef(0);
 
-  // Instant display from cache (localStorage), lu une fois après hydratation.
-  const storage = useMemo(
-    () => (hydrated ? { hasToken: !!getToken(), cached: getStoredUser() } : null),
-    [hydrated],
-  );
+  // Instant display from cache UX non secret (localStorage), lu une fois après hydratation.
+  const cachedUser = useMemo(() => (hydrated ? getStoredUser() : null), [hydrated]);
 
-  // Validate token against API — setState uniquement dans les callbacks asynchrones.
+  // Bootstrap via GET /api/v1/auth/me (le cookie HttpOnly est invisible côté JS).
   useEffect(() => {
-    const existingToken = getToken();
-    if (!existingToken) return;
-    // Synchronise le cookie SSR pour les sessions déjà connectées (dépôts privés).
-    setToken(existingToken);
+    purgeLegacyJwt();
+    const seq = ++authSeqRef.current;
     let cancelled = false;
     fetchMe()
       .then((actor) => {
+        if (cancelled || authSeqRef.current !== seq) return;
         setStoredUser(actor);
-        if (!cancelled) setResolved({ user: actor });
+        setResolved({ user: actor });
       })
-      .catch(() => {
-        // Token expired or invalid
-        clearToken();
-        if (!cancelled) setResolved({ user: null });
+      .catch((err: unknown) => {
+        if (cancelled || authSeqRef.current !== seq) return;
+        if (isSessionInvalidError(err)) {
+          // 401/404 : session absente, expirée ou acteur supprimé.
+          clearStoredUser();
+          setResolved({ user: null });
+        } else {
+          // 5xx / erreur réseau transitoire : conserver le cache UX sans déconnecter.
+          setResolved((prev) => prev ?? { user: getStoredUser() });
+        }
       });
     return () => {
       cancelled = true;
@@ -93,30 +99,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   // Connexion hors provider (callback OAuth GitHub) : la page émet `auth-change`
-  // après avoir stocké le JWT → on relit le stockage (Phase D3, aucun écouteur avant).
+  // après que le serveur a posé le cookie HttpOnly et que le cache UX est mis à jour.
   useEffect(() => {
     const onAuthChange = () => {
-      invalidateCacheByPrefix("repos:");
-      invalidateCacheByPrefix("repo:");
-      setResolved({ user: getToken() ? getStoredUser() : null });
+      authSeqRef.current += 1;
+      purgeLegacyJwt();
+      clearCache();
+      setResolved({ user: getStoredUser() });
     };
     window.addEventListener("auth-change", onAuthChange);
     return () => window.removeEventListener("auth-change", onAuthChange);
   }, []);
 
   // ── Dérivation ──────────────────────────────────────────────
-  const user = resolved ? resolved.user : storage?.hasToken ? storage.cached : null;
-  const loading = !storage || (storage.hasToken && resolved === null);
-  const setUser = useCallback((u: AuthActor | null) => setResolved({ user: u }), []);
+  const user = resolved ? resolved.user : cachedUser;
+  const loading = !hydrated || resolved === null;
 
   const login = useCallback(async (email: string, password: string) => {
     const result = await apiLogin({ email, password });
-    setToken(result.token);
+    authSeqRef.current += 1;
+    purgeLegacyJwt();
     setStoredUser(result.actor);
-    invalidateCacheByPrefix("repos:");
-    invalidateCacheByPrefix("repo:");
-    setUser(result.actor);
-  }, [setUser]);
+    clearCache();
+    setResolved({ user: result.actor });
+  }, []);
 
   const register = useCallback(
     async (data: {
@@ -126,32 +132,45 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       password: string;
     }) => {
       const result = await apiRegister(data);
-      setToken(result.token);
+      authSeqRef.current += 1;
+      purgeLegacyJwt();
       setStoredUser(result.actor);
-      invalidateCacheByPrefix("repos:");
-      invalidateCacheByPrefix("repo:");
-      setUser(result.actor);
+      clearCache();
+      setResolved({ user: result.actor });
     },
-    [setUser]
+    [],
   );
 
-  const logout = useCallback(() => {
-    clearToken();
-    invalidateCacheByPrefix("repos:");
-    invalidateCacheByPrefix("repo:");
-    setUser(null);
-  }, [setUser]);
+  const logout = useCallback(async () => {
+    authSeqRef.current += 1;
+    try {
+      await apiLogout();
+    } catch {
+      // Réseau/5xx : on purge tout de même l'état UI local ; `/me` réconciliera ensuite.
+    } finally {
+      clearStoredUser();
+      clearCache();
+      setResolved({ user: null });
+    }
+  }, []);
 
   const refresh = useCallback(async () => {
+    const seq = ++authSeqRef.current;
     try {
       const actor = await fetchMe();
-      setUser(actor);
+      if (authSeqRef.current !== seq) return;
       setStoredUser(actor);
-    } catch {
-      clearToken();
-      setUser(null);
+      setResolved({ user: actor });
+    } catch (err: unknown) {
+      if (authSeqRef.current !== seq) return;
+      if (isSessionInvalidError(err)) {
+        clearStoredUser();
+        setResolved({ user: null });
+      } else {
+        setResolved((prev) => prev ?? { user: getStoredUser() });
+      }
     }
-  }, [setUser]);
+  }, []);
 
   return (
     <AuthContext.Provider value={{ user, loading, login, register, logout, refresh }}>

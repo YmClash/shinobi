@@ -5,7 +5,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { getBaseUrl, buildRepoPrefix } from "./api";
-import { authHeaders } from "./auth";
+import { apiRequestInit } from "./auth";
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -133,9 +133,7 @@ export async function listMergeRequests(
   params.set("limit", String(limit));
   params.set("offset", String(offset));
 
-  const res = await fetch(`${mrPrefix(owner, repo)}?${params}`, {
-    headers: authHeaders(),
-  });
+  const res = await fetch(`${mrPrefix(owner, repo)}?${params}`, apiRequestInit());
   return handleResponse(res);
 }
 
@@ -145,9 +143,7 @@ export async function getMergeRequest(
   repo: string,
   number: number
 ): Promise<MrDetail> {
-  const res = await fetch(`${mrPrefix(owner, repo)}/${number}`, {
-    headers: authHeaders(),
-  });
+  const res = await fetch(`${mrPrefix(owner, repo)}/${number}`, apiRequestInit());
   return handleResponse(res);
 }
 
@@ -170,11 +166,10 @@ export async function createMergeRequest(
     source_repo?: SourceRepoRef;
   }
 ): Promise<MergeRequest> {
-  const res = await fetch(mrPrefix(owner, repo), {
-    method: "POST",
-    headers: authHeaders(),
-    body: JSON.stringify(data),
-  });
+  const res = await fetch(
+    mrPrefix(owner, repo),
+    apiRequestInit({ method: "POST", body: JSON.stringify(data) }),
+  );
   return handleResponse(res);
 }
 
@@ -185,11 +180,10 @@ export async function reviewMergeRequest(
   number: number,
   data: { verdict: MrVerdict; body?: string }
 ): Promise<MrReview> {
-  const res = await fetch(`${mrPrefix(owner, repo)}/${number}/reviews`, {
-    method: "POST",
-    headers: authHeaders(),
-    body: JSON.stringify(data),
-  });
+  const res = await fetch(
+    `${mrPrefix(owner, repo)}/${number}/reviews`,
+    apiRequestInit({ method: "POST", body: JSON.stringify(data) }),
+  );
   return handleResponse(res);
 }
 
@@ -202,11 +196,13 @@ export async function mergeMergeRequest(
   strategy: MergeStrategy = "fast_forward",
   bypassGuards = false
 ): Promise<MergeResult> {
-  const res = await fetch(`${mrPrefix(owner, repo)}/${number}/merge`, {
-    method: "POST",
-    headers: authHeaders(),
-    body: JSON.stringify({ strategy, bypass_guards: bypassGuards }),
-  });
+  const res = await fetch(
+    `${mrPrefix(owner, repo)}/${number}/merge`,
+    apiRequestInit({
+      method: "POST",
+      body: JSON.stringify({ strategy, bypass_guards: bypassGuards }),
+    }),
+  );
   return handleResponse(res);
 }
 
@@ -216,10 +212,10 @@ export async function closeMergeRequest(
   repo: string,
   number: number
 ): Promise<{ status: string }> {
-  const res = await fetch(`${mrPrefix(owner, repo)}/${number}/close`, {
-    method: "POST",
-    headers: authHeaders(),
-  });
+  const res = await fetch(
+    `${mrPrefix(owner, repo)}/${number}/close`,
+    apiRequestInit({ method: "POST" }),
+  );
   return handleResponse(res);
 }
 
@@ -229,9 +225,7 @@ export async function getMergeRequestDiff(
   repo: string,
   number: number
 ): Promise<MrDiffResponse> {
-  const res = await fetch(`${mrPrefix(owner, repo)}/${number}/diff`, {
-    headers: authHeaders(),
-  });
+  const res = await fetch(`${mrPrefix(owner, repo)}/${number}/diff`, apiRequestInit());
   return handleResponse(res);
 }
 
@@ -245,7 +239,7 @@ export async function getDiffBetween(
   const params = new URLSearchParams({ source, target });
   const res = await fetch(
     `${base()}${buildRepoPrefix(owner, repo)}/diff-between?${params}`,
-    { headers: authHeaders() }
+    apiRequestInit(),
   );
   return handleResponse(res);
 }

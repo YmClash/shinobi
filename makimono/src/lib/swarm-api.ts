@@ -4,7 +4,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { getBaseUrl, buildRepoPrefix } from "./api";
-import { authHeaders } from "./auth";
+import { apiRequestInit } from "./auth";
 
 // ── Types (miroir de domain::entities::swarm) ────────────────
 
@@ -120,15 +120,16 @@ async function handleResponse<T>(res: Response): Promise<T> {
 
 /** GET …/mrs/{n}/swarm — Dernier run + droits d'invocation. */
 export async function getSwarmStatus(owner: string, repo: string, number: number): Promise<SwarmStatus> {
-  const res = await fetch(swarmPrefix(owner, repo, number), { headers: authHeaders() });
+  const res = await fetch(swarmPrefix(owner, repo, number), apiRequestInit());
   return handleResponse(res);
 }
 
 /** GET …/mrs/{n}/swarm/runs — Historique des délibérations. */
 export async function listSwarmRuns(owner: string, repo: string, number: number, limit = 10): Promise<SwarmRun[]> {
-  const res = await fetch(`${swarmPrefix(owner, repo, number)}/runs?limit=${limit}`, {
-    headers: authHeaders(),
-  });
+  const res = await fetch(
+    `${swarmPrefix(owner, repo, number)}/runs?limit=${limit}`,
+    apiRequestInit(),
+  );
   return handleResponse(res);
 }
 
@@ -138,9 +139,9 @@ export async function invokeSwarm(
   repo: string,
   number: number,
 ): Promise<{ status: string; mr_id: string; message: string }> {
-  const res = await fetch(swarmPrefix(owner, repo, number), {
-    method: "POST",
-    headers: authHeaders(),
-  });
+  const res = await fetch(
+    swarmPrefix(owner, repo, number),
+    apiRequestInit({ method: "POST" }),
+  );
   return handleResponse(res);
 }

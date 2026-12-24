@@ -5,7 +5,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { getBaseUrl, buildRepoPrefix } from "./api";
-import { authHeaders } from "./auth";
+import { apiRequestInit } from "./auth";
 
 export type GuardKind = "ci" | "swarm";
 export type GuardState = "passing" | "pending" | "failing" | "absent" | "unavailable";
@@ -56,10 +56,10 @@ export function isPendingReport(report: MergeGuardReport | null | undefined): bo
 
 /** GET …/mrs/{n}/merge-guard — État des protections du merge. */
 export async function getMergeGuard(owner: string, repo: string, number: number): Promise<MergeGuardReport> {
-  const res = await fetch(`${getBaseUrl()}${buildRepoPrefix(owner, repo)}/mrs/${number}/merge-guard`, {
-    headers: authHeaders(),
-    cache: "no-store",
-  });
+  const res = await fetch(
+    `${getBaseUrl()}${buildRepoPrefix(owner, repo)}/mrs/${number}/merge-guard`,
+    apiRequestInit({ cache: "no-store" }),
+  );
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err?.error?.message ?? err?.message ?? `Erreur ${res.status}`);

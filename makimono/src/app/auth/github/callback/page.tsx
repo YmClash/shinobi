@@ -12,7 +12,7 @@ import Link from "next/link";
 import { Suspense } from "react";
 import {
   exchangeGitHubCode,
-  setToken,
+  purgeLegacyJwt,
   setStoredUser,
 } from "@/lib/auth";
 
@@ -38,11 +38,11 @@ function GitHubCallbackInner() {
 
     exchangeGitHubCode(code, state)
       .then((result) => {
-        // Stocker le JWT et les infos utilisateur
-        setToken(result.token);
+        // Le serveur a posé le cookie HttpOnly `shinobi_jwt` ; on ne garde que le cache UX.
+        purgeLegacyJwt();
         setStoredUser(result.actor);
 
-        // Émettre l'événement auth pour synchroniser le sidebar
+        // Émettre l'événement auth pour synchroniser le provider et la sidebar
         window.dispatchEvent(new Event("auth-change"));
 
         setStatus("success");

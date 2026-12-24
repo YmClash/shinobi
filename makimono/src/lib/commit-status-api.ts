@@ -4,7 +4,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { getBaseUrl, buildRepoPrefix } from "./api";
-import { authHeaders } from "./auth";
+import { apiRequestInit } from "./auth";
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -56,11 +56,13 @@ export async function createCommitStatus(
   payload: CreateCommitStatusRequest,
 ): Promise<CommitStatus> {
   const url = statusesPrefix(owner, repo, commitId);
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { ...authHeaders(), "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
+  const res = await fetch(
+    url,
+    apiRequestInit({
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  );
   if (!res.ok) {
     const err = await res.text();
     throw new Error(`POST commit status failed (${res.status}): ${err}`);
@@ -77,9 +79,7 @@ export async function listCommitStatuses(
   commitId: string,
 ): Promise<CommitStatus[]> {
   const url = statusesPrefix(owner, repo, commitId);
-  const res = await fetch(url, {
-    headers: authHeaders(),
-  });
+  const res = await fetch(url, apiRequestInit());
   if (!res.ok) {
     const err = await res.text();
     throw new Error(`GET commit statuses failed (${res.status}): ${err}`);
@@ -97,9 +97,7 @@ export async function getCombinedStatus(
   commitId: string,
 ): Promise<CombinedStatus> {
   const url = `${statusesPrefix(owner, repo, commitId)}/combined`;
-  const res = await fetch(url, {
-    headers: authHeaders(),
-  });
+  const res = await fetch(url, apiRequestInit());
   if (!res.ok) {
     const err = await res.text();
     throw new Error(`GET combined status failed (${res.status}): ${err}`);

@@ -2,7 +2,7 @@
 // Client API typé pour les notifications in-app.
 
 import { getBaseUrl } from "./api";
-import { authHeaders } from "./auth";
+import { apiRequestInit } from "./auth";
 
 const base = () => `${getBaseUrl()}/api/v1`;
 
@@ -51,7 +51,7 @@ export async function fetchNotifications(
 ): Promise<NotificationsResponse> {
   const res = await fetch(
     `${base()}/notifications?limit=${limit}&offset=${offset}`,
-    { headers: authHeaders() }
+    apiRequestInit(),
   );
   if (!res.ok) throw new Error(`Notifications: ${res.status}`);
   return res.json();
@@ -59,28 +59,26 @@ export async function fetchNotifications(
 
 /** Fetch only the unread count (lightweight — used for badge polling). */
 export async function fetchUnreadCount(): Promise<UnreadCountResponse> {
-  const res = await fetch(`${base()}/notifications/unread-count`, {
-    headers: authHeaders(),
-  });
+  const res = await fetch(`${base()}/notifications/unread-count`, apiRequestInit());
   if (!res.ok) throw new Error(`Unread count: ${res.status}`);
   return res.json();
 }
 
 /** Mark a single notification as read. */
 export async function markNotificationRead(id: string): Promise<void> {
-  const res = await fetch(`${base()}/notifications/${id}/read`, {
-    method: "PATCH",
-    headers: authHeaders(),
-  });
+  const res = await fetch(
+    `${base()}/notifications/${id}/read`,
+    apiRequestInit({ method: "PATCH" }),
+  );
   if (!res.ok) throw new Error(`Mark read: ${res.status}`);
 }
 
 /** Mark all notifications as read. */
 export async function markAllNotificationsRead(): Promise<{ updated: number }> {
-  const res = await fetch(`${base()}/notifications/read-all`, {
-    method: "PATCH",
-    headers: authHeaders(),
-  });
+  const res = await fetch(
+    `${base()}/notifications/read-all`,
+    apiRequestInit({ method: "PATCH" }),
+  );
   if (!res.ok) throw new Error(`Mark all read: ${res.status}`);
   return res.json();
 }

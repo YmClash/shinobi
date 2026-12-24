@@ -277,37 +277,29 @@ export class ApiError extends Error {
   }
 }
 
-/** Clé partagée localStorage + cookie SSR (SameSite=Lax) pour le JWT. */
+/** Nom du cookie `HttpOnly` de session JWT (lu uniquement côté serveur Next.js via `cookies()`). */
 export const SHINOBI_JWT_KEY = "shinobi_jwt";
-
-/** Lit le JWT côté navigateur (retourne `null` en SSR). */
-export function readClientToken(): string | null {
-  if (typeof window === "undefined") return null;
-  try {
-    return localStorage.getItem(SHINOBI_JWT_KEY);
-  } catch {
-    return null;
-  }
-}
 
 // ── Fetch helper ─────────────────────────────────────────────
 
 async function apiFetch<T>(
   path: string,
   options?: RequestInit,
-  token?: string | null,
+  serverToken?: string | null,
 ): Promise<T> {
   // Préfixe l'URL avec le base URL si on est côté serveur
   const url = `${getBaseUrl()}${path}`;
-  const effectiveToken = token !== undefined ? token : readClientToken();
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     ...(options?.headers as Record<string, string> | undefined),
   };
-  if (effectiveToken && !headers["Authorization"] && !headers["authorization"]) {
-    headers["Authorization"] = `Bearer ${effectiveToken}`;
+  // Phase P6 : le navigateur s'authentifie exclusivement via le cookie HttpOnly same-origin.
+  // Seuls les appels SSR (Node.js) peuvent relayer le JWT lu depuis `cookies()`.
+  if (typeof window === "undefined" && serverToken && !headers["Authorization"] && !headers["authorization"]) {
+    headers["Authorization"] = `Bearer ${serverToken}`;
   }
   const res = await fetch(url, {
+    credentials: "same-origin",
     ...options,
     headers,
   });
@@ -497,20 +489,19 @@ export interface TrashResponse {
   retention_seconds: number;
 }
 
-/** Met un dépôt en corbeille (soft delete). Requiert un JWT valide. */
+/** Met un dépôt en corbeille (soft delete). Authentifié par cookie HttpOnly. */
 export async function archiveRepository(
   owner: string,
   repo: string,
   confirmationWord: string,
   expectedWord: string,
-  token: string,
 ): Promise<void> {
   const url = `${getBaseUrl()}/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/archive`;
   const res = await fetch(url, {
     method: "POST",
+    credentials: "same-origin",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify({
       confirmation_word: confirmationWord,
@@ -523,18 +514,17 @@ export async function archiveRepository(
   }
 }
 
-/** Restaure un dépôt depuis la corbeille. Requiert un JWT valide. */
+/** Restaure un dépôt depuis la corbeille. Authentifié par cookie HttpOnly. */
 export async function restoreRepository(
   owner: string,
   repo: string,
-  token: string,
 ): Promise<Repository> {
   const url = `${getBaseUrl()}/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/restore`;
   const res = await fetch(url, {
     method: "POST",
+    credentials: "same-origin",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
     },
   });
   if (!res.ok) {
@@ -544,16 +534,13 @@ export async function restoreRepository(
   return res.json() as Promise<Repository>;
 }
 
-/** Liste les dépôts en corbeille d'un utilisateur. Requiert un JWT valide. */
+/** Liste les dépôts en corbeille d'un utilisateur. Authentifié par cookie HttpOnly. */
 export async function listTrashRepositories(
   handle: string,
-  token: string,
 ): Promise<TrashResponse> {
   const url = `${getBaseUrl()}/api/v1/actors/${encodeURIComponent(handle)}/trash`;
   const res = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
+    credentials: "same-origin",
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "Unknown error");
@@ -591,16 +578,13 @@ export interface SenseiModelsResponse {
 
 /** Récupère les modèles du fournisseur Sensei effectif (pour le dépôt si fourni). 🔒 Auth requise. */
 export async function getSenseiModels(
-  token?: string | null,
   repoCtx?: { owner: string; repo: string },
 ): Promise<SenseiModelsResponse> {
-  const headers: Record<string, string> = {};
-  if (token) headers["Authorization"] = `Bearer ${token}`;
   const qs = repoCtx
     ? `?owner=${encodeURIComponent(repoCtx.owner)}&repo=${encodeURIComponent(repoCtx.repo)}`
     : "";
   const res = await fetch(`${getBaseUrl()}/api/v1/sensei/models${qs}`, {
-    headers,
+    credentials: "same-origin",
     cache: "no-store",
   });
   if (!res.ok) throw new Error(`Models fetch failed: ${res.status}`);
@@ -610,14 +594,12 @@ export async function getSenseiModels(
 /** Pré-charge un modèle dans la RAM d'Ollama (élimine le cold-start ~30s). 🔒 Auth requise. */
 export async function warmupSenseiModel(
   model: string,
-  token?: string | null,
   repoCtx?: { owner: string; repo: string },
 ): Promise<void> {
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (token) headers["Authorization"] = `Bearer ${token}`;
   const res = await fetch(`${getBaseUrl()}/api/v1/sensei/warmup`, {
     method: "POST",
-    headers,
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(
       repoCtx ? { model, owner: repoCtx.owner, repo: repoCtx.repo } : { model },
     ),
@@ -710,8 +692,8 @@ class SenseiStreamFatalError extends Error {
 /**
  * Ouvre un stream SSE vers l'agent Sensei (先生).
  *
- * Phase 42-pre : utilise `@microsoft/fetch-event-source` (POST + body JSON +
- * `Authorization: Bearer`, parsing SSE conforme à la spec, tolérant à la
+ * Phase 42-pre / P6 : utilise `@microsoft/fetch-event-source` (POST + body JSON +
+ * cookie `HttpOnly` same-origin, parsing SSE conforme à la spec, tolérant à la
  * fragmentation réseau). Retourne un AbortController pour l'annulation (bouton Stop).
  *
  * ⚠️ **Aucune reconnexion automatique** : rejouer le POST relancerait une
@@ -737,15 +719,13 @@ class SenseiStreamFatalError extends Error {
 export function senseiChatStream(
   body: SenseiChatRequest,
   callbacks: SenseiStreamCallbacks,
-  token?: string | null,
 ): AbortController {
   const controller = new AbortController();
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (token) headers["Authorization"] = `Bearer ${token}`;
 
   fetchEventSource(`${getBaseUrl()}/api/v1/sensei/chat`, {
     method: "POST",
-    headers,
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
     signal: controller.signal,
     openWhenHidden: true,
@@ -887,13 +867,9 @@ export interface ActorProfile {
 /** Récupère le profil public d'un acteur par handle. */
 export async function getActorProfile(
   handle: string,
-  token?: string | null,
 ): Promise<ActorProfile> {
-  const headers: Record<string, string> = {};
-  if (token) headers["Authorization"] = `Bearer ${token}`;
   return apiFetch<ActorProfile>(
     `/api/v1/actors/${encodeURIComponent(handle)}/profile`,
-    { headers },
   );
 }
 
@@ -903,13 +879,11 @@ export async function getActorProfile(
 export async function forkRepository(
   owner: string,
   repo: string,
-  token: string,
 ): Promise<Repository> {
   return apiFetch<Repository>(
     `/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/fork`,
     {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
     },
   );
 }

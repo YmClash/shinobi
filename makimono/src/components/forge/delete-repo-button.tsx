@@ -1,8 +1,8 @@
 "use client";
 
-import React, { useState, useSyncExternalStore } from "react";
+import React, { useState } from "react";
 import DeleteRepoModal from "./delete-repo-modal";
-import { getToken } from "@/lib/auth";
+import { useAuth } from "@/hooks/use-auth";
 
 interface DeleteRepoButtonProps {
   owner: string;
@@ -10,25 +10,6 @@ interface DeleteRepoButtonProps {
   displayName: string;
   ownerId: string;
 }
-
-/** Le JWT stocké (localStorage) appartient-il à l'owner ? */
-function tokenBelongsTo(ownerId: string): boolean {
-  try {
-    const token = getToken();
-    if (!token) return false;
-
-    const parts = token.split(".");
-    if (parts.length !== 3) return false;
-    const payload = JSON.parse(atob(parts[1]));
-    const actorId = payload.sub || payload.actor_id;
-    return actorId === ownerId;
-  } catch {
-    // Invalid token — ignore
-    return false;
-  }
-}
-
-const noopSubscribe = () => () => {};
 
 /**
  * Bouton "Supprimer" visible uniquement si l'utilisateur connecté
@@ -41,12 +22,9 @@ export default function DeleteRepoButton({
   ownerId,
 }: DeleteRepoButtonProps) {
   const [showModal, setShowModal] = useState(false);
+  const { user } = useAuth();
 
-  // Check if the logged-in user is the owner — Phase D3 : lecture client
-  // (false au rendu serveur et à l'hydratation), sans setState en effet.
-  const isOwner = useSyncExternalStore(noopSubscribe, () => tokenBelongsTo(ownerId), () => false);
-
-  if (!isOwner) return null;
+  if (!user || user.id !== ownerId) return null;
 
   return (
     <>

@@ -2,7 +2,7 @@
 
 import React, { useState, useCallback } from "react";
 import { archiveRepository } from "@/lib/api";
-import { getToken } from "@/lib/auth";
+import { useAuth } from "@/hooks/use-auth";
 import { useRouter } from "next/navigation";
 
 // ── Word lists for generating confirmation phrases ──────────────
@@ -41,6 +41,7 @@ export default function DeleteRepoModal({
   displayName,
 }: DeleteRepoModalProps) {
   const router = useRouter();
+  const { user } = useAuth();
   const [challengeWord] = useState(generateChallengeWord);
   const [inputValue, setInputValue] = useState("");
   const [loading, setLoading] = useState(false);
@@ -57,14 +58,13 @@ export default function DeleteRepoModal({
     setError(null);
 
     try {
-      const token = getToken();
-      if (!token) {
+      if (!user) {
         setError("Vous devez être connecté pour supprimer un dépôt.");
         setLoading(false);
         return;
       }
 
-      await archiveRepository(owner, repo, challengeWord, challengeWord, token);
+      await archiveRepository(owner, repo, challengeWord, challengeWord);
       onClose();
       router.push("/forge");
       router.refresh();
@@ -74,7 +74,7 @@ export default function DeleteRepoModal({
     } finally {
       setLoading(false);
     }
-  }, [isMatch, owner, repo, challengeWord, onClose, router]);
+  }, [isMatch, user, owner, repo, challengeWord, onClose, router]);
 
   if (!isOpen) return null;
 

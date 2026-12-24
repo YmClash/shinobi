@@ -2,7 +2,6 @@
 
 import React, { useState, useEffect, useCallback } from "react";
 import { listTrashRepositories, restoreRepository, type TrashRepository } from "@/lib/api";
-import { getToken } from "@/lib/auth";
 import { useAuth } from "@/hooks/use-auth";
 
 /**
@@ -21,12 +20,10 @@ export function TrashSection({ onRestored }: { onRestored?: () => void }) {
 
   // Chargement + rafraîchissement 60 s — setState uniquement dans les callbacks asynchrones.
   useEffect(() => {
-    if (!handle || !getToken()) return;
+    if (!handle) return;
     let cancelled = false;
     const load = () => {
-      const token = getToken();
-      if (!token) return;
-      listTrashRepositories(handle, token)
+      listTrashRepositories(handle)
         .then((res) => {
           if (!cancelled) setTrash(res.trash);
         })
@@ -47,12 +44,11 @@ export function TrashSection({ onRestored }: { onRestored?: () => void }) {
 
   const handleRestore = useCallback(
     async (repo: TrashRepository) => {
-      const token = getToken();
-      if (!handle || !token) return;
+      if (!handle) return;
 
       setRestoring(repo.id);
       try {
-        await restoreRepository(handle, repo.name, token);
+        await restoreRepository(handle, repo.name);
         setTrash((prev) => prev.filter((r) => r.id !== repo.id));
         onRestored?.();
       } catch (e: unknown) {

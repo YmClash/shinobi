@@ -4,7 +4,7 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { GitFork } from "lucide-react";
 import { forkRepository, ApiError } from "@/lib/api";
-import { getToken, getStoredUser } from "@/lib/auth";
+import { useAuth } from "@/hooks/use-auth";
 
 // ═══════════════════════════════════════════════════════════════
 // ForkButton — Phase 37B — Fork Local (Le Dédoublement)
@@ -31,23 +31,22 @@ export function ForkButton({
   forkCount = 0,
 }: ForkButtonProps) {
   const router = useRouter();
+  const { user } = useAuth();
   const [status, setStatus] = useState<"idle" | "loading" | "error">("idle");
   const [errorMsg, setErrorMsg] = useState<string>("");
 
-  const token = getToken();
-  const storedUser = getStoredUser();
-  const currentUserHandle = storedUser?.handle ?? null;
+  const currentUserHandle = user?.handle ?? null;
 
   // Ne pas afficher si anonyme ou si c'est le propriétaire
-  if (!currentUserHandle || !token) return null;
-  if (storedUser?.id === repoOwnerId) return null;
+  if (!user || !currentUserHandle) return null;
+  if (user.id === repoOwnerId) return null;
 
   const handleFork = async () => {
     setStatus("loading");
     setErrorMsg("");
 
     try {
-      const forked = await forkRepository(owner, repo, token);
+      const forked = await forkRepository(owner, repo);
       // Redirect vers le repo forké
       router.push(`/${currentUserHandle}/${forked.name}`);
     } catch (err) {
