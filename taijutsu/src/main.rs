@@ -905,11 +905,13 @@ async fn main() -> anyhow::Result<()> {
         application::use_cases::update_issue::UpdateIssueUseCase::new(
             issue_repo.clone(),
             repo_repo.clone(),
+            actor_repo.clone(),
         ),
     );
     let close_issue = Arc::new(application::use_cases::close_issue::CloseIssueUseCase::new(
         issue_repo.clone(),
         repo_repo.clone(),
+        actor_repo.clone(),
         event_publisher.clone(), // Phase 34-V2
     ));
     // comment_issue construit après le bloc fédération (Phase 37F — besoin de remote_fetcher)
@@ -917,6 +919,7 @@ async fn main() -> anyhow::Result<()> {
         application::use_cases::manage_labels::ManageLabelsUseCase::new(
             issue_repo.clone(),
             repo_repo.clone(),
+            actor_repo.clone(),
         ),
     );
     info!("🎯 Issues/Tickets initialisé (Phase 33)");

@@ -42,10 +42,12 @@ pub struct HealthResponse {
     pub version: String,
 }
 
-/// Corps de la requête POST /api/v1/operations.
+/// Corps de la requête POST /api/v1/repos/{owner}/{repo}/operations.
+///
+/// Phase S8-Ch1 : `author_id` est toujours dérivé de `AuthUser` côté serveur
+/// (tout champ `author_id` legacy envoyé par un ancien client est ignoré).
 #[derive(Debug, Deserialize)]
 pub struct CreateOperationBody {
-    pub author_id: Uuid,
     /// Identifiant du dépôt cible (Phase 10B — multi-tenant).
     /// Défaut: DEFAULT_REPO_ID pour la rétro-compatibilité MVP.
     #[serde(default)]
@@ -1199,21 +1201,63 @@ pub(crate) async fn resolve_repo_with_access_check(
     }
 }
 
+/// Phase S8-Ch1 — Vérifie que l'acteur authentifié détient un rôle écriture
+/// effectif sur le dépôt (`owner | maintainer | contributor`, y compris
+/// Service Account IA hérité plafonné ; bloque `viewer` et non-collaborateurs).
+pub(crate) async fn require_repo_write_access(
+    state: &SharedState,
+    auth: &AuthUser,
+    repository: &domain::entities::repository::Repository,
+    action: &str,
+) -> Result<(), AppError> {
+    let role = application::use_cases::manage_commit_statuses::resolve_effective_repo_role(
+        state.actor_repo.as_ref(),
+        state.repo_repo.as_ref(),
+        &auth.0.actor_id(),
+        repository,
+    )
+    .await?;
+    application::use_cases::manage_commit_statuses::check_repo_write_role(
+        role.as_deref(),
+        action,
+    )?;
+    Ok(())
+}
+
+/// Phase S8-Ch1 — Garde anti-IDOR cross-repo sur un checkpoint ANBU :
+/// retourne `NotFound` si le checkpoint est absent ou appartient à un autre dépôt.
+pub(crate) fn filter_checkpoint_for_repo(
+    checkpoint: Option<domain::entities::anbu_checkpoint::AnbuCheckpoint>,
+    repo_id: &Uuid,
+    checkpoint_id: &Uuid,
+) -> Result<domain::entities::anbu_checkpoint::AnbuCheckpoint, DomainError> {
+    match checkpoint {
+        Some(cp) if cp.repository_id == *repo_id => Ok(cp),
+        _ => Err(DomainError::NotFound {
+            entity_type: "Checkpoint",
+            id: *checkpoint_id,
+        }),
+    }
+}
+
 /// Créer une opération — `POST /api/v1/repos/:owner/:repo/operations`
 async fn federated_create_operation(
     State(state): State<SharedState>,
     Path(path): Path<RepoPath>,
-    auth: MaybeAuth,
+    auth: AuthUser,
     Json(body): Json<CreateOperationBody>,
 ) -> Result<(axum::http::StatusCode, Json<OperationJson>), AppError> {
+    let author_id = auth.0.actor_id();
     info!(
         owner = %path.owner,
         repo = %path.repo,
-        author_id = %body.author_id,
+        author_id = %author_id,
         "REST Fédéré: CreateOperation"
     );
 
-    let repository = resolve_repo_with_access_check(&state, &path.owner, &path.repo, &auth).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repository = resolve_repo_with_access_check(&state, &path.owner, &path.repo, &maybe_auth).await?;
+    require_repo_write_access(&state, &auth, &repository, "créer une opération").await?;
 
     let files: Vec<(String, Vec<u8>)> = body
         .files
@@ -1228,7 +1272,7 @@ async fn federated_create_operation(
         .collect();
 
     let cmd = CreateOperationCommand {
-        author_id: body.author_id,
+        author_id,
         repository_id: repository.id,
         description: body.description,
         parent_ids: body.parent_ids,
@@ -3378,8 +3422,12 @@ async fn create_checkpoint_handler(
 ) -> Result<(axum::http::StatusCode, Json<serde_json::Value>), AppError> {
     let actor_id = auth.0.actor_id();
 
-    // Résoudre le repo en premier (fail fast)
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    // Fail-fast AVANT le tout premier `multipart.next_field().await` (Garde-fou #3, 250 Mo) :
+    // 1. Visibilité dépôt privé (404 si non autorisé)
+    // 2. Droit d'écriture effectif (403 si non-collaborateur ou viewer)
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
+    require_repo_write_access(&state, &auth, &repo_entity, "créer un checkpoint ANBU").await?;
 
     // 1. Parser le multipart : métadonnées d'abord, puis artifacts
     let mut metadata: Option<CheckpointMetadata> = None;
@@ -3515,18 +3563,14 @@ async fn get_checkpoint_handler(
         "REST: ANBU GetCheckpoint reçu"
     );
 
-    // Vérifier l'accès au repo
-    let _repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &auth).await?;
+    // Vérifier l'accès au repo puis l'appartenance du checkpoint à ce dépôt (anti-IDOR)
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &auth).await?;
 
-    let checkpoint = state
-        .list_checkpoints
-        .find(&checkpoint_id)
-        .await?
-        .ok_or_else(|| {
-            AppError::from(DomainError::BusinessRule(format!(
-                "Checkpoint {checkpoint_id} not found"
-            )))
-        })?;
+    let checkpoint = filter_checkpoint_for_repo(
+        state.list_checkpoints.find(&checkpoint_id).await?,
+        &repo_entity.id,
+        &checkpoint_id,
+    )?;
 
     Ok(Json(serde_json::json!({
         "id": checkpoint.id,
@@ -3560,9 +3604,9 @@ async fn list_issues_handler(
     State(state): State<SharedState>,
     Path((owner, repo)): Path<(String, String)>,
     Query(query): Query<ListIssuesQuery>,
-    _auth: MaybeAuth,
+    auth: MaybeAuth,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &auth).await?;
     let status = query.status.as_deref().and_then(domain::IssueStatus::from_sql_str);
     let (issues, total) = state.list_issues.execute(&repo_entity.id, status, query.limit, query.offset).await?;
     let items: Vec<serde_json::Value> = issues.into_iter().map(|i| {
@@ -3591,7 +3635,8 @@ async fn create_issue_handler(
     Path((owner, repo)): Path<(String, String)>,
     Json(body): Json<CreateIssueBody>,
 ) -> Result<(axum::http::StatusCode, Json<serde_json::Value>), AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
     let cmd = application::use_cases::create_issue::CreateIssueCommand {
         author_id: auth.0.actor_id(),
         repository_id: repo_entity.id,
@@ -3610,9 +3655,9 @@ async fn create_issue_handler(
 async fn get_issue_handler(
     State(state): State<SharedState>,
     Path((owner, repo, number)): Path<(String, String, i32)>,
-    _auth: MaybeAuth,
+    auth: MaybeAuth,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &auth).await?;
     let detail = state.get_issue.execute(&repo_entity.id, number).await?;
     let i = &detail.issue;
 
@@ -3703,7 +3748,8 @@ async fn close_issue_handler(
     auth: AuthUser, State(state): State<SharedState>,
     Path((owner, repo, number)): Path<(String, String, i32)>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
     state.close_issue.close(&auth.0.actor_id(), &repo_entity.id, number).await?;
     Ok(Json(serde_json::json!({ "status": "closed" })))
 }
@@ -3713,7 +3759,8 @@ async fn reopen_issue_handler(
     auth: AuthUser, State(state): State<SharedState>,
     Path((owner, repo, number)): Path<(String, String, i32)>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
     state.close_issue.reopen(&auth.0.actor_id(), &repo_entity.id, number).await?;
     Ok(Json(serde_json::json!({ "status": "open" })))
 }
@@ -3727,7 +3774,8 @@ async fn comment_issue_handler(
     Path((owner, repo, number)): Path<(String, String, i32)>,
     Json(body): Json<CommentIssueBody>,
 ) -> Result<(axum::http::StatusCode, Json<serde_json::Value>), AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
     let cmd = application::use_cases::comment_issue::CommentIssueCommand {
         author_id: auth.0.actor_id(),
         repository_id: repo_entity.id,
@@ -3753,7 +3801,8 @@ async fn update_issue_handler(
     Path((owner, repo, number)): Path<(String, String, i32)>,
     Json(body): Json<UpdateIssueBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
     let cmd = application::use_cases::update_issue::UpdateIssueCommand {
         actor_id: auth.0.actor_id(),
         repository_id: repo_entity.id,
@@ -3769,9 +3818,9 @@ async fn update_issue_handler(
 async fn list_labels_handler(
     State(state): State<SharedState>,
     Path((owner, repo)): Path<(String, String)>,
-    _auth: MaybeAuth,
+    auth: MaybeAuth,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &auth).await?;
     let labels = state.manage_labels.list_labels(&repo_entity.id).await?;
     let items: Vec<serde_json::Value> = labels.into_iter().map(|l| {
         serde_json::json!({ "id": l.id, "name": l.name, "color": l.color, "description": l.description })
@@ -3788,7 +3837,8 @@ async fn create_label_handler(
     Path((owner, repo)): Path<(String, String)>,
     Json(body): Json<CreateLabelBody>,
 ) -> Result<(axum::http::StatusCode, Json<serde_json::Value>), AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
     let label = state.manage_labels.create_label(&auth.0.actor_id(), &repo_entity.id, body.name, body.color, body.description).await?;
     Ok((axum::http::StatusCode::CREATED, Json(serde_json::json!({
         "id": label.id, "name": label.name, "color": label.color,
@@ -3800,7 +3850,8 @@ async fn delete_label_handler(
     auth: AuthUser, State(state): State<SharedState>,
     Path((owner, repo, label_id)): Path<(String, String, Uuid)>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
     state.manage_labels.delete_label(&auth.0.actor_id(), &repo_entity.id, &label_id).await?;
     Ok(Json(serde_json::json!({ "status": "deleted" })))
 }
@@ -3814,7 +3865,8 @@ async fn add_issue_label_handler(
     Path((owner, repo, number)): Path<(String, String, i32)>,
     Json(body): Json<AddLabelBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
     state.manage_labels.add_label(&auth.0.actor_id(), &repo_entity.id, number, &body.label_id).await?;
     Ok(Json(serde_json::json!({ "status": "label_added" })))
 }
@@ -3824,7 +3876,8 @@ async fn remove_issue_label_handler(
     auth: AuthUser, State(state): State<SharedState>,
     Path((owner, repo, number, label_id)): Path<(String, String, i32, Uuid)>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
     state.manage_labels.remove_label(&auth.0.actor_id(), &repo_entity.id, number, &label_id).await?;
     Ok(Json(serde_json::json!({ "status": "label_removed" })))
 }
@@ -4305,5 +4358,62 @@ mod tests {
             raw_cache_control(true, "0123456789abcdef0123456789abcdef01234567"),
             "public, max-age=31536000, immutable"
         );
+    }
+
+    // ── Tests Session 8 Ch1 — CreateOperationBody & anti-IDOR Checkpoints ──
+
+    #[test]
+    fn create_operation_body_does_not_require_or_expose_author_id() {
+        // 1. Payload propre sans `author_id` (nouveau contrat)
+        let clean: CreateOperationBody = serde_json::from_str(
+            r#"{"description":"feat: init","parent_ids":[],"files":[]}"#,
+        )
+        .expect("clean payload without author_id must deserialize");
+        assert_eq!(clean.description, "feat: init");
+
+        // 2. Payload legacy contenant un `author_id` arbitraire : accepté sans erreur, ignoré côté serveur
+        let legacy: CreateOperationBody = serde_json::from_str(
+            r#"{"author_id":"a1a2a3a4-b1b2-c1c2-d1d2-e1e2e3e4e5e6","description":"legacy","files":[]}"#,
+        )
+        .expect("legacy payload with author_id must still deserialize");
+        assert_eq!(legacy.description, "legacy");
+    }
+
+    #[test]
+    fn filter_checkpoint_for_repo_blocks_cross_repo_idor_with_not_found() {
+        let repo_a = Uuid::new_v4();
+        let repo_b = Uuid::new_v4();
+        let cp_id = Uuid::new_v4();
+        let cp = domain::entities::anbu_checkpoint::AnbuCheckpoint {
+            id: cp_id,
+            repository_id: repo_b,
+            actor_id: Uuid::new_v4(),
+            agent: "antigravity".into(),
+            session_id: "s1".into(),
+            message: None,
+            commit_id: None,
+            ipfs_cid: "bafy...".into(),
+            artifact_count: 1,
+            total_size: 42,
+            created_at: Utc::now(),
+        };
+
+        // Même dépôt → Ok
+        assert_eq!(
+            filter_checkpoint_for_repo(Some(cp.clone()), &repo_b, &cp_id)
+                .unwrap()
+                .id,
+            cp_id
+        );
+        // Autre dépôt → 404 NotFound (anti-IDOR)
+        assert!(matches!(
+            filter_checkpoint_for_repo(Some(cp), &repo_a, &cp_id),
+            Err(DomainError::NotFound { entity_type: "Checkpoint", id }) if id == cp_id
+        ));
+        // Absent → 404 NotFound (au lieu de 422 BusinessRule)
+        assert!(matches!(
+            filter_checkpoint_for_repo(None, &repo_a, &cp_id),
+            Err(DomainError::NotFound { entity_type: "Checkpoint", id }) if id == cp_id
+        ));
     }
 }

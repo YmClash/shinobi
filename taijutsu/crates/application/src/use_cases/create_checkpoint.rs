@@ -66,6 +66,16 @@ impl CreateCheckpointUseCase {
     /// 2. Insère les métadonnées en PostgreSQL
     /// 3. Retourne le checkpoint créé
     pub async fn execute(&self, cmd: CreateCheckpointCommand) -> Result<AnbuCheckpoint, DomainError> {
+        // 0. Garde anti-IDOR cross-repo AVANT tout upload IPFS ou écriture DB :
+        //    empêcher l'écrasement d'un checkpoint appartenant à un autre dépôt par collision d'UUID.
+        if let Some(existing) = self.anbu_repo.find_checkpoint(&cmd.id).await? {
+            if existing.repository_id != cmd.repository_id {
+                return Err(DomainError::Forbidden(
+                    "Ce checkpoint appartient à un autre dépôt".to_string(),
+                ));
+            }
+        }
+
         let artifact_count = cmd.artifacts.len() as i32;
         let total_size: i64 = cmd.artifacts.iter().map(|(_, data)| data.len() as i64).sum();
 
@@ -156,5 +166,100 @@ impl CreateCheckpointUseCase {
         );
 
         Ok(checkpoint)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MemAnbuRepo(Mutex<Vec<AnbuCheckpoint>>);
+
+    #[async_trait]
+    impl AnbuRepository for MemAnbuRepo {
+        async fn save_checkpoint(&self, cp: &AnbuCheckpoint) -> Result<(), DomainError> {
+            let mut guard = self.0.lock().unwrap();
+            if let Some(existing) = guard.iter_mut().find(|c| c.id == cp.id) {
+                if existing.repository_id != cp.repository_id {
+                    return Err(DomainError::Forbidden(
+                        "Ce checkpoint appartient à un autre dépôt".to_string(),
+                    ));
+                }
+                existing.ipfs_cid = cp.ipfs_cid.clone();
+                existing.artifact_count = cp.artifact_count;
+                existing.total_size = cp.total_size;
+            } else {
+                guard.push(cp.clone());
+            }
+            Ok(())
+        }
+        async fn list_checkpoints(&self, repo_id: &Uuid, _: usize) -> Result<Vec<AnbuCheckpoint>, DomainError> {
+            Ok(self.0.lock().unwrap().iter().filter(|c| c.repository_id == *repo_id).cloned().collect())
+        }
+        async fn find_checkpoint(&self, id: &Uuid) -> Result<Option<AnbuCheckpoint>, DomainError> {
+            Ok(self.0.lock().unwrap().iter().find(|c| c.id == *id).cloned())
+        }
+    }
+
+    #[tokio::test]
+    async fn create_checkpoint_blocks_cross_repo_id_overwrite_but_allows_same_repo_retry() {
+        let anbu_repo = Arc::new(MemAnbuRepo::default());
+        let uc = CreateCheckpointUseCase::new(anbu_repo.clone(), None, None);
+
+        let cp_id = Uuid::new_v4();
+        let repo_a = Uuid::new_v4();
+        let repo_b = Uuid::new_v4();
+        let actor = Uuid::new_v4();
+
+        uc.execute(CreateCheckpointCommand {
+            id: cp_id,
+            repository_id: repo_a,
+            actor_id: actor,
+            agent: "antigravity".into(),
+            session_id: "s1".into(),
+            message: Some("initial".into()),
+            commit_id: None,
+            artifacts: vec![("log.txt".into(), b"hello".to_vec())],
+        })
+        .await
+        .expect("initial checkpoint creation");
+
+        // Tentative d'écrasement depuis repo_b avec le même UUID → 403 Forbidden
+        let err = uc
+            .execute(CreateCheckpointCommand {
+                id: cp_id,
+                repository_id: repo_b,
+                actor_id: actor,
+                agent: "antigravity".into(),
+                session_id: "s2".into(),
+                message: Some("hijack".into()),
+                commit_id: None,
+                artifacts: vec![("evil.txt".into(), b"pwn".to_vec())],
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Forbidden(_)));
+
+        // Re-upload idempotent sur le MÊME dépôt repo_a → autorisé
+        let updated = uc
+            .execute(CreateCheckpointCommand {
+                id: cp_id,
+                repository_id: repo_a,
+                actor_id: actor,
+                agent: "antigravity".into(),
+                session_id: "s1".into(),
+                message: Some("retry".into()),
+                commit_id: None,
+                artifacts: vec![
+                    ("log.txt".into(), b"hello".to_vec()),
+                    ("diff.txt".into(), b"world".to_vec()),
+                ],
+            })
+            .await
+            .expect("same-repo retry allowed");
+        assert_eq!(updated.artifact_count, 2);
     }
 }

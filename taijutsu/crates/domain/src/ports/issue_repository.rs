@@ -111,14 +111,22 @@ pub trait IssueRepository: Send + Sync {
     /// Liste les labels d'un repo.
     async fn list_labels(&self, repo_id: &Uuid) -> Result<Vec<IssueLabel>, DomainError>;
 
-    /// Supprime un label.
-    async fn delete_label(&self, label_id: &Uuid) -> Result<bool, DomainError>;
+    /// Supprime un label appartenant au dépôt donné (anti-IDOR cross-repo).
+    async fn delete_label(&self, repo_id: &Uuid, label_id: &Uuid) -> Result<bool, DomainError>;
+
+    /// Vérifie qu'un label appartient bien au dépôt donné (anti-IDOR cross-repo).
+    async fn label_belongs_to_repo(&self, repo_id: &Uuid, label_id: &Uuid) -> Result<bool, DomainError>;
 
     /// Assigne un label à une issue.
     async fn add_label_to_issue(&self, issue_id: &Uuid, label_id: &Uuid) -> Result<(), DomainError>;
 
-    /// Retire un label d'une issue.
-    async fn remove_label_from_issue(&self, issue_id: &Uuid, label_id: &Uuid) -> Result<(), DomainError>;
+    /// Retire un label (scopé au dépôt) d'une issue.
+    async fn remove_label_from_issue(
+        &self,
+        repo_id: &Uuid,
+        issue_id: &Uuid,
+        label_id: &Uuid,
+    ) -> Result<(), DomainError>;
 
     /// Récupère les labels d'une issue.
     async fn get_issue_labels(&self, issue_id: &Uuid) -> Result<Vec<IssueLabel>, DomainError>;

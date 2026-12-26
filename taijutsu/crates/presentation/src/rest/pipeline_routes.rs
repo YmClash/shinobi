@@ -18,8 +18,25 @@ use domain::entities::kage_bunshin::{HealAttempt, PatchHunk};
 use domain::errors::DomainError;
 
 use crate::errors::AppError;
-use crate::rest::auth_middleware::AuthUser;
+use crate::rest::auth_middleware::{AuthUser, MaybeAuth};
+use crate::rest::routes::{require_repo_write_access, resolve_repo_with_access_check};
 use crate::state::SharedState;
+
+/// Phase S8-Ch1 — Garde anti-IDOR cross-repo sur les pipelines :
+/// renvoie `404 NotFound` si le pipeline n'existe pas ou appartient à un autre dépôt.
+fn ensure_pipeline_belongs_to_repo(
+    pipeline: Option<Pipeline>,
+    repo_id: &Uuid,
+    pipeline_id: &Uuid,
+) -> Result<Pipeline, DomainError> {
+    match pipeline {
+        Some(p) if p.repository_id == *repo_id => Ok(p),
+        _ => Err(DomainError::NotFound {
+            entity_type: "Pipeline",
+            id: *pipeline_id,
+        }),
+    }
+}
 
 // -- Response Types -------------------------------------------------------
 
@@ -124,11 +141,12 @@ pub struct PipelineListResponse {
 
 /// GET /api/v1/repos/:owner/:repo/pipelines
 pub(crate) async fn list_pipelines_handler(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<SharedState>,
     Path((owner, repo)): Path<(String, String)>,
 ) -> Result<Json<PipelineListResponse>, AppError> {
-    let repository = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repository = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
 
     let pipelines = state
         .pipeline_repo
@@ -145,22 +163,18 @@ pub(crate) async fn list_pipelines_handler(
 
 /// GET /api/v1/repos/:owner/:repo/pipelines/:pipeline_id
 pub(crate) async fn get_pipeline_handler(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<SharedState>,
     Path((owner, repo, pipeline_id)): Path<(String, String, Uuid)>,
 ) -> Result<Json<PipelineDetailResponse>, AppError> {
-    let repository = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repository = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
 
-    let pipeline = state
-        .pipeline_repo
-        .find_by_id(&pipeline_id)
-        .await?
-        .ok_or(DomainError::NotFound { entity_type: "Pipeline", id: pipeline_id })?;
-
-    // Verifier que le pipeline appartient bien a ce depot
-    if pipeline.repository_id != repository.id {
-        return Err(DomainError::NotFound { entity_type: "Pipeline", id: pipeline_id }.into());
-    }
+    let pipeline = ensure_pipeline_belongs_to_repo(
+        state.pipeline_repo.find_by_id(&pipeline_id).await?,
+        &repository.id,
+        &pipeline_id,
+    )?;
 
     let stages = state.pipeline_repo.list_stages(&pipeline_id).await?;
 
@@ -173,10 +187,20 @@ pub(crate) async fn get_pipeline_handler(
 /// GET /api/v1/repos/:owner/:repo/pipelines/:pipeline_id/stages
 /// Endpoint leger pour le polling live du frontend.
 pub(crate) async fn list_pipeline_stages_handler(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<SharedState>,
-    Path((_owner, _repo, pipeline_id)): Path<(String, String, Uuid)>,
+    Path((owner, repo, pipeline_id)): Path<(String, String, Uuid)>,
 ) -> Result<Json<Vec<PipelineStageResponse>>, AppError> {
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repository = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
+
+    // Anti-IDOR cross-repo : vérifier que le pipeline appartient bien au dépôt
+    let _pipeline = ensure_pipeline_belongs_to_repo(
+        state.pipeline_repo.find_by_id(&pipeline_id).await?,
+        &repository.id,
+        &pipeline_id,
+    )?;
+
     let stages = state.pipeline_repo.list_stages(&pipeline_id).await?;
     Ok(Json(stages.iter().map(PipelineStageResponse::from_stage).collect()))
 }
@@ -191,7 +215,13 @@ pub(crate) async fn trigger_pipeline_handler(
     Path((owner, repo)): Path<(String, String)>,
     Json(body): Json<TriggerPipelineBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    // Docker non disponible -> 502 Bad Gateway (service externe manquant)
+    // 1. Visibilité dépôt privé (404 si non autorisé) + rôle écriture effectif (403 sinon)
+    //    vérifiés EN PREMIER pour ne pas fuiter l'état du dépôt ou de Docker.
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repository = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
+    require_repo_write_access(&state, &auth, &repository, "déclencher un pipeline").await?;
+
+    // 2. Docker non disponible -> 502 Bad Gateway (service externe manquant)
     if state.run_pipeline.is_none() {
         return Err(DomainError::External(
             "Jutsu Runner non disponible (Docker absent ou JUTSU_ENABLED=false)".to_string(),
@@ -203,22 +233,6 @@ pub(crate) async fn trigger_pipeline_handler(
             "commit_id ne peut pas etre vide".to_string(),
         ).into());
     }
-
-    let repository = state.resolve_repo.execute(&owner, &repo).await?;
-
-    // Phase D1 / D9 — même garde de rôle que l'écriture de statuts (héritage
-    // plafonné `contributor` pour les Service Accounts, 403 sinon).
-    let role = application::use_cases::manage_commit_statuses::resolve_effective_repo_role(
-        state.actor_repo.as_ref(),
-        state.repo_repo.as_ref(),
-        &auth.0.actor_id(),
-        &repository,
-    )
-    .await?;
-    application::use_cases::manage_commit_statuses::check_repo_write_role(
-        role.as_deref(),
-        "déclencher un pipeline",
-    )?;
 
     tracing::info!(
         actor_id = %auth.0.actor_id(),
@@ -329,10 +343,20 @@ impl HealAttemptResponse {
 /// Les résultats sont ordonnés par `created_at DESC` (Tweak "Tri Temporel")
 /// pour que le frontend prenne toujours la tentative la plus récente par stage.
 pub(crate) async fn list_heals_handler(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<SharedState>,
-    Path((_owner, _repo, pipeline_id)): Path<(String, String, Uuid)>,
+    Path((owner, repo, pipeline_id)): Path<(String, String, Uuid)>,
 ) -> Result<Json<Vec<HealAttemptResponse>>, AppError> {
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repository = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
+
+    // Anti-IDOR cross-repo : vérifier que le pipeline appartient bien au dépôt
+    let _pipeline = ensure_pipeline_belongs_to_repo(
+        state.pipeline_repo.find_by_id(&pipeline_id).await?,
+        &repository.id,
+        &pipeline_id,
+    )?;
+
     let attempts = state
         .pipeline_repo
         .list_heal_attempts(&pipeline_id)
@@ -340,5 +364,42 @@ pub(crate) async fn list_heals_handler(
     Ok(Json(
         attempts.iter().map(HealAttemptResponse::from_attempt).collect(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ensure_pipeline_belongs_to_repo_rejects_missing_and_cross_repo_with_not_found() {
+        let repo_a = Uuid::new_v4();
+        let repo_b = Uuid::new_v4();
+        let pipeline = Pipeline::new(
+            repo_b,
+            "deadbeef".to_string(),
+            TriggerEvent::Push,
+            Some("ci".to_string()),
+            None,
+        );
+        let pid = pipeline.id;
+
+        // Même dépôt → Ok
+        assert_eq!(
+            ensure_pipeline_belongs_to_repo(Some(pipeline.clone()), &repo_b, &pid)
+                .unwrap()
+                .id,
+            pid
+        );
+        // Autre dépôt → 404 NotFound (anti-IDOR sur get/stages/heals)
+        assert!(matches!(
+            ensure_pipeline_belongs_to_repo(Some(pipeline), &repo_a, &pid),
+            Err(DomainError::NotFound { entity_type: "Pipeline", id }) if id == pid
+        ));
+        // Absent → 404 NotFound
+        assert!(matches!(
+            ensure_pipeline_belongs_to_repo(None, &repo_a, &pid),
+            Err(DomainError::NotFound { entity_type: "Pipeline", id }) if id == pid
+        ));
+    }
 }
 

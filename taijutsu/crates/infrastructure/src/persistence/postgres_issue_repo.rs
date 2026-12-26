@@ -472,14 +472,33 @@ impl IssueRepository for PostgresIssueRepository {
     }
 
     #[instrument(skip(self))]
-    async fn delete_label(&self, label_id: &Uuid) -> Result<bool, DomainError> {
-        let result = sqlx::query("DELETE FROM issue_labels WHERE id = $1")
+    async fn delete_label(&self, repo_id: &Uuid, label_id: &Uuid) -> Result<bool, DomainError> {
+        let result = sqlx::query("DELETE FROM issue_labels WHERE id = $1 AND repository_id = $2")
             .bind(label_id)
+            .bind(repo_id)
             .execute(&self.pool)
             .await
             .map_err(|e| DomainError::Persistence(e.to_string()))?;
 
         Ok(result.rows_affected() > 0)
+    }
+
+    #[instrument(skip(self))]
+    async fn label_belongs_to_repo(
+        &self,
+        repo_id: &Uuid,
+        label_id: &Uuid,
+    ) -> Result<bool, DomainError> {
+        let row = sqlx::query(
+            "SELECT EXISTS(SELECT 1 FROM issue_labels WHERE id = $1 AND repository_id = $2) AS belongs",
+        )
+        .bind(label_id)
+        .bind(repo_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| DomainError::Persistence(e.to_string()))?;
+
+        Ok(row.try_get::<bool, _>("belongs").unwrap_or(false))
     }
 
     #[instrument(skip(self))]
@@ -498,12 +517,21 @@ impl IssueRepository for PostgresIssueRepository {
     }
 
     #[instrument(skip(self))]
-    async fn remove_label_from_issue(&self, issue_id: &Uuid, label_id: &Uuid) -> Result<(), DomainError> {
+    async fn remove_label_from_issue(
+        &self,
+        repo_id: &Uuid,
+        issue_id: &Uuid,
+        label_id: &Uuid,
+    ) -> Result<(), DomainError> {
         sqlx::query(
-            "DELETE FROM issue_label_assignments WHERE issue_id = $1 AND label_id = $2",
+            "DELETE FROM issue_label_assignments \
+             WHERE issue_id = $1 \
+               AND label_id = $2 \
+               AND EXISTS (SELECT 1 FROM issue_labels WHERE id = $2 AND repository_id = $3)",
         )
         .bind(issue_id)
         .bind(label_id)
+        .bind(repo_id)
         .execute(&self.pool)
         .await
         .map_err(|e| DomainError::Persistence(e.to_string()))?;
