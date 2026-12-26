@@ -135,24 +135,19 @@ impl OAuthGitHubUseCase {
 
     #[instrument(skip(self, cmd), fields(state = %cmd.state))]
     pub async fn execute(&self, cmd: OAuthGitHubCommand) -> Result<OAuthGitHubResult, DomainError> {
-        // ── 1. Vérifier le state anti-CSRF ──────────────────────
+        // ── 1 & 2. Valider et consommer atomiquement le state anti-CSRF (one-time use) ──
+        validate_oauth_state_format(&cmd.state)?;
         let redis_key = format!("oauth_state:{}", cmd.state);
-        let state_exists = self
+        let consumed = self
             .redis
-            .get(&redis_key)
+            .get_del(&redis_key)
             .await
-            .map_err(|e| DomainError::Persistence(format!("Redis GET error: {e}")))?;
+            .map_err(|e| DomainError::Persistence(format!("Redis GETDEL error: {e}")))?;
 
-        if state_exists.is_none() {
-            warn!(state = %cmd.state, "🛡️ CSRF détecté — state invalide ou expiré");
-            return Err(DomainError::Unauthorized(
-                "Session OAuth invalide ou expirée (CSRF protection). Réessayez.".to_string(),
-            ));
+        if let Err(err) = validate_consumed_oauth_state(consumed.as_deref()) {
+            warn!(state = %cmd.state, "🛡️ CSRF détecté — state invalide, expiré ou déjà consommé");
+            return Err(err);
         }
-
-        // ── 2. Supprimer le state (one-time use) ────────────────
-        // Overwrite with 1-second TTL to effectively delete
-        let _ = self.redis.set(&redis_key, "used", Some(1)).await;
 
         // ── 3. Échanger le code → access_token ──────────────────
         let token_resp = self
@@ -361,5 +356,58 @@ impl OAuthGitHubUseCase {
         Err(DomainError::BusinessRule(
             "Impossible de générer un handle unique".to_string(),
         ))
+    }
+}
+
+/// Phase S8-Ch1 — Valide le format d'un `state` OAuth avant d'interroger Redis
+/// (non vide, <= 128 caractères, alphanumérique ASCII uniquement).
+pub fn validate_oauth_state_format(state: &str) -> Result<(), DomainError> {
+    if state.is_empty()
+        || state.len() > 128
+        || !state.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(DomainError::Unauthorized(
+            "Session OAuth invalide ou expirée (CSRF protection). Réessayez.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Phase S8-Ch1 — Vérifie que la valeur consommée atomiquement via Redis `GETDEL`
+/// est strictement égale à `"pending"` (zéro fenêtre de replay `"used"`).
+pub fn validate_consumed_oauth_state(value: Option<&str>) -> Result<(), DomainError> {
+    if value == Some("pending") {
+        Ok(())
+    } else {
+        Err(DomainError::Unauthorized(
+            "Session OAuth invalide ou expirée (CSRF protection). Réessayez.".to_string(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_state_format_rejects_empty_oversized_and_special_chars() {
+        assert!(validate_oauth_state_format("aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zA").is_ok());
+        for bad in ["", "state:inject", "abc*", "../etc", "has space", &"a".repeat(129)] {
+            assert!(
+                matches!(validate_oauth_state_format(bad), Err(DomainError::Unauthorized(_))),
+                "state '{bad}' should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn consumed_oauth_state_accepts_only_pending() {
+        assert!(validate_consumed_oauth_state(Some("pending")).is_ok());
+        for bad in [None, Some("used"), Some(""), Some("PENDING"), Some("pending ")] {
+            assert!(
+                matches!(validate_consumed_oauth_state(bad), Err(DomainError::Unauthorized(_))),
+                "consumed value {bad:?} should be rejected"
+            );
+        }
     }
 }

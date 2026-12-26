@@ -643,6 +643,11 @@ async fn git_receive_pack(
 
     // 6. Sync Hook — combler le vide PostgreSQL si le CGI a reussi
     if cgi_response.status == 200 || cgi_response.status == 0 {
+        // Session 8 Ch1 (Garde-fou #2) : invalider SYNCHRONEMENT le cooldown
+        // `fetch_fork_refs` dès le succès du push Git, avant même le `reload_repo`
+        // en tâche de fond, afin qu'une MR cross-repo voie immédiatement le push.
+        state.vcs_engine.invalidate_fork_fetches_for_source(&repository.id);
+
         // Le status 0 signifie que le CGI n'a pas emis de header Status
         // (comportement normal pour receive-pack reussi)
 

@@ -25,12 +25,14 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
 use futures::StreamExt;
 use parking_lot::Mutex;
-use tracing::{info, instrument, warn};
+use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
 
 use domain::entities::content_id::ContentId;
@@ -158,6 +160,51 @@ impl WorkspaceHandle {
 unsafe impl Send for WorkspaceHandle {}
 unsafe impl Sync for WorkspaceHandle {}
 
+/// Durée de cooldown par défaut entre deux `fetch_fork_refs` réussis pour une
+/// même paire `(parent_id, source_id)` (Session 8 — Ch1).
+const DEFAULT_FORK_FETCH_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// État de coalescence et de cooldown pour une paire `(parent_id, source_id)` (Session 8 — Ch1).
+///
+/// ## Respect des Trois Piliers de Sécurité
+/// - `in_flight` (`tokio::sync::Mutex<()>`) sérialise les appels async concurrents
+///   sans jamais être acquis dans `spawn_blocking`.
+/// - `last_success` (`parking_lot::Mutex`) n'est verrouillé que pour une lecture/écriture
+///   instantanée sans aucun `.await`.
+///
+/// ## Ordre anti-race verrou / génération (Garde-fou #2)
+/// - Invalidation : `generation.fetch_add(1, AcqRel)` **puis** `last_success.lock() = None`.
+/// - Enregistrement succès : `last_success.lock()` **d'abord**, puis re-vérifier
+///   `generation.load(Acquire) == gen_before` **à l'intérieur du verrou** avant
+///   d'écrire `Some(Instant::now())`.
+struct ForkFetchSlot {
+    in_flight: tokio::sync::Mutex<()>,
+    last_success: Mutex<Option<Instant>>,
+    generation: AtomicU64,
+}
+
+impl ForkFetchSlot {
+    fn new() -> Self {
+        Self {
+            in_flight: tokio::sync::Mutex::new(()),
+            last_success: Mutex::new(None),
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        *self.last_success.lock() = None;
+    }
+
+    fn record_success_if_unchanged(&self, gen_before: u64, now: Instant) {
+        let mut guard = self.last_success.lock();
+        if self.generation.load(Ordering::Acquire) == gen_before {
+            *guard = Some(now);
+        }
+    }
+}
+
 /// Adaptateur jj-lib avec Anti-Corruption Layer.
 ///
 /// Utilise le `GitBackend` de Jujutsu (Phase 11 — Mutation Git).
@@ -175,6 +222,12 @@ pub struct JujutsuEngine {
     /// Registre de handles par repo_id (Phase 21 — Multi-Tenant isolé).
     /// Valeur : (owner_id, workspace_handle)
     handles: DashMap<Uuid, (Uuid, Arc<Mutex<WorkspaceHandle>>)>,
+    /// Coalescence et cooldown par paire `(parent_id, source_id)` pour `fetch_fork_refs`.
+    fork_fetch_slots: DashMap<(Uuid, Uuid), Arc<ForkFetchSlot>>,
+    /// Durée de cooldown après un `fetch_fork_refs` réussi (défaut : 5 s).
+    fork_fetch_cooldown: Duration,
+    #[cfg(test)]
+    fork_fetch_exec_count: std::sync::atomic::AtomicUsize,
 }
 
 /// Localise un workspace jj **déjà existant sur disque** sans jamais rien créer (Phase P2).
@@ -293,6 +346,38 @@ impl JujutsuEngine {
         Self {
             workspace_root: absolute,
             handles: DashMap::new(),
+            fork_fetch_slots: DashMap::new(),
+            fork_fetch_cooldown: DEFAULT_FORK_FETCH_COOLDOWN,
+            #[cfg(test)]
+            fork_fetch_exec_count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_fork_fetch_cooldown(workspace_root: impl Into<PathBuf>, cooldown: Duration) -> Self {
+        let mut engine = Self::new(workspace_root);
+        engine.fork_fetch_cooldown = cooldown;
+        engine
+    }
+
+    /// Invalide immédiatement le cooldown `fetch_fork_refs` pour toutes les paires
+    /// dont `source_repo_id` est le fork source (push Git, reload, commit, merge,
+    /// suppression de branche). Synchrone et non bloquant (Garde-fou #2).
+    pub fn invalidate_fork_fetches_for_source(&self, source_repo_id: &Uuid) {
+        for entry in self.fork_fetch_slots.iter() {
+            if entry.key().1 == *source_repo_id {
+                entry.value().invalidate();
+            }
+        }
+    }
+
+    /// Invalide le cooldown `fetch_fork_refs` pour une paire précise `(parent, source)`.
+    fn invalidate_fork_fetch_pair(&self, parent_repo_id: &Uuid, source_repo_id: &Uuid) {
+        if let Some(slot) = self
+            .fork_fetch_slots
+            .get(&(*parent_repo_id, *source_repo_id))
+        {
+            slot.value().invalidate();
         }
     }
 
@@ -812,10 +897,14 @@ behavior = "drop"
                 "Repo jj recharge + refs Git importees (Phase 12A-Fix)"
             );
 
-            Ok(())
+            Ok::<(), DomainError>(())
         })
         .await
-        .map_err(|e| DomainError::Internal(format!("spawn_blocking join error: {e}")))?
+        .map_err(|e| DomainError::Internal(format!("spawn_blocking join error: {e}")))??;
+
+        // Toute mise à jour de refs sur ce dépôt invalide le cooldown des fetchs cross-repo dont il est source.
+        self.invalidate_fork_fetches_for_source(repo_id);
+        Ok(())
     }
 
     /// Lit le snapshot **diff** d'un commit : description + fichiers modifies avec contenu.
@@ -1441,7 +1530,7 @@ impl VcsEngine for JujutsuEngine {
         let desc = description.to_string();
         let files_owned: Vec<(String, Vec<u8>)> = files.to_vec();
 
-        tokio::task::spawn_blocking(move || {
+        let cid = tokio::task::spawn_blocking(move || {
             let mut guard = handle_arc.lock();
             let wh = &mut *guard;
 
@@ -1532,10 +1621,13 @@ impl VcsEngine for JujutsuEngine {
                 "Opération VCS créée (jj SimpleBackend — commit transactionnel réel)"
             );
 
-            Ok(ContentId::new(commit_id_hex))
+            Ok::<ContentId, DomainError>(ContentId::new(commit_id_hex))
         })
         .await
-        .map_err(|e| DomainError::Internal(format!("spawn_blocking join error: {e}")))?
+        .map_err(|e| DomainError::Internal(format!("spawn_blocking join error: {e}")))??;
+
+        self.invalidate_fork_fetches_for_source(repo_id);
+        Ok(cid)
     }
 
     #[instrument(skip(self))]
@@ -2201,7 +2293,7 @@ impl VcsEngine for JujutsuEngine {
         let target = target_ref.to_string();
         let rid = *repo_id;
 
-        tokio::task::spawn_blocking(move || {
+        let cid = tokio::task::spawn_blocking(move || {
             let mut guard = handle_arc.lock();
             let wh = &mut *guard;
 
@@ -2265,10 +2357,13 @@ impl VcsEngine for JujutsuEngine {
                 "Fast-forward merge effectué"
             );
 
-            Ok(ContentId::new(source_hex))
+            Ok::<ContentId, DomainError>(ContentId::new(source_hex))
         })
         .await
-        .map_err(|e| DomainError::Internal(format!("spawn_blocking join error: {e}")))?
+        .map_err(|e| DomainError::Internal(format!("spawn_blocking join error: {e}")))??;
+
+        self.invalidate_fork_fetches_for_source(repo_id);
+        Ok(cid)
     }
 
     #[instrument(skip(self))]
@@ -2585,6 +2680,30 @@ impl VcsEngine for JujutsuEngine {
         parent_repo_id: &Uuid,
         source_repo_id: &Uuid,
     ) -> Result<(), DomainError> {
+        // Session 8 Ch1 — Coalescence concurrente + cooldown par paire `(parent_id, source_id)`.
+        // On clone l'`Arc` et libère immédiatement la garde `DashMap` avant tout `.await`.
+        let slot = self
+            .fork_fetch_slots
+            .entry((*parent_repo_id, *source_repo_id))
+            .or_insert_with(|| Arc::new(ForkFetchSlot::new()))
+            .clone();
+        let _in_flight_guard = slot.in_flight.lock().await;
+        {
+            let guard = slot.last_success.lock();
+            if let Some(ts) = *guard {
+                if ts.elapsed() < self.fork_fetch_cooldown {
+                    debug!(
+                        parent = %parent_repo_id,
+                        source = %source_repo_id,
+                        elapsed_ms = ts.elapsed().as_millis() as u64,
+                        "🕳️⚡ fetch_fork_refs coalescé / cooldown actif — skip"
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        let gen_before = slot.generation.load(Ordering::Acquire);
+
         let remote_name_str = format!("fork-{source_repo_id}");
         let src_id = *source_repo_id;
         let par_id = *parent_repo_id;
@@ -2610,6 +2729,9 @@ impl VcsEngine for JujutsuEngine {
                 source_git_dir.display()
             )));
         }
+
+        #[cfg(test)]
+        self.fork_fetch_exec_count.fetch_add(1, Ordering::SeqCst);
 
         tokio::task::spawn_blocking(move || {
             let mut guard = handle_arc.lock();
@@ -2804,10 +2926,14 @@ impl VcsEngine for JujutsuEngine {
                 "🕳️⚡ Trou de Ver ouvert — 100% jj-lib natif, zero git CLI"
             );
 
-            Ok(())
+            Ok::<(), DomainError>(())
         })
         .await
-        .map_err(|e| DomainError::Internal(format!("spawn_blocking join error: {e}")))?
+        .map_err(|e| DomainError::Internal(format!("spawn_blocking join error: {e}")))??;
+
+        // Garde-fou #2 : verrouiller `last_success` puis re-vérifier `generation == gen_before`.
+        slot.record_success_if_unchanged(gen_before, Instant::now());
+        Ok(())
     }
 
     #[instrument(skip(self))]
@@ -2816,6 +2942,8 @@ impl VcsEngine for JujutsuEngine {
         parent_repo_id: &Uuid,
         source_repo_id: &Uuid,
     ) -> Result<(), DomainError> {
+        // Invalider avant la suppression (empêche un fetch concurrent de cacher un cooldown périmé).
+        self.invalidate_fork_fetch_pair(parent_repo_id, source_repo_id);
         let remote_name_str = format!("fork-{source_repo_id}");
         let src_id = *source_repo_id;
         let par_id = *parent_repo_id;
@@ -2903,10 +3031,13 @@ impl VcsEngine for JujutsuEngine {
                 "🧹✅ Remote nettoyé via jj-lib — zero git CLI, zero bookmarks fantômes"
             );
 
-            Ok(())
+            Ok::<(), DomainError>(())
         })
         .await
-        .map_err(|e| DomainError::Internal(format!("spawn_blocking join error: {e}")))?
+        .map_err(|e| DomainError::Internal(format!("spawn_blocking join error: {e}")))??;
+
+        self.invalidate_fork_fetch_pair(parent_repo_id, source_repo_id);
+        Ok(())
     }
 }
 
@@ -4245,5 +4376,142 @@ mod tests {
             matches!(too_big, DomainError::PayloadTooLarge { max_bytes: 1023 }),
             "expected PayloadTooLarge, got: {too_big:?}"
         );
+    }
+
+    // ── Session 8 Ch1 — Coalescence & cooldown `fetch_fork_refs` ─────────
+
+    #[tokio::test]
+    async fn test_fetch_fork_refs_coalesces_concurrent_calls_and_invalidates_on_fork_change() {
+        let tmp = short_temp_dir();
+        let engine = JujutsuEngine::with_fork_fetch_cooldown(tmp.path(), Duration::from_secs(30));
+        let parent_owner = test_owner_id();
+        let fork_owner = Uuid::new_v4();
+        let parent_id = test_repo_id();
+        let fork_id = test_repo_id();
+
+        // 1. Préparer parent + fork avec 1er commit
+        engine.init_workspace(&parent_owner, &parent_id).await.unwrap();
+        let base_cid = engine
+            .create_operation(&parent_id, "init", &[], &[("a.txt".into(), b"v1\n".to_vec())])
+            .await
+            .unwrap();
+        let parent_git = engine.git_repo_path(&parent_id);
+        assert!(std::process::Command::new("git")
+            .args(["--git-dir", parent_git.to_str().unwrap(), "update-ref", "refs/heads/main", base_cid.as_str()])
+            .status()
+            .unwrap()
+            .success());
+
+        engine.clone_workspace(&parent_owner, &parent_id, &fork_owner, &fork_id).await.unwrap();
+        let fork_cid_1 = engine
+            .create_operation(&fork_id, "fork v1", &[base_cid.as_str().to_string()], &[("a.txt".into(), b"v1\nv2\n".to_vec())])
+            .await
+            .unwrap();
+        let fork_git = engine.git_repo_path(&fork_id);
+        assert!(std::process::Command::new("git")
+            .args(["--git-dir", fork_git.to_str().unwrap(), "update-ref", "refs/heads/feat/perf", fork_cid_1.as_str()])
+            .status()
+            .unwrap()
+            .success());
+
+        // 2. Deux appels concurrents → coalescés en 1 seule exécution réelle
+        let (r1, r2) = tokio::join!(
+            engine.fetch_fork_refs(&parent_id, &fork_id),
+            engine.fetch_fork_refs(&parent_id, &fork_id),
+        );
+        r1.unwrap();
+        r2.unwrap();
+        assert_eq!(engine.fork_fetch_exec_count.load(Ordering::SeqCst), 1);
+
+        // 3. Appel immédiat dans la fenêtre de cooldown → skippé
+        engine.fetch_fork_refs(&parent_id, &fork_id).await.unwrap();
+        assert_eq!(engine.fork_fetch_exec_count.load(Ordering::SeqCst), 1);
+
+        // 4. Nouveau commit poussé sur le fork + reload_repo → cooldown invalidé immédiatement
+        let fork_cid_2 = engine
+            .create_operation(
+                &fork_id,
+                "fork v2",
+                &[fork_cid_1.as_str().to_string()],
+                &[
+                    ("a.txt".into(), b"v1\nv2\n".to_vec()),
+                    ("b.txt".into(), b"new file\n".to_vec()),
+                ],
+            )
+            .await
+            .unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["--git-dir", fork_git.to_str().unwrap(), "update-ref", "refs/heads/feat/perf", fork_cid_2.as_str()])
+            .status()
+            .unwrap()
+            .success());
+        engine.reload_repo(&fork_id).await.unwrap();
+
+        engine.fetch_fork_refs(&parent_id, &fork_id).await.unwrap();
+        assert_eq!(engine.fork_fetch_exec_count.load(Ordering::SeqCst), 2);
+        let diffs = engine
+            .diff_merge_base(&parent_id, &format!("fork-{fork_id}/feat/perf"), "main")
+            .await
+            .unwrap();
+        assert_eq!(diffs.len(), 2, "le nouveau fichier b.txt doit être visible immédiatement");
+
+        // 5. cleanup_fork_remote invalide le cooldown → prochain fetch ré-ajoute le remote
+        engine.cleanup_fork_remote(&parent_id, &fork_id).await.unwrap();
+        engine.fetch_fork_refs(&parent_id, &fork_id).await.unwrap();
+        assert_eq!(engine.fork_fetch_exec_count.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn test_fetch_fork_refs_no_cooldown_on_error_and_reexecutes_after_expiry() {
+        let tmp = short_temp_dir();
+        let engine = JujutsuEngine::with_fork_fetch_cooldown(tmp.path(), Duration::from_millis(40));
+        let parent_owner = test_owner_id();
+        let fork_owner = Uuid::new_v4();
+        let parent_id = test_repo_id();
+        let fork_id = test_repo_id();
+        let missing_fork_id = test_repo_id();
+
+        engine.init_workspace(&parent_owner, &parent_id).await.unwrap();
+        let base_cid = engine
+            .create_operation(&parent_id, "init", &[], &[("a.txt".into(), b"v1\n".to_vec())])
+            .await
+            .unwrap();
+        let parent_git = engine.git_repo_path(&parent_id);
+        assert!(std::process::Command::new("git")
+            .args(["--git-dir", parent_git.to_str().unwrap(), "update-ref", "refs/heads/main", base_cid.as_str()])
+            .status()
+            .unwrap()
+            .success());
+
+        // 1. Erreur (fork inexistant) → aucun cooldown enregistré
+        assert!(engine.fetch_fork_refs(&parent_id, &missing_fork_id).await.is_err());
+        let missing_slot = engine.fork_fetch_slots.get(&(parent_id, missing_fork_id)).unwrap();
+        assert!(missing_slot.last_success.lock().is_none());
+        drop(missing_slot);
+
+        // 2. Succès puis expiration du cooldown (40 ms) → 2e exécution déclenchée
+        engine.clone_workspace(&parent_owner, &parent_id, &fork_owner, &fork_id).await.unwrap();
+        engine.fetch_fork_refs(&parent_id, &fork_id).await.unwrap();
+        assert_eq!(engine.fork_fetch_exec_count.load(Ordering::SeqCst), 1);
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        engine.fetch_fork_refs(&parent_id, &fork_id).await.unwrap();
+        assert_eq!(engine.fork_fetch_exec_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_fork_fetch_slot_generation_guard_prevents_stale_cooldown() {
+        // Garde-fou #2 : si une invalidation survient pendant un fetch,
+        // `record_success_if_unchanged` ne doit pas réinscrire un timestamp périmé.
+        let slot = ForkFetchSlot::new();
+        let gen_before = slot.generation.load(Ordering::Acquire);
+        slot.invalidate();
+        slot.record_success_if_unchanged(gen_before, Instant::now());
+        assert!(slot.last_success.lock().is_none());
+
+        // Sans invalidation concurrente → timestamp bien enregistré
+        let gen_clean = slot.generation.load(Ordering::Acquire);
+        slot.record_success_if_unchanged(gen_clean, Instant::now());
+        assert!(slot.last_success.lock().is_some());
     }
 }
