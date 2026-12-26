@@ -3147,7 +3147,7 @@ html * {
 }
 
 [data-theme="scroll"] .ex-sidebar-card-commit {
-  border-color: oklch(0.45 0.11 152 / 35%);
+  border-color: var(--border);
 }
 
 [data-theme="scroll"] .ex-sidebar-card-oracle {
@@ -3305,10 +3305,26 @@ html * {
   box-shadow: 0 4px 16px oklch(0.25 0.03 50 / 16%);
 }
 
-/* ── Onboarding dépôt vide ──────────────────────────────────── */
+/* ── Onboarding dépôt vide (Phase P4 + Session 8 Ch1) ──────── */
+[data-theme="scroll"] .ex-empty-repo {
+  color: var(--foreground);
+}
+
+[data-theme="scroll"] .ex-empty-title {
+  color: var(--foreground);
+}
+
+[data-theme="scroll"] .ex-empty-subtitle {
+  color: var(--muted-foreground);
+}
+
 [data-theme="scroll"] .ex-empty-step {
   background: var(--card);
   border-color: var(--border);
+}
+
+[data-theme="scroll"] .ex-empty-step:hover {
+  border-color: var(--primary);
 }
 
 [data-theme="scroll"] .ex-step-header {
@@ -3316,8 +3332,27 @@ html * {
   border-bottom-color: var(--border);
 }
 
+[data-theme="scroll"] .ex-step-num {
+  background: oklch(0.4 0.08 45 / 12%);
+  border-color: oklch(0.4 0.08 45 / 35%);
+  color: var(--primary);
+}
+
+[data-theme="scroll"] .ex-step-label {
+  color: var(--foreground);
+}
+
+[data-theme="scroll"] .ex-step-desc,
+[data-theme="scroll"] .ex-step-hint {
+  color: var(--muted-foreground);
+}
+
 [data-theme="scroll"] .ex-step-link {
   color: var(--primary);
+}
+
+[data-theme="scroll"] .ex-step-link:hover {
+  color: var(--foreground);
 }
 
 [data-theme="scroll"] .ex-code-block {

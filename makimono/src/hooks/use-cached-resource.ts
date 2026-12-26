@@ -20,7 +20,14 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
-import { CacheTTL, getCached, getStale, setCache } from "@/lib/cache";
+import {
+  CacheTTL,
+  dedupeInFlight,
+  getCached,
+  getCacheToken,
+  getStale,
+  setCacheIfFresh,
+} from "@/lib/cache";
 
 export interface CachedResource<T> {
   data: T | null;
@@ -72,6 +79,9 @@ export function useCachedResource<T>(
   // Incrémenté par refetch() ; l'effet compare avec la dernière valeur traitée.
   const [reloadTick, setReloadTick] = useState(0);
   const handledTickRef = useRef(0);
+  // Garde-fou #4 (Session 8 Ch1) : séquence locale par instance de hook —
+  // une ancienne requête lente ne peut jamais écraser l'état React après un refetch.
+  const requestSeqRef = useRef(0);
 
   const runFetcher = useEffectEvent(() => fetcher());
 
@@ -89,14 +99,21 @@ export function useCachedResource<T>(
     handledTickRef.current = reloadTick;
 
     let cancelled = false;
-    const load = () => {
-      runFetcher().then(
+    const load = (force: boolean) => {
+      const seq = ++requestSeqRef.current;
+      // Jamais d'annulation de la promesse partagée au démontage (StrictMode safe) :
+      // on ignore uniquement les setState si `cancelled` ou si une requête plus récente existe.
+      const promise = dedupeInFlight(cacheKey, () => runFetcher(), { force });
+      const token = getCacheToken(cacheKey);
+      promise.then(
         (result) => {
-          if (useCache) setCache(cacheKey, result);
-          if (!cancelled) setSnapshot({ key: cacheKey, data: result, error: null, settled: true });
+          if (useCache) setCacheIfFresh(cacheKey, result, token);
+          if (!cancelled && seq === requestSeqRef.current) {
+            setSnapshot({ key: cacheKey, data: result, error: null, settled: true });
+          }
         },
         (err: unknown) => {
-          if (cancelled) return;
+          if (cancelled || seq !== requestSeqRef.current) return;
           setSnapshot((prev) => ({
             key: cacheKey,
             // On garde les données précédentes SEULEMENT si elles sont de la même clé.
@@ -110,9 +127,24 @@ export function useCachedResource<T>(
 
     // Cache frais (et pas de refetch explicite) → aucun appel réseau initial.
     const fresh = !forced && useCache && getCached<T>(cacheKey, ttlMs) !== null;
-    if (!fresh) load();
+    if (!fresh) load(forced);
 
-    const interval = pollMs && pollMs > 0 ? setInterval(load, pollMs) : undefined;
+    // Le polling passe par `dedupeInFlight(..., { force: false })` afin de coalescer
+    // avec un fetch déjà en cours ou des composants frères sur la même clé.
+    // Si un frère vient tout juste de rafraîchir le cache (< min(ttlMs, pollMs/2)),
+    // on réutilise sa donnée fraîche sans dupliquer l'appel réseau.
+    const poll = () => {
+      if (useCache && pollMs && pollMs > 0) {
+        const siblingWindowMs = Math.min(ttlMs, Math.floor(pollMs / 2));
+        const recent = siblingWindowMs > 0 ? getCached<T>(cacheKey, siblingWindowMs) : null;
+        if (recent !== null) {
+          if (!cancelled) setSnapshot({ key: cacheKey, data: recent, error: null, settled: true });
+          return;
+        }
+      }
+      load(false);
+    };
+    const interval = pollMs && pollMs > 0 ? setInterval(poll, pollMs) : undefined;
     return () => {
       cancelled = true;
       if (interval) clearInterval(interval);

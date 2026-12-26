@@ -6,6 +6,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { dedupeInFlight } from "@/lib/cache";
 import { getSwarmStatus, invokeSwarm, isActiveRun, type SwarmStatus } from "@/lib/swarm-api";
 
 /** Intervalle de polling pendant une délibération. */
@@ -52,9 +53,15 @@ export function useSwarm(owner: string, repo: string, number: number, options: U
     lastSeenRef.current = run ? { id: run.id, updated: run.updated_at, active } : null;
   }, []);
 
-  const fetchStatus = useCallback(async () => {
+  const swarmKey = `swarm:${owner}/${repo}:${number}`;
+
+  const fetchStatus = useCallback(async (force = false) => {
     try {
-      const next = await getSwarmStatus(owner, repo, number);
+      const next = await dedupeInFlight(
+        swarmKey,
+        () => getSwarmStatus(owner, repo, number),
+        { force },
+      );
       if (!mountedRef.current) return;
       applyStatus(next);
     } catch (err) {
@@ -62,13 +69,13 @@ export function useSwarm(owner: string, repo: string, number: number, options: U
     } finally {
       if (mountedRef.current) setLoading(false);
     }
-  }, [owner, repo, number, applyStatus]);
+  }, [swarmKey, owner, repo, number, applyStatus]);
 
-  // Chargement initial — setState uniquement dans les callbacks asynchrones (Phase D3).
+  // Chargement initial — dédupliqué via `dedupeInFlight` (StrictMode safe, Phase S8-Ch1).
   useEffect(() => {
     mountedRef.current = true;
     let cancelled = false;
-    getSwarmStatus(owner, repo, number)
+    dedupeInFlight(swarmKey, () => getSwarmStatus(owner, repo, number))
       .then((next) => {
         if (!cancelled) applyStatus(next);
       })
@@ -82,7 +89,7 @@ export function useSwarm(owner: string, repo: string, number: number, options: U
       cancelled = true;
       mountedRef.current = false;
     };
-  }, [owner, repo, number, applyStatus]);
+  }, [swarmKey, owner, repo, number, applyStatus]);
 
   // Polling uniquement pendant une délibération ou juste après une invocation.
   const deliberating = isActiveRun(status?.run);
@@ -103,7 +110,7 @@ export function useSwarm(owner: string, repo: string, number: number, options: U
       await invokeSwarm(owner, repo, number);
       if (!mountedRef.current) return;
       setAwaitingUntil(Date.now() + AWAIT_CLAIM_MS);
-      await fetchStatus();
+      await fetchStatus(true);
     } catch (err) {
       if (mountedRef.current) setError(err instanceof Error ? err.message : "Invocation impossible");
     } finally {

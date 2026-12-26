@@ -12,6 +12,7 @@ import { useAuth } from "@/hooks/use-auth";
 import { createMergeRequest, getDiffBetween, type MrDiffResponse } from "@/lib/mr-api";
 import { listRefs, type RefsResponse } from "@/lib/explorer-api";
 import { getRepository, type Repository } from "@/lib/api";
+import { dedupeInFlight } from "@/lib/cache";
 import { emitMrChanged } from "@/hooks/use-mr";
 
 export default function NewMrPage() {
@@ -68,7 +69,9 @@ export default function NewMrPage() {
   // ── 1. Fetch repo metadata (to detect fork) ────────────
   useEffect(() => {
     let cancelled = false;
-    getRepository(params.owner, params.repo)
+    dedupeInFlight(`repo:${params.owner}/${params.repo}`, () =>
+      getRepository(params.owner, params.repo),
+    )
       .then((data) => {
         if (cancelled) return;
         setRepoResult({ key: `${params.owner}/${params.repo}`, data });
@@ -87,8 +90,12 @@ export default function NewMrPage() {
 
   // ── 2. Fetch fork's own branches ───────────────────────
   useEffect(() => {
-    listRefs(params.owner, params.repo)
+    let cancelled = false;
+    dedupeInFlight(`refs:${params.owner}/${params.repo}`, () =>
+      listRefs(params.owner, params.repo),
+    )
       .then((data) => {
+        if (cancelled) return;
         setRefs(data);
         // Auto-select first non-main branch as source
         const firstNonMain = data.branches.find(
@@ -100,15 +107,24 @@ export default function NewMrPage() {
           setTargetBranch((prev) => (prev === "main" ? data.branches[0].name : prev));
         }
       })
-      .catch(() => setRefs(null))
-      .finally(() => setRefsLoading(false));
+      .catch(() => {
+        if (!cancelled) setRefs(null);
+      })
+      .finally(() => {
+        if (!cancelled) setRefsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [params.owner, params.repo]);
 
   // ── 3. Fetch parent repo branches (when cross-repo ON) ─
   useEffect(() => {
     if (parentKey === null) return;
     let cancelled = false;
-    listRefs(parentOwner, parentName)
+    dedupeInFlight(`refs:${parentOwner}/${parentName}`, () =>
+      listRefs(parentOwner, parentName),
+    )
       .then((data) => {
         if (cancelled) return;
         setParentResult({ key: parentKey, refs: data, error: null });

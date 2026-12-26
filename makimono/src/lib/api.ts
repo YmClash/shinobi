@@ -399,7 +399,6 @@ export interface FileEntry {
 }
 
 export interface CreateOperationRequest {
-  author_id: string;
   description: string;
   parent_ids?: string[];
   files: FileEntry[];

@@ -62,9 +62,9 @@ function useApi<T>(
 
 // ── Specialized hooks ────────────────────────────────────────
 
-/** Auto-refreshes every 10 seconds — no cache (real-time) */
+/** Auto-refreshes every 10 seconds — court TTL 5 s pour coalescer Header + Sidebar */
 export function useHealth() {
-  return useApi<HealthResponse>("health", () => getHealth(), CacheTTL.NONE, 10_000);
+  return useApi<HealthResponse>("health", () => getHealth(), 5_000, 10_000);
 }
 
 /** Auto-refreshes every 10 seconds — no cache (real-time) */

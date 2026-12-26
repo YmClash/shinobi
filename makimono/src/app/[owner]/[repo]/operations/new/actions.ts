@@ -11,9 +11,6 @@ import { SHINOBI_JWT_KEY } from "@/lib/api";
 
 const TAIJUTSU_URL = process.env.TAIJUTSU_URL || "http://localhost:3000";
 
-// Default author UUID — in production this would come from auth
-const DEFAULT_AUTHOR_ID = "a1a2a3a4-b1b2-c1c2-d1d2-e1e2e3e4e5e6";
-
 export interface ForgeResult {
   success: boolean;
   operationId?: string;
@@ -76,7 +73,6 @@ export async function forgeOperation(formData: FormData): Promise<ForgeResult> {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          author_id: DEFAULT_AUTHOR_ID,
           description: description.trim(),
           parent_ids: [],
           files: encodedFiles,
