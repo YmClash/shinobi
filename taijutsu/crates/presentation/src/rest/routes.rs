@@ -573,6 +573,11 @@ pub fn create_router(state: SharedState) -> Router {
             "/api/v1/repos/{owner}/{repo}/settings",
             patch(crate::rest::repo_settings_routes::update_repo_settings_handler),
         )
+        // Session 8 Ch3 — Journal d'audit du dépôt (owner humain uniquement) 📒
+        .route(
+            "/api/v1/repos/{owner}/{repo}/audit-events",
+            get(crate::rest::repo_settings_routes::list_repo_audit_events_handler),
+        )
         // Phase 42-pre V2 — Catalogue des fournisseurs LLM actifs (identifiants logiques) 🧠
         .route(
             "/api/v1/llm/providers",

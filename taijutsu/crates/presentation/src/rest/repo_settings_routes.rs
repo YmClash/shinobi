@@ -15,16 +15,20 @@
 //! `#[serde(deny_unknown_fields)]` rejette les fautes de frappe en 422 ;
 //! clés `null` nettoyées en base → `{}`).
 
-use axum::extract::{Path, State};
+use std::collections::{HashMap, HashSet};
+
+use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use application::use_cases::update_repo_settings::UpdateRepoSettingsUseCase;
+use domain::entities::actor::ActorType;
 use domain::entities::llm_routing::{
     LlmRoute, RepoLlmRoutes, RepoLlmRoutesInput, ServerDefaultRoutes,
 };
 use domain::entities::merge_guard::CiGuardMode;
-use domain::entities::repository::Visibility;
+use domain::entities::repository::{Repository, Visibility};
 use domain::errors::DomainError;
 
 use crate::errors::AppError;
@@ -167,6 +171,143 @@ pub(crate) async fn update_repo_settings_handler(
     })))
 }
 
+// ── Session 8 Ch3 — Journal d'audit par dépôt (owner-only strict) 📒 ──
+
+const DEFAULT_AUDIT_LIMIT: usize = 25;
+const MAX_AUDIT_LIMIT: usize = 100;
+
+/// Paramètres de pagination / filtrage de `GET /api/v1/repos/:owner/:repo/audit-events`.
+#[derive(Debug, Default, Deserialize)]
+pub struct AuditEventsQuery {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    pub event_type: Option<String>,
+}
+
+/// Normalise la pagination et traite `event_type=""` (ou blancs) comme `None` (Garde-fou #4).
+fn normalize_audit_query(q: &AuditEventsQuery) -> (usize, usize, Option<String>) {
+    let limit = q
+        .limit
+        .unwrap_or(DEFAULT_AUDIT_LIMIT)
+        .clamp(1, MAX_AUDIT_LIMIT);
+    let offset = q.offset.unwrap_or(0);
+    let event_type = q
+        .event_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (limit, offset, event_type)
+}
+
+/// Garde owner-only strict (Garde-fou #4) :
+/// - interdit explicitement aux Service Accounts (`ActorType::AiAgent`), même rattachés à l'owner ;
+/// - autorise uniquement l'owner humain du dépôt (`actor_id == repository.owner_id` ou rôle `owner`).
+fn ensure_human_repo_owner(
+    actor_id: &Uuid,
+    actor_type: ActorType,
+    repository: &Repository,
+    direct_role: Option<&str>,
+) -> Result<(), DomainError> {
+    if actor_type == ActorType::AiAgent {
+        return Err(DomainError::Forbidden(
+            "Le journal d'audit est réservé au propriétaire humain du dépôt (interdit aux agents IA)".to_string(),
+        ));
+    }
+    if *actor_id == repository.owner_id || direct_role == Some("owner") {
+        Ok(())
+    } else {
+        Err(DomainError::Forbidden(
+            "Seul le propriétaire peut consulter le journal d'audit du dépôt".to_string(),
+        ))
+    }
+}
+
+/// Entrée sérialisée de `GET /api/v1/repos/:owner/:repo/audit-events`.
+#[derive(Debug, Serialize)]
+pub struct RepoAuditEventJson {
+    pub id: Uuid,
+    pub actor_id: Uuid,
+    pub actor_handle: String,
+    pub event_type: String,
+    pub payload: serde_json::Value,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Réponse paginée de `GET /api/v1/repos/:owner/:repo/audit-events`.
+#[derive(Debug, Serialize)]
+pub struct RepoAuditEventsResponse {
+    pub repository_id: Uuid,
+    pub items: Vec<RepoAuditEventJson>,
+    pub total: i64,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+/// GET /api/v1/repos/:owner/:repo/audit-events
+///
+/// 🔒 Réservé au **propriétaire humain** du dépôt (`404` si dépôt privé non autorisé,
+/// `403` pour tout non-owner, collaborateur ou Service Account IA).
+pub(crate) async fn list_repo_audit_events_handler(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+    Path((owner, repo)): Path<(String, String)>,
+    Query(query): Query<AuditEventsQuery>,
+) -> Result<Json<RepoAuditEventsResponse>, AppError> {
+    let repository = crate::rest::routes::resolve_repo_with_access_check(
+        &state,
+        &owner,
+        &repo,
+        &MaybeAuth(Some(auth.0.clone())),
+    )
+    .await?;
+
+    let actor_id = auth.0.actor_id();
+    let direct_role = state.repo_repo.get_role(&actor_id, &repository.id).await?;
+    ensure_human_repo_owner(&actor_id, auth.0.actor_type, &repository, direct_role.as_deref())?;
+
+    let (limit, offset, event_type) = normalize_audit_query(&query);
+    let (events, total) = state
+        .repo_audit_repo
+        .list_by_repo(&repository.id, event_type.as_deref(), limit, offset)
+        .await?;
+
+    // Résolution dédupliquée des handles (zéro N+1)
+    let distinct_actors: HashSet<Uuid> = events.iter().map(|e| e.actor_id).collect();
+    let mut handles: HashMap<Uuid, String> = HashMap::with_capacity(distinct_actors.len());
+    for aid in distinct_actors {
+        if let Ok(Some(actor)) = state.actor_repo.find_by_id(&aid).await {
+            handles.insert(aid, actor.handle);
+        }
+    }
+
+    let items = events
+        .into_iter()
+        .map(|e| {
+            let actor_handle = handles
+                .get(&e.actor_id)
+                .cloned()
+                .unwrap_or_else(|| e.actor_id.to_string()[..8].to_string());
+            RepoAuditEventJson {
+                id: e.id,
+                actor_id: e.actor_id,
+                actor_handle,
+                event_type: e.event_type,
+                payload: e.payload,
+                created_at: e.created_at,
+            }
+        })
+        .collect();
+
+    Ok(Json(RepoAuditEventsResponse {
+        repository_id: repository.id,
+        items,
+        total,
+        limit,
+        offset,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,5 +356,69 @@ mod tests {
         assert_eq!(obj["providers"], serde_json::json!(["ollama", "gemini"]));
         assert_eq!(obj["defaults"]["oracle"], serde_json::json!("gemini"));
         assert_eq!(obj["defaults"]["sensei"], serde_json::json!("ollama"));
+    }
+
+    #[test]
+    fn normalize_audit_query_clamps_limit_and_treats_blank_event_type_as_none() {
+        assert_eq!(normalize_audit_query(&AuditEventsQuery::default()), (25, 0, None));
+        assert_eq!(
+            normalize_audit_query(&AuditEventsQuery {
+                limit: Some(0),
+                offset: Some(10),
+                event_type: Some("   ".into()),
+            }),
+            (1, 10, None)
+        );
+        assert_eq!(
+            normalize_audit_query(&AuditEventsQuery {
+                limit: Some(500),
+                offset: None,
+                event_type: Some(" branch_protection_bypass ".into()),
+            }),
+            (100, 0, Some("branch_protection_bypass".into()))
+        );
+        assert_eq!(
+            normalize_audit_query(&AuditEventsQuery {
+                limit: Some(15),
+                offset: Some(0),
+                event_type: Some(String::new()),
+            }),
+            (15, 0, None)
+        );
+    }
+
+    #[test]
+    fn ensure_human_repo_owner_blocks_service_accounts_collaborators_and_strangers() {
+        let owner_id = Uuid::new_v4();
+        let bot_id = Uuid::new_v4();
+        let collab_id = Uuid::new_v4();
+        let stranger_id = Uuid::new_v4();
+        let repo = Repository::new(owner_id, "kunai-calc", "Kunai Calc");
+
+        // Owner humain → autorisé
+        assert!(ensure_human_repo_owner(&owner_id, ActorType::Human, &repo, Some("owner")).is_ok());
+        assert!(ensure_human_repo_owner(&owner_id, ActorType::Human, &repo, None).is_ok());
+
+        // Service Account IA → toujours interdit (même si owner_id ou rôle owner en théorie)
+        assert!(matches!(
+            ensure_human_repo_owner(&bot_id, ActorType::AiAgent, &repo, Some("owner")),
+            Err(DomainError::Forbidden(_))
+        ));
+        assert!(matches!(
+            ensure_human_repo_owner(&owner_id, ActorType::AiAgent, &repo, Some("owner")),
+            Err(DomainError::Forbidden(_))
+        ));
+
+        // Collaborateur maintainer/contributor/viewer et tiers → 403
+        for role in [Some("maintainer"), Some("contributor"), Some("viewer"), None] {
+            assert!(matches!(
+                ensure_human_repo_owner(&collab_id, ActorType::Human, &repo, role),
+                Err(DomainError::Forbidden(_))
+            ));
+        }
+        assert!(matches!(
+            ensure_human_repo_owner(&stranger_id, ActorType::Human, &repo, None),
+            Err(DomainError::Forbidden(_))
+        ));
     }
 }

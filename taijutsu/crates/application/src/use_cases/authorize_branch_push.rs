@@ -149,6 +149,30 @@ mod tests {
             self.0.lock().unwrap().push(b.clone());
             Ok(())
         }
+
+        async fn list_by_repo(
+            &self,
+            repository_id: &Uuid,
+            event_type: Option<&str>,
+            limit: usize,
+            offset: usize,
+        ) -> Result<(Vec<RepoAuditEvent>, i64), DomainError> {
+            let mut items: Vec<RepoAuditEvent> = self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| {
+                    e.repository_id == *repository_id
+                        && event_type.is_none_or(|t| e.event_type == t)
+                })
+                .cloned()
+                .collect();
+            items.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+            let total = items.len() as i64;
+            let page = items.into_iter().skip(offset).take(limit).collect();
+            Ok((page, total))
+        }
     }
 
     /// VCS : ascendance (`can_fast_forward`) + refs actuelles (`list_refs`).

@@ -295,6 +295,14 @@ impl LlmService for OllamaService {
         self.generate_with_format(prompt, system, None).await
     }
 
+    /// Mode JSON libre (`format: "json"`).
+    ///
+    /// **Décision Session 8 Ch3 (Option 4A)** : on conserve volontairement
+    /// `format: "json"` plutôt qu'un JSON Schema GBNF strict afin d'éviter la
+    /// latence de compilation de grammaire et les blocages/troncatures observés
+    /// sur les petits modèles locaux (`2B–3B`, ex. `granite3.1-dense:2b`) ; les
+    /// parseurs applicatifs (`parse_llm_json`, `parse_sensei_response`) valident
+    /// déjà le schéma côté Rust.
     async fn generate_json(&self, prompt: &str, system: &str) -> Result<LlmResponse, DomainError> {
         self.generate_with_format(prompt, system, Some("json")).await
     }
