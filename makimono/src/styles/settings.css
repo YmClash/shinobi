@@ -430,3 +430,136 @@
   gap: 0.5rem;
   margin-top: 0.65rem;
 }
+
+/* ── Session 8 Ch3 — Journal d'audit du dépôt (Audit Log 📒) ── */
+.st-badge-danger {
+  background: oklch(0.62 0.2 25 / 0.16);
+  color: oklch(0.75 0.18 25);
+  border: 1px solid oklch(0.62 0.2 25 / 0.35);
+}
+
+.st-audit-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.75rem 0;
+  border-top: 1px solid var(--border);
+}
+
+.st-audit-filter-label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--muted-foreground);
+}
+
+.st-audit-empty {
+  padding: 1rem 0 0.25rem;
+  border-top: 1px solid var(--border);
+}
+
+.st-audit-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--border);
+}
+
+.st-audit-item {
+  padding: 0.85rem 0;
+  border-bottom: 1px dashed var(--border);
+}
+
+.st-audit-item:last-child {
+  border-bottom: none;
+  padding-bottom: 0.15rem;
+}
+
+.st-audit-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.st-audit-event-type {
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.st-audit-actor {
+  font-size: 0.76rem;
+  color: var(--muted-foreground);
+}
+
+.st-audit-detail {
+  margin-top: 0.45rem;
+}
+
+.st-audit-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.st-audit-pill,
+.st-audit-sha {
+  font-size: 0.76rem;
+  color: var(--foreground);
+  padding: 0.15rem 0.45rem;
+  border-radius: 6px;
+  background: color-mix(in oklch, var(--foreground) 7%, transparent);
+  border: 1px solid var(--border);
+}
+
+.st-audit-raw {
+  margin: 0.25rem 0 0;
+  padding: 0.55rem 0.75rem;
+  border-radius: 8px;
+  font-size: 0.74rem;
+  line-height: 1.5;
+  color: var(--foreground);
+  background: color-mix(in oklch, var(--foreground) 6%, transparent);
+  border: 1px solid var(--border);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.st-audit-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-top: 0.9rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border);
+}
+
+/* ── Thème Parchemin (`[data-theme="scroll"]`) — Contrastes WCAG AA+ ── */
+[data-theme="scroll"] .st-badge-local {
+  background: oklch(0.45 0.12 152 / 0.14);
+  color: #14532d;
+}
+
+[data-theme="scroll"] .st-badge-external {
+  background: oklch(0.55 0.14 60 / 0.15);
+  color: #7c2d12;
+}
+
+[data-theme="scroll"] .st-badge-danger {
+  background: oklch(0.5 0.18 25 / 0.14);
+  color: #991b1b;
+  border-color: oklch(0.5 0.18 25 / 0.35);
+}
+
+[data-theme="scroll"] .st-audit-pill,
+[data-theme="scroll"] .st-audit-sha,
+[data-theme="scroll"] .st-audit-raw {
+  background: var(--muted);
+  color: var(--foreground);
+  border-color: var(--border);
+}

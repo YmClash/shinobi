@@ -5,6 +5,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import {
+  ApiError,
   getBaseUrl,
   buildRepoPrefix,
   type LlmRoute,
@@ -88,6 +89,49 @@ export async function updateRepoSettings(
     throw new Error(
       err?.error?.message ?? err?.message ?? `Erreur ${res.status}`
     );
+  }
+  return res.json();
+}
+
+/** Session 8 Ch3 — Événement du journal d'audit d'un dépôt (`repo_audit_events`). */
+export interface RepoAuditEventItem {
+  id: string;
+  actor_id: string;
+  actor_handle: string;
+  event_type: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface RepoAuditEventsResponse {
+  repository_id: string;
+  items: RepoAuditEventItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+/**
+ * GET /api/v1/repos/{owner}/{repo}/audit-events — Journal d'audit owner-only strict.
+ * Lève `ApiError(status, message)` pour distinguer `403` (non-owner) et `404` (privé/inexistant).
+ */
+export async function fetchRepoAuditEvents(
+  owner: string,
+  repo: string,
+  opts: { limit?: number; offset?: number; eventType?: string } = {},
+): Promise<RepoAuditEventsResponse> {
+  const params = new URLSearchParams();
+  if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+  if (opts.offset !== undefined) params.set("offset", String(opts.offset));
+  if (opts.eventType && opts.eventType.trim()) params.set("event_type", opts.eventType.trim());
+  const qs = params.toString();
+  const url = `${getBaseUrl()}${buildRepoPrefix(owner, repo)}/audit-events${qs ? `?${qs}` : ""}`;
+
+  const res = await fetch(url, apiRequestInit({ cache: "no-store" }));
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    const msg = err?.error?.message ?? err?.message ?? `Erreur ${res.status}`;
+    throw new ApiError(res.status, msg);
   }
   return res.json();
 }

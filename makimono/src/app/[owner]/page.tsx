@@ -3,7 +3,9 @@ import { Metadata } from "next";
 import Link from "next/link";
 import { getActorProfile, listRepositories, type ActorProfile } from "@/lib/api";
 import { RepoCard } from "@/components/forge/repo-card";
+import { FediverseBadge } from "@/components/profile/fediverse-badge";
 import { ProfileTimeline } from "@/components/profile/profile-timeline";
+import { parseFediverseAddress } from "@/lib/fediverse-address";
 
 // ═══════════════════════════════════════════════════════════════
 // Phase 37A — Le Visage Public (Actor Profile Page)
@@ -89,7 +91,9 @@ export default async function ProfilePage({ params }: ProfilePageProps) {
   const initial = (profile.actor.display_name || profile.actor.handle || "?")[0].toUpperCase();
   // Défensif : les champs Phase 37A peuvent être absents si le backend n'est pas à jour
   const activities = profile.recent_activities ?? [];
-  const fediverseAddr = profile.fediverse_address ?? `@${profile.actor.handle}`;
+  // Session 8 Ch3 (Garde-fou #1) : découper côté serveur en `{ handle, domain }`
+  // pour n'exposer aucune chaîne email contiguë dans le HTML SSR ni dans le Flight payload.
+  const fediverse = parseFediverseAddress(profile.fediverse_address, profile.actor.handle);
   const followerCount = profile.stats?.follower_count ?? 0;
 
   return (
@@ -158,10 +162,8 @@ export default async function ProfilePage({ params }: ProfilePageProps) {
 
           {/* Meta row */}
           <div className="flex items-center gap-4 text-xs text-muted-foreground flex-wrap">
-            {/* Fediverse Address */}
-            <span className="inline-flex items-center gap-1 font-mono text-primary/70 bg-primary/5 px-2 py-0.5 rounded-md">
-              🌐 {fediverseAddr}
-            </span>
+            {/* Fediverse Address (immunisé Cloudflare Email Obfuscation) */}
+            <FediverseBadge handle={fediverse.handle} domain={fediverse.domain} />
 
             {profile.actor.created_at && (
               <span className="inline-flex items-center gap-1">

@@ -11,6 +11,7 @@ import { useParams, usePathname } from "next/navigation";
 const SECTIONS = [
   { key: "general", label: "General", icon: "🔒" },
   { key: "webhooks", label: "Webhooks", icon: "🔔" },
+  { key: "audit", label: "Audit Log", icon: "📒" },
 ];
 
 export default function SettingsLayout({
