@@ -1036,6 +1036,13 @@ async fn main() -> anyhow::Result<()> {
         ),
     );
 
+    // Session 8 Ch3 — Journal d'audit générique par dépôt partagé (REST + Git HTTP) 📒
+    let repo_audit_repo: Arc<dyn domain::ports::repo_audit::RepoAuditRepository> = Arc::new(
+        infrastructure::persistence::postgres_repo_audit::PostgresRepoAuditRepo::new(
+            pg_pool.clone(),
+        ),
+    );
+
     let shared_state = SharedState {
         create_operation,
         get_operation,
@@ -1127,6 +1134,8 @@ async fn main() -> anyhow::Result<()> {
         merge_guard,
         // Phase 42-pre V2 — Routage LLM dynamique 🧠🔌
         llm_router: Some(llm_router.clone()),
+        // Session 8 Ch3 — Journal d'audit générique par dépôt 📒
+        repo_audit_repo: repo_audit_repo.clone(),
     };
 
     // ── Git Bridge HTTP (Phase 12A) ────────────────────
@@ -1159,12 +1168,14 @@ async fn main() -> anyhow::Result<()> {
             // Phase 27-ter — Federation Push fanout
             federation_service: federation_service.clone(),
             federation_domain: config.federation_domain.clone(),
-            // Phase D2 — Protection de branche au push (+ journal d'audit)
+            // Phase D2 — Protection de branche au push (+ journal d'audit partagé)
             authorize_branch_push: Arc::new(
-                application::use_cases::authorize_branch_push::AuthorizeBranchPushUseCase::new(Some(Arc::new(
-                    infrastructure::persistence::postgres_repo_audit::PostgresRepoAuditRepo::new(pg_pool.clone()),
-                ))),
+                application::use_cases::authorize_branch_push::AuthorizeBranchPushUseCase::new(Some(
+                    repo_audit_repo.clone(),
+                )),
             ),
+            // Session 8 Ch3 — Auto-fermeture best-effort des MR Kage Bunshin obsolètes
+            mr_repo: mr_repo.clone(),
         };
         create_router(shared_state.clone()).merge(create_git_router(git_state))
     } else {

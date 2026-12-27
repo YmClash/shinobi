@@ -238,6 +238,10 @@ pub struct SharedState {
     // ── Phase 42-pre V2 — Routage LLM dynamique 🧠🔌 ──────────────────
     /// Routeur LLM (fournisseurs configurés + routes par défaut du serveur).
     pub llm_router: Option<Arc<dyn domain::ports::llm_router::LlmRouter>>,
+
+    // ── Session 8 Ch3 — Journal d'audit par dépôt 📒 ─────────────────
+    /// Lecture/écriture des événements d'audit (`repo_audit_events`, owner-only).
+    pub repo_audit_repo: Arc<dyn domain::ports::repo_audit::RepoAuditRepository>,
 }
 
 // ── Phase 12A — Git Bridge HTTP ──────────────────────────────────────
@@ -292,6 +296,10 @@ pub struct GitHttpState {
     // ── Phase D2 — Protection de branche au push 🔒 ─────────────────
     /// Décision (domaine) + traçabilité des contournements owner.
     pub authorize_branch_push: Arc<application::use_cases::authorize_branch_push::AuthorizeBranchPushUseCase>,
+
+    // ── Session 8 Ch3 — Auto-fermeture des MR Kage Bunshin obsolètes ─
+    /// Repository des Merge Requests (best-effort dans le Sync Hook post-push).
+    pub mr_repo: Arc<dyn domain::ports::mr_repository::MrRepository>,
 
     /// Domaine fédéré de l'instance (ex: "forge.shinobi.dev").
     pub federation_domain: String,

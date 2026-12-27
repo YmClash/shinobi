@@ -91,6 +91,9 @@ impl MrRepository for MockMrRepo {
         let hit = m.is_open() && m.repository_id == *target_repo_id && m.source_repository_id.is_some();
         Ok(if hit { vec![m.clone()] } else { vec![] })
     }
+    async fn list_open_shadow_mrs_by_target(&self, _: &Uuid, _: &str) -> Result<Vec<MergeRequest>, DomainError> {
+        Ok(vec![])
+    }
     async fn save_review(&self, review: &MrReview) -> Result<(), DomainError> {
         self.reviews.lock().unwrap().push(review.clone());
         Ok(())

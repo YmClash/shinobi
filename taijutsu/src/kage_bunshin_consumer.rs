@@ -347,6 +347,9 @@ impl KageBunshinConsumer {
         // ── Phase D1 — Anti-boucle, garde de défense en profondeur ──
         // Le runner refuse déjà l'auto-heal (garde 1 + 2) ; on revérifie ici
         // au cas où une demande arriverait par un autre chemin (replay, outil).
+        // Session 8 Ch3 : conserver `parent.ref_name` pour cibler la branche réelle
+        // qui a échoué (au lieu d'une cible figée sur `default_branch`).
+        let mut parent_ref_name: Option<String> = None;
         if let Ok(Some(parent)) = pipeline_repo.find_by_id(&request.pipeline_id).await {
             if !parent.auto_heal_allowed() {
                 warn!(
@@ -360,6 +363,7 @@ impl KageBunshinConsumer {
                 }
                 return;
             }
+            parent_ref_name = parent.ref_name;
         }
 
         // ── Phase 42-pre-Fix — Garde d'idempotence (claim atomique) ──
@@ -517,12 +521,20 @@ impl KageBunshinConsumer {
                                 pipeline_publisher,
                             )
                             .await;
-                            // Phase 41-A4 : Créer la MR auto (Vegapunk Tweak #11)
-                            // Phase D1 — cible = branche par défaut du dépôt.
+                            // Phase 41-A4 + Session 8 Ch3 (Garde-fou #2) :
+                            // Cible = `parent.ref_name` vérifiée dans `list_refs`,
+                            // avec repli sur `repository.default_branch` (jamais tag/SHA/shadow).
+                            let target_branch = application::use_cases::shadow_branch_cleanup::resolve_existing_heal_target_branch(
+                                vcs_engine,
+                                &request.repository_id,
+                                parent_ref_name.as_deref(),
+                                &repository.default_branch,
+                            )
+                            .await;
                             match Self::create_heal_mr(
                                 request,
                                 &shadow_branch,
-                                &repository.default_branch,
+                                &target_branch,
                                 &diagnosis,
                                 mr_repo,
                                 actor_repo,
@@ -538,6 +550,19 @@ impl KageBunshinConsumer {
                                         "🥷✨ MR auto-heal #{} créée par Sensei (Phase 41-A4)",
                                         mr.number
                                     );
+                                    // Session 8 Ch3 — Auto-fermer les anciennes MR Kage Bunshin
+                                    // ouvertes sur la même branche cible et purger leurs branches shadow.
+                                    application::use_cases::shadow_branch_cleanup::close_obsolete_shadow_mrs(
+                                        mr_repo,
+                                        vcs_engine,
+                                        &request.repository_id,
+                                        &mr.target_branch,
+                                        Some(mr.id),
+                                        mr.author_id,
+                                        Some(i64::from(mr.number)),
+                                        "superseded_by_new_heal",
+                                    )
+                                    .await;
                                     // Phase 42-pre-Fix : notifier les humains concernés (cloche Makimono)
                                     Self::notify_heal_mr(
                                         request,
@@ -566,8 +591,16 @@ impl KageBunshinConsumer {
                                 Err(e) => {
                                     warn!(
                                         error = %e,
-                                        "⚠️ MR auto-heal non créée (le heal a quand même réussi)"
+                                        branch = %shadow_branch,
+                                        "⚠️ MR auto-heal non créée — purge de la branche shadow orpheline"
                                     );
+                                    // Session 8 Ch3 : ne jamais laisser une branche shadow orpheline sans MR.
+                                    application::use_cases::shadow_branch_cleanup::cleanup_orphan_shadow_branch(
+                                        vcs_engine,
+                                        &request.repository_id,
+                                        &shadow_branch,
+                                    )
+                                    .await;
                                     format!(
                                         "[kage-bunshin] ✅ Heal réussi (branche {shadow_branch}) — MR non créée : {e}"
                                     )
@@ -958,7 +991,7 @@ impl KageBunshinConsumer {
     async fn create_heal_mr(
         request: &KageBunshinRequest,
         shadow_branch: &str,
-        default_branch: &str,
+        target_branch: &str,
         diagnosis: &str,
         mr_repo: &dyn MrRepository,
         actor_repo: &dyn ActorRepository,
@@ -990,13 +1023,12 @@ impl KageBunshinConsumer {
         ));
 
         // Branche source = shadow_branch (créée par le heal)
-        // Branche cible = branche par défaut du dépôt (Phase D1 — n'est plus
-        // codée en dur à "main" ; repli "main" si la valeur est vide).
+        // Branche cible = `parent.ref_name` vérifiée (Session 8 Ch3), repli "main" si vide.
         let source_branch = shadow_branch.to_string();
-        let target_branch = if default_branch.trim().is_empty() {
+        let target_branch = if target_branch.trim().is_empty() {
             "main".to_string()
         } else {
-            default_branch.to_string()
+            target_branch.to_string()
         };
 
         // 3. Numéro atomique

@@ -1066,6 +1066,40 @@ async fn sync_hook_post_push(
         .filter(|r| !r.is_delete() && r.ref_name.starts_with("refs/heads/"))
         .collect();
 
+    // 2b. Session 8 Ch3 (Garde-fou #3) — Branches supprimées (`new_oid` nul) :
+    //     auto-fermer en best-effort les MR Kage Bunshin ciblant ces branches.
+    let deleted_branches: Vec<&PushedRef> = pushed_refs
+        .iter()
+        .filter(|r| r.is_delete() && r.ref_name.starts_with("refs/heads/"))
+        .collect();
+    for deleted_ref in &deleted_branches {
+        let branch_name = domain::entities::pipeline::normalize_branch(&deleted_ref.ref_name);
+        if !branch_name.is_empty() && !domain::entities::pipeline::is_shadow_branch(branch_name) {
+            application::use_cases::shadow_branch_cleanup::close_obsolete_shadow_mrs(
+                state.mr_repo.as_ref(),
+                state.vcs_engine.as_ref(),
+                &repo_id,
+                branch_name,
+                None,
+                domain::entities::actor::SYSTEM_ACTOR_ID,
+                None,
+                "target_branch_deleted",
+            )
+            .await;
+        }
+    }
+
+    // Si le push ne contenait que des suppressions de branches (aucune création/MAJ),
+    // ne pas déclencher le fallback `resolve_git_head()` qui créerait une opération fantôme.
+    if refs_to_process.is_empty() && !deleted_branches.is_empty() {
+        info!(
+            repo_id = %repo_id,
+            deleted_count = deleted_branches.len(),
+            "Sync Hook: suppression de branche(s) traitée proprement"
+        );
+        return Ok(());
+    }
+
     // 3. Fallback : si aucune ref extractible, utiliser resolve_git_head()
     //    (ne devrait pas arriver, mais securite pour les cas limites)
     if refs_to_process.is_empty() {
@@ -1385,6 +1419,24 @@ async fn sync_hook_process_single_ref(
                 );
             }
         });
+    }
+
+    // 8b. Session 8 Ch3 (Garde-fou #3) — Best-effort : auto-fermer les MR
+    //     Kage Bunshin ouvertes ciblant `branch_name` (désormais obsolètes)
+    //     et purger leurs branches shadow. Ne fait jamais échouer le Sync Hook.
+    let normalized_branch = domain::entities::pipeline::normalize_branch(branch_name);
+    if !normalized_branch.is_empty() && !domain::entities::pipeline::is_shadow_branch(normalized_branch) {
+        application::use_cases::shadow_branch_cleanup::close_obsolete_shadow_mrs(
+            state.mr_repo.as_ref(),
+            state.vcs_engine.as_ref(),
+            &repo_id,
+            normalized_branch,
+            None,
+            domain::entities::actor::SYSTEM_ACTOR_ID,
+            None,
+            "target_branch_updated",
+        )
+        .await;
     }
 
     // 9. Phase 40 — Jutsu Runner : Trigger pipeline si jutsu.yml present 🥷⚡

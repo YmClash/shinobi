@@ -388,6 +388,35 @@ impl MrRepository for PostgresMrRepository {
         rows.into_iter().map(row_to_mr).collect()
     }
 
+    #[instrument(skip(self))]
+    async fn list_open_shadow_mrs_by_target(
+        &self,
+        repo_id: &Uuid,
+        target_branch: &str,
+    ) -> Result<Vec<MergeRequest>, DomainError> {
+        // Session 8 Ch3 — MR auto-heal intra-repo ouvertes ciblant `target_branch`.
+        // Ne remonte jamais les MR humaines ni cross-repo (filtre strict `kage-bunshin/%`).
+        let rows = sqlx::query(
+            "SELECT id, repository_id, author_id, number, title, description, \
+             source_branch, target_branch, status::text, merged_by, merged_at, \
+             closed_at, created_at, updated_at, source_repository_id \
+             FROM merge_requests \
+             WHERE repository_id = $1 \
+               AND status = 'open' \
+               AND source_repository_id IS NULL \
+               AND target_branch = $2 \
+               AND source_branch LIKE 'kage-bunshin/%' \
+             ORDER BY number ASC",
+        )
+        .bind(repo_id)
+        .bind(target_branch)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::Persistence(e.to_string()))?;
+
+        rows.into_iter().map(row_to_mr).collect()
+    }
+
     // ── Reviews ─────────────────────────────────────────────────────────
 
     #[instrument(skip(self, review), fields(review_id = %review.id, mr_id = %review.mr_id))]

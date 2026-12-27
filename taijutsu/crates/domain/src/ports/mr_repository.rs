@@ -100,6 +100,18 @@ pub trait MrRepository: Send + Sync {
         target_repo_id: &Uuid,
     ) -> Result<Vec<MergeRequest>, DomainError>;
 
+    /// Session 8 Ch3 — MR intra-repo **ouvertes** issues de Kage Bunshin
+    /// (`source_branch LIKE 'kage-bunshin/%'`, `source_repository_id IS NULL`)
+    /// ciblant `target_branch` dans `repo_id`.
+    ///
+    /// Utilisé pour auto-fermer les MR auto-heal obsolètes lors d'un nouveau heal
+    /// ou d'une mise à jour/suppression de la branche cible.
+    async fn list_open_shadow_mrs_by_target(
+        &self,
+        repo_id: &Uuid,
+        target_branch: &str,
+    ) -> Result<Vec<MergeRequest>, DomainError>;
+
     // ── Reviews ─────────────────────────────────────────────────────────
 
     /// Persiste une review.
