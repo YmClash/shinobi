@@ -4,7 +4,7 @@
     ███████╗██╗  ██╗██╗███╗   ██╗ ██████╗ ██████╗ ██╗<br/>
     ██╔════╝██║  ██║██║████╗  ██║██╔═══██╗██╔══██╗██║<br/>
     ███████╗███████║██║██╔██╗ ██║██║   ██║██████╔╝██║<br/>
-    ╚════██║██╔══██║██║██║╚██╗██║██║   ██║██╔══██╗██║<br/>
+    ╚════██║██╔══██║██║██║╚██╗██║██║   ██║██████╔╝██║<br/>
     ███████║██║  ██║██║██║ ╚████║╚██████╔╝██████╔╝██║<br/>
     ╚══════╝╚═╝  ╚═╝╚═╝╚═╝  ╚═══╝ ╚═════╝ ╚═════╝ ╚═╝<br/>
   </strong>
@@ -14,9 +14,9 @@
   <a href="#-quickstart"><img src="https://img.shields.io/badge/Rust-1.96+-orange?logo=rust" alt="Rust"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue" alt="License"></a>
   <a href="#-architecture"><img src="https://img.shields.io/badge/Architecture-Hexagonal-purple" alt="Architecture"></a>
-  <a href="#-ai-triad"><img src="https://img.shields.io/badge/AI-Triad%20(3%20Agents)-green" alt="AI"></a>
+  <a href="#-ai-triad--agent-hub"><img src="https://img.shields.io/badge/AI-Swarm%20%2B%20Triad-green" alt="AI"></a>
   <a href="#-federation"><img src="https://img.shields.io/badge/Federation-ActivityPub%20%2F%20ForgeFed-pink" alt="Federation"></a>
-  <a href="#%EF%B8%8F-native-cicd--jutsu-runner--kage-bunshin"><img src="https://img.shields.io/badge/CI%2FCD-Jutsu%20%2B%20Kage%20Bunshin-red" alt="CI/CD"></a>
+  <a href="#%EF%B8%8F-native-cicd--jutsu-runner--kage-bunshin--swarm"><img src="https://img.shields.io/badge/CI%2FCD-Jutsu%20%2B%20Kage%20Bunshin%20%2B%20Swarm-red" alt="CI/CD"></a>
   <a href="https://jjshinobi.dev"><img src="https://img.shields.io/badge/Live-jjshinobi.dev-black" alt="Live"></a>
 </p>
 
@@ -24,79 +24,85 @@
 
 ## 🥷 What is Shinobi?
 
-**Shinobi** is an experimental, next-generation **federated code forge** designed from the ground up for **human and AI collaboration**. It combines a Jujutsu-powered VCS, a complete project management suite (Merge Requests, Issues, Labels, Forks), a **native CI/CD runner with AI auto-healing**, a federated identity layer (ActivityPub/ForgeFed), and a triad of AI agents — all in a single, self-hostable platform.
+**Shinobi** is an experimental, next-generation **federated code forge** designed from the ground up for **human and AI collaboration**. It combines a Jujutsu-powered VCS, a complete project management suite (Merge Requests, Issues, Labels, Forks), a **native CI/CD runner with AI auto-healing and a multi-agent review tribunal**, strict **governance & AI privacy controls** (Merge Guards, atomic Branch Protection, owner Audit Log, Global Privacy Shield), a federated identity layer (ActivityPub/ForgeFed), and an AI context CLI (**ANBU**) — all in a single, self-hostable platform.
 
 ### Key Capabilities
 
 | Feature | Description |
 |---------|-------------|
-| 🧬 **Semantic Code Memory** | Every commit is chunked via Tree-sitter and vectorized (Nomic 256d) for similarity search |
-| 🤖 **AI Triad** | Tensai (RAG archivist), Oracle (code reviewer), Sensei (chat mentor SSE + CI healer) |
-| ⚡ **Jutsu Runner** | Native CI/CD — `jutsu.yml` at repo root, Docker stages (bollard), DAG `requires`, triggered on `git push` |
-| ⚔️ **Kage Bunshin** | AI auto-healing CI/CD — Sensei diagnoses a failing stage, patches it, verifies in a shadow run, opens an MR |
-| 🪝 **Chakra Webhooks** | Kafka→HTTP delivery, HMAC-SHA256, CloudEvents headers, SSRF guard, exponential retry |
-| ⚔️ **Merge Requests** | Full lifecycle (create, review, approve, merge FF/Squash) + **cross-repo MR** from forks |
+| 🧬 **Semantic Code Memory** | Every commit is chunked via Tree-sitter (5 languages) and vectorized (Nomic ONNX 256d) for RAG search |
+| 🤖 **AI Triad & Agent Hub** | Tensai (RAG archivist), Oracle (commit reviewer), Sensei (SSE mentor + CI healer) — provider-agnostic (`Ollama`, `Gemini`, `OpenAI`, `DeepSeek`, `vLLM`) with per-repo routing & Global Privacy Shield (`allow_external_llm`) |
+| ⚡ **Jutsu Runner** | Native CI/CD — `jutsu.yml` at repo root, Docker stages (`bollard`), DAG `requires`, triggered on `git push` & MR |
+| ⚔️ **Kage Bunshin** | AI auto-healing CI/CD — diagnoses failing stage, patches in shadow workspace, re-runs Docker, opens MR targeting `parent.ref_name`, auto-closes superseded shadow MRs & purges shadow branches |
+| 🐝 **Swarm Tribunal** | 3-judge AI MR review (**Sannin · Oracle · Ronin**), `strict`/`majority`/`advisory` consensus, `jutsu/swarm` status, clickable `file:line` findings, shared `related_context` (up to 6 related files) |
+| 🛡️ **Governance & Security** | **Merge Guards** (`ci_guard_mode` + `swarm_veto_blocks`), atomic push **Branch Protection** (`protected_branches`), strict human-owner **Audit Log** (`Settings → 📒 Audit Log`), `HttpOnly` JWT cookies + CSRF guard, `404` anti-oracle private repos |
+| 🪝 **Chakra Webhooks** | Kafka→HTTP delivery, HMAC-SHA256, CloudEvents 1.0, SSRF guard, Redis exponential retry, Makimono CRUD |
+| ⚔️ **Merge Requests** | Full lifecycle (create, review, approve, merge FF/Squash, safe Markdown) + **cross-repo MR** from forks |
 | 🍴 **Forks** | Local forks + **federated forks** (`Offer(Fork)` → `Accept(Offer)`) |
-| 🎯 **Issues & Labels** | Unified `#ID` counter (shared MR/Issue), colored labels M:N, timeline, @mentions |
-| 🔔 **Notifications** | In-app bell, MR/Review/Merge/Mention events, grouped by date |
-| 🌍 **ActivityPub Federation** | WebFinger + NodeInfo + Inbox/Outbox + HTTP Signatures + federated `@user@domain` mentions |
-| 🔀 **Git Smart HTTP** | `git`/`jj` push/pull/clone with PAT authentication and multi-tenant isolation |
-| 🥷 **ANBU CLI** | AI checkpoint capture (Antigravity/Copilot → IPFS) + pipeline control from the terminal |
-| 🎨 **4 Themes** | Ninja (dark), Cyberpunk (neon), Glass (blur), Scroll (parchment) |
+| 🎯 **Issues & Labels** | Unified `#ID` counter (shared MR/Issue), repo-scoped colored labels M:N, timeline, AST-aware `@mentions` |
+| 🔔 **Notifications** | In-app bell, MR/Review/Merge/Mention/Auto-Heal events, grouped by date |
+| 🌍 **ActivityPub Federation** | WebFinger + NodeInfo 2.1 + Inbox/Outbox + RSA-2048 HTTP Signatures + Signed Fetch + federated `@user@domain` mentions |
+| 🔀 **Git Smart HTTP** | `git`/`jj` push/pull/clone with PAT auth, gzip support, multi-tenant isolation & Makimono `*.git` proxy |
+| 🥷 **ANBU CLI** | AI checkpoint capture (Antigravity/Copilot → IPFS Merkle DAG) + remote/local `anbu jutsu` pipeline control |
+| 🎨 **4 Themes** | Ninja (dark), Cyberpunk (neon), Glass (blur), Scroll (parchment with WCAG AA+ contrast & dual-theme Shiki) |
 
 ---
 
 ## 🏗️ Architecture
 
-Shinobi follows **Hexagonal Architecture** (Ports & Adapters) with strict dependency inversion across 5 Rust crates, a Next.js frontend and a standalone CLI.
+Shinobi follows **Hexagonal Architecture** (Ports & Adapters) with strict dependency inversion across 5 Rust crates, a Next.js 16 frontend, and a standalone CLI.
 
-> 📐 **Detailed Mermaid diagrams** are available in [`Docs/schema_V3/`](./Docs/schema_V3/) — global architecture, hexagonal layers, Docker infrastructure, database ERD, E2E pipeline, federation flows and cross-repo MR lifecycle.
+> 📐 **Detailed Mermaid diagrams** are available in [`Docs/schema_V3/`](./Docs/schema_V3/) — global architecture, hexagonal layers, Docker infrastructure, database ERD, E2E pipeline, federation flows, and cross-repo MR lifecycle.
 
 ```
-┌───────────────────────────────────────────────────────────────────────┐
-│               📜 MAKIMONO — Frontend [Next.js 16 + Bun]              │
-│  35 routes · 4 themes · SWR polling · Jutsus ⚡ dashboard · HealPanel │
-├───────────────────────────────────────────────────────────────────────┤
-│               🧠 TAIJUTSU — Core Engine [Rust + Axum + Tokio]        │
-│                                                                       │
-│  🌐 REST (84+ routes)  ⚡ gRPC (7 RPCs)  🔀 Git HTTP (3 endpoints)  │
-│  🔐 Auth (JWT + PAT + GitHub OAuth + RBAC · 3 layers)                │
-│  ⚙️  50+ Use Cases · Service Accounts (bots IA first-class)          │
-│  🔄 7 Workers: Purge · Inbox · Chakra ×2 · Jutsu · Kage Bunshin · …  │
-├────────────┬──────────┬─────────────┬──────────┬─────────────────────┤
-│ 💾 Fūinjutsu│ 🐝 Genjutsu│ 📨 Nen      │ 📁 VCS    │ 🤖 Triade IA       │
-│ PostgreSQL │ IPFS Kubo│ Kafka KRaft │ jj-lib   │ Tensai+Oracle+Sensei│
-│ + pgvector │ Merkle   │ VCS · Chakra│ 100%     │ 2× Ollama + Nomic  │
-│ + Redis    │ DAG IPLD │ Jutsu · KB  │ natif    │ ONNX 256d          │
-├────────────┴──────────┴─────────────┴──────────┴─────────────────────┤
-│        ⚡ JUTSU RUNNER + ⚔️ KAGE BUNSHIN — Native CI/CD (bollard)     │
-│  jutsu.yml · Docker stages · log sanitization · shadow re-run · MR   │
-├───────────────────────────────────────────────────────────────────────┤
-│            🌍 FÉDÉRATION — ActivityPub / ForgeFed                     │
-│  WebFinger · NodeInfo 2.1 · RSA-2048 Signatures · Signed Fetch       │
-│  FanoutService (Semaphore 10) · InboxWorker (FIFO, Poison Pill safe) │
-├───────────────────────────────────────────────────────────────────────┤
-│            👁️ DŌJUTSU — Observabilité                                │
-│  Prometheus (scrape 15s) · Grafana (17 panels, 4 sections)           │
-└───────────────────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────────────┐
+│             📜 MAKIMONO — Frontend [Next.js 16.4 + React 19 + Bun]      │
+│  4 themes · Shiki dual-theme · inFlight cache · Jutsus ⚡ · HealPanel   │
+│  🐝 Council · Settings (General / Webhooks / Audit Log) · *.git proxy   │
+├─────────────────────────────────────────────────────────────────────────┤
+│             🧠 TAIJUTSU — Core Engine [Rust 1.96 + Axum 0.8 + Tokio]    │
+│                                                                         │
+│  🌐 REST API · ⚡ gRPC (7 RPCs) · 🔀 Git Smart HTTP (Branch Protection) │
+│  🔐 Auth: HttpOnly Cookie + CSRF + PAT + GitHub OAuth (GETDEL) + RBAC   │
+│  ⚙️  Use Cases · Service Accounts (first-class AI bots) · Privacy Shield│
+│  🔄 Workers: Purge · Inbox · Chakra ×2 · Jutsu · Kage Bunshin (+WD) ·   │
+│              Swarm Tribunal (+Watchdog)                                 │
+├────────────┬──────────┬──────────────┬──────────┬───────────────────────┤
+│ 💾 Fūinjutsu│ 🐝 Genjutsu│ 📨 Nen       │ 📁 VCS    │ 🤖 AI & Agent Hub     │
+│ PostgreSQL │ IPFS Kubo│ Kafka KRaft  │ jj-lib   │ Tensai · Oracle ·     │
+│ + pgvector │ Merkle   │ VCS · Chakra │ 100%     │ Sensei · Swarm (3)    │
+│ + Redis 8  │ DAG IPLD │ Jutsu · KB · │ natif    │ Ollama / Gemini /     │
+│ (40 mig.)  │          │ Swarm        │ (lazy)   │ OpenAI/DeepSeek/vLLM  │
+├────────────┴──────────┴──────────────┴──────────┴───────────────────────┤
+│   ⚡ JUTSU RUNNER + ⚔️ KAGE BUNSHIN + 🐝 SWARM — Native CI/CD & Review  │
+│  jutsu.yml · Docker stages · shadow re-run · 3-judge tribunal · Guards  │
+├─────────────────────────────────────────────────────────────────────────┤
+│             🌍 FÉDÉRATION — ActivityPub / ForgeFed                      │
+│  WebFinger · NodeInfo 2.1 · RSA-2048 Signatures · Signed Fetch          │
+│  FanoutService (Semaphore 10) · InboxWorker (FIFO, Poison Pill safe)    │
+├─────────────────────────────────────────────────────────────────────────┤
+│             👁️ DŌJUTSU — Observabilité                                  │
+│  Prometheus (scrape 15s) · Grafana (17 panels, 4 sections)              │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
 | Subsystem | Name | Technology | Purpose |
 |-----------|------|------------|---------|
-| Core Engine | **Taijutsu** | Rust, Axum, Tonic, Tokio | Backend — REST + gRPC + Git HTTP, auth, DI |
-| VCS Engine | — | jj-lib 0.41 (GitBackend) | Multi-tenant atomic commits, diff, fork remotes — zero `git` CLI |
-| AI & Semantics | **Tensai** | Tree-sitter, Nomic, pgvector | Chunking (5 langs), embedding (256d), RAG search |
-| AI Review | **Oracle** | Ollama, Granite3 2B | Automated code review with scoring |
-| AI Chat & Healing | **Sensei** | Ollama, SmolLM2 1.7B | SSE chat mentor + Kage Bunshin diagnosis |
-| CI/CD | **Jutsu Runner** | bollard (Docker API), Kafka | `jutsu.yml` pipelines, commit statuses |
-| Auto-Healing | **Kage Bunshin** | Sensei + shadow workspace | Patch hunks → shadow re-run → auto MR |
-| Webhooks | **Chakra** | Kafka, Redis ZSET, HMAC | Outgoing event delivery with retry |
-| Database | **Fūinjutsu** | PostgreSQL 17, pgvector, Redis 8 | 30 migrations, HNSW vector index, caching |
+| Core Engine | **Taijutsu** | Rust 1.96, Axum 0.8, Tonic 0.14, Tokio | Backend — REST + gRPC + Git Smart HTTP, auth, DI |
+| VCS Engine | — | `jj-lib` 0.41 (GitBackend) | Multi-tenant lazy-open VCS, atomic commits, diff, fork remotes (5 s cooldown) — zero `git` CLI |
+| AI & Semantics | **Tensai** | Tree-sitter 0.25, Nomic ONNX, pgvector | Chunking (5 langs), embedding (256d), RAG search |
+| AI Review | **Oracle** | Ollama (Granite3 2B) / Agent Hub | Automated commit review with `related_context` & scoring |
+| AI Chat & Healing | **Sensei** | Ollama (SmolLM2 1.7B) / Agent Hub | SSE chat mentor + Kage Bunshin CI auto-healing |
+| AI MR Tribunal | **Swarm** | Sannin · Oracle · Ronin (`LlmRegistry`) | Parallel 3-judge MR review, consensus, `jutsu/swarm` status |
+| CI/CD | **Jutsu Runner** | `bollard` (Docker API), Kafka | `jutsu.yml` pipelines, commit statuses, Fūinjutsu log sanitization |
+| Auto-Healing | **Kage Bunshin** | Sensei + shadow workspace + Watchdog | Patch hunks → shadow re-run → auto MR (`parent.ref_name`) + auto-close & shadow cleanup |
+| Webhooks | **Chakra** | Kafka, Redis ZSET, HMAC-SHA256 | Outgoing CloudEvents 1.0 delivery with SSRF guard & retry |
+| Database | **Fūinjutsu** | PostgreSQL 17, pgvector, Redis 8 | **40 migrations**, HNSW vector index, `repo_audit_events`, OAuth `GETDEL` |
 | Storage | **Genjutsu** | IPFS Kubo | Content-addressable Merkle DAG + AI artifacts |
-| Events | **Nen** | Apache Kafka (KRaft) | Async event propagation (VCS, webhooks, pipelines, healing) |
-| Federation | — | ActivityPub, ForgeFed | WebFinger, Inbox/Outbox, HTTP Signatures, federated forks |
-| CLI | **ANBU** | Rust standalone binary | AI checkpoint capture & sync + `anbu jutsu` |
-| Frontend | **Makimono** | Next.js 16, Bun 1.3.8 | 35 routes, 4 themes, SWR, Shiki |
+| Events | **Nen** | Apache Kafka (KRaft) | Async event bus (VCS, webhooks, pipelines, healing, swarm) with adaptive `max.poll.interval.ms` |
+| Federation | — | ActivityPub, ForgeFed | WebFinger, Inbox/Outbox, HTTP Signatures, federated forks & mentions |
+| CLI | **ANBU** | Rust standalone binary (`anbu.exe`) | AI checkpoint capture & sync + `anbu jutsu` (9 commands, 37 tests) |
+| Frontend | **Makimono** | Next.js 16.4.6, React 19.2.4, Bun 1.3.8 | App Router, 4 themes, Shiki 4.6, safe Markdown (`react/no-danger`), Settings & Audit Log |
 | Monitoring | **Dōjutsu** | Prometheus + Grafana | 17 panels, 4 dashboard sections |
 
 ### Workspace Structure
@@ -104,49 +110,54 @@ Shinobi follows **Hexagonal Architecture** (Ports & Adapters) with strict depend
 ```
 shinobi/
 ├── README.md
-├── LICENSE                             # MIT
-├── CODEX_BOARD.md                      # Architecture journal Vol. I   (Phases 1 → 12A)
-├── CODEX_BOARD_1.md                    # Architecture journal Vol. II  (Phases 6B → 38B)
-├── CODEX_BOARD_2.md                    # Architecture journal Vol. III (Phases 37E → 41-C)
-├── docker-compose.prod.yml             # Prod (11 services, Cloudflare Tunnel)
-├── Docs/
-│   ├── jutsu-runner.md                 # Native CI/CD reference
-│   ├── kage-bunshin.md                 # Auto-healing reference
-│   ├── kage-bunshin-walkthrough.md     # Implementation walkthrough (Phase 41)
-│   ├── ci-cd-integration.md            # External CI (Drone / Woodpecker / Jenkins)
-│   ├── test-e2e-scenario.md            # End-to-end user test scenario
-│   ├── FORGE_COMPARISON.md             # Shinobi vs other forges
-│   ├── examples/jutsu.yml              # Example pipeline
-│   └── schema_V1/ · schema_V2/ · schema_V3/   # Mermaid diagrams
+├── LICENSE                                  # MIT
+├── CODEX_BOARD.md                           # Architecture journal Vol. I   (Phases 1 → 12A-Fix)   [local]
+├── CODEX_BOARD_1.md                         # Architecture journal Vol. II  (Phases 6B → 38B+37D)  [local]
+├── CODEX_BOARD_2.md                         # Architecture journal Vol. III (Phases 37E → Session 8)[local]
+├── CODEX_BOARD_3.md                         # Architecture journal Vol. IV  (Phase 44+)            [local]
+├── docker-compose.prod.yml                  # Prod (11 services, Cloudflare Tunnel)
+├── Docs/                                    # Technical docs, guides & E2E scripts [local]
+│   ├── jutsu-runner.md                      # Native CI/CD reference
+│   ├── kage-bunshin.md                      # Auto-healing V2 & lifecycle reference
+│   ├── kage-bunshin-walkthrough.md          # Implementation walkthrough
+│   ├── swarm.md                             # Swarm Tribunal, Merge Guards, Branch Protection & Audit Log
+│   ├── ci-cd-integration.md                 # External CI (Drone / Woodpecker / Jenkins + Service Accounts)
+│   ├── test-e2e-scenario.md                 # End-to-end user test scenario
+│   ├── test-e2e-d2-branch-protection.md     # Branch Protection E2E matrix
+│   ├── FORGE_COMPARISON.md                  # Shinobi vs other forges
+│   └── schema_V1/ · schema_V2/ · schema_V3/ # Mermaid diagrams
 │
-├── anbu/                               # ANBU CLI (standalone Rust crate)
-├── dojutsu/                            # Prometheus + Grafana provisioning
+├── anbu/                                    # ANBU CLI (standalone Rust crate)
+├── dojutsu/                                 # Prometheus + Grafana provisioning
 │
-├── makimono/                           # Frontend (Next.js 16 + Bun)
+├── makimono/                                # Frontend (Next.js 16.4 + React 19 + Bun)
 │   └── src/
-│       ├── app/                        # 35 routes (App Router)
-│       ├── components/                 # explorer, issue, MR, pipeline (StageRow, LogDrawer, HealPanel)…
-│       ├── hooks/                      # SWR hooks (use-api, use-mr, use-issues, use-pipelines…)
-│       ├── lib/                        # API clients, auth, cache, shiki
-│       └── styles/                     # CSS modules (issues, federation, mr, pipeline…)
+│       ├── app/                             # App Router (code, MRs, issues, jutsus, settings/{general,webhooks,audit}…)
+│       ├── components/                      # explorer, issue, mr, pipeline, swarm, settings (audit-log-card), profile (FediverseBadge)…
+│       ├── hooks/                           # SWR + inFlight-deduped hooks (use-cached-resource, use-auth, use-swarm…)
+│       ├── lib/                             # API clients, HttpOnly auth, cache, shiki, safe markdown, fediverse-address
+│       └── styles/                          # CSS modules (issues, federation, mr, pipeline, settings…)
 │
-└── taijutsu/                           # Cargo Workspace (5 crates + binary)
-    ├── Cargo.toml                      # Workspace root
-    ├── docker-compose.yml              # Dev (PG + Redis + Kafka + IPFS + Ollama)
-    ├── .env / .env.example             # Configuration
-    ├── proto/shinobi.proto             # gRPC schema (7 RPCs)
-    ├── migrations/                     # 30 SQL migrations (001 → 030)
+└── taijutsu/                                # Cargo Workspace (5 crates + binary)
+    ├── Cargo.toml                           # Workspace root (Edition 2024)
+    ├── docker-compose.yml                   # Dev (PG + Redis + Kafka + IPFS + Ollama ×2)
+    ├── .env / .env.example                  # Complete server configuration template
+    ├── proto/shinobi.proto                  # gRPC schema (7 RPCs)
+    ├── migrations/                          # 40 SQL migrations (001 → 040)
     ├── src/
-    │   ├── main.rs                     # Bootstrap + DI + Workers
-    │   ├── config.rs                   # Env vars loader
-    │   ├── jutsu_consumer.rs           # Pipeline Kafka consumer
-    │   └── kage_bunshin_consumer.rs    # Auto-healing Kafka consumer
+    │   ├── main.rs                          # Bootstrap + DI + Workers
+    │   ├── config.rs                        # Env vars loader + validation
+    │   ├── jutsu_consumer.rs                # Pipeline Kafka consumer
+    │   ├── kage_bunshin_consumer.rs         # Auto-healing Kafka consumer
+    │   ├── kage_bunshin_watchdog.rs         # Stale heal expiration watchdog
+    │   ├── swarm_consumer.rs                # Swarm Tribunal Kafka consumer
+    │   └── swarm_watchdog.rs                # Stale swarm run watchdog
     └── crates/
-        ├── domain/                     # Pure domain (0 tech deps) — entities, ports, errors
-        ├── application/                # 50+ use cases (orchestration)
-        ├── infrastructure/             # Adapters (PG, Kafka, IPFS, jj, Ollama, Docker, Federation)
-        ├── presentation/               # REST + gRPC + Git HTTP + SharedState
-        └── tensai/                     # Semantic chunker (Tree-sitter AST, 5 langs)
+        ├── domain/                          # Pure domain (0 tech deps) — entities, ports, policies, errors
+        ├── application/                     # Use cases (orchestration, RBAC, governance, shadow cleanup)
+        ├── infrastructure/                  # Adapters (PG, Redis, Kafka, IPFS, jj, LLM Hub, Docker, Federation)
+        ├── presentation/                    # REST (3-layer Bouclier + CSRF) + gRPC + Git Smart HTTP + SharedState
+        └── tensai/                          # Semantic chunker (Tree-sitter AST, 5 langs)
 ```
 
 ---
@@ -155,11 +166,11 @@ shinobi/
 
 | Service | Public URL | Local dev |
 |---------|-----------|-----------|
-| **Makimono** (UI) | [`https://jjshinobi.dev`](https://jjshinobi.dev) | `http://localhost:3001` |
+| **Makimono** (UI + API/Git proxy) | [`https://jjshinobi.dev`](https://jjshinobi.dev) | `http://localhost:3001` |
 | **Taijutsu** (API + Git) | `https://api.jjshinobi.dev` | `http://localhost:3000` |
-| **Git clone** | `https://api.jjshinobi.dev/{owner}/{repo}.git` | `http://localhost:3000/{owner}/{repo}.git` |
+| **Git clone** | `https://api.jjshinobi.dev/{owner}/{repo}.git` | `http://localhost:3000/{owner}/{repo}.git` *(or `:3001` via proxy)* |
 
-> Exposed through a **Cloudflare Tunnel**. The clone URL shown in the UI is configurable with `NEXT_PUBLIC_GIT_URL`.
+> Exposed through a **Cloudflare Tunnel**. The clone URL shown in the UI is configurable via `NEXT_PUBLIC_GIT_URL`. Actor profiles use `<FediverseBadge>` to prevent Cloudflare *Email Address Obfuscation* hydration mismatches.
 
 ---
 
@@ -171,7 +182,7 @@ shinobi/
 |------|---------|---------|
 | **Rust** | 1.96+ | [rustup.rs](https://rustup.rs/) |
 | **Docker** | 24+ | [docker.com](https://www.docker.com/) |
-| **Bun** | 1.3+ | [bun.sh](https://bun.sh/) |
+| **Bun** | 1.3.8+ | [bun.sh](https://bun.sh/) |
 | **Protoc** | 35+ | `winget install Google.Protobuf` |
 | **CMake** | 3.28+ | `winget install Kitware.CMake` |
 | **Jujutsu** *(optional)* | latest | [jj-vcs.github.io](https://jj-vcs.github.io/jj/) |
@@ -191,11 +202,13 @@ docker compose up -d
 docker compose ps   # Verify all services are healthy
 ```
 
-This starts **PostgreSQL** (pgvector, :5432), **Redis** (:6379), **Kafka** (KRaft, :9092), **IPFS Kubo** (:5001) and the **Ollama** instances.
+This starts **PostgreSQL** (`pgvector`, host `:5433` → container `:5432`), **Redis 8** (host `:6380` → `:6379`), **Kafka** (KRaft, `:9092`), **IPFS Kubo** (`:5001`), and the two **Ollama** instances (`:11435` Oracle/Swarm, `:11436` Sensei).
 
 > The Jutsu Runner talks to the **local Docker daemon** to execute pipeline stages — Docker must stay running.
 
-### 3. Run Migrations
+### 3. Run Migrations (001 → 040)
+
+SQLx runs migrations automatically at startup, or you can apply them manually:
 
 ```powershell
 # PowerShell (Windows)
@@ -235,17 +248,23 @@ cargo install --path .
 anbu setup     # interactive server + PAT configuration
 ```
 
-> 🧪 Want to try everything as a real user? Follow [`Docs/test-e2e-scenario.md`](./Docs/test-e2e-scenario.md) (6 acts, 35 checkpoints).
+> 🧪 Want to try everything as a real user? Follow [`Docs/test-e2e-scenario.md`](./Docs/test-e2e-scenario.md).
 
 ---
 
-## ⚡️ Native CI/CD — Jutsu Runner + Kage Bunshin
+## ⚡️ Native CI/CD — Jutsu Runner + Kage Bunshin + Swarm
 
-Drop a `jutsu.yml` at the root of any repository — every `git push` triggers a pipeline executed in Docker containers on the Shinobi host.
+Drop a `jutsu.yml` at the root of any repository — every `git push` triggers a Docker pipeline, failing stages can be auto-healed by **Kage Bunshin**, and Merge Requests can be reviewed by the **Swarm Tribunal**.
 
 ```yaml
-name: "Rust Pipeline with Auto-Heal"
-on: [push]                 # push | mr_created | tag
+name: "Rust Quality Gate"
+on: [push, mr_created]     # push | mr_created | tag
+
+swarm:
+  enabled: true            # 🐝 opt-in multi-agent MR review (read from target branch)
+  agents: [sannin, oracle, ronin]
+  consensus: strict        # strict | majority | advisory
+  auto_trigger: on_mr      # on_mr | after_stages
 
 stages:
   Build:
@@ -262,54 +281,62 @@ stages:
       - "cargo test --workspace"
 ```
 
-### ⚔️ Kage Bunshin (影分身) — the auto-healing flow
+### ⚔️ Kage Bunshin (影分身) — Auto-Healing V2
 
 ```
-Stage ❌ failure (kage_bunshin: true)
-  → stage = Healing, pipeline stays "running"
-  → Kafka: shinobi.jutsu.kage-bunshin → KageBunshinConsumer
-  → Sensei reads logs + targeted files → {diagnosis, hunks[], confidence}
-  → confidence ≥ 0.5 → apply hunks in an ephemeral shadow workspace
-  → shadow Docker re-run
-      ✅ exit 0  → Healed → auto MR by shinobi-sensei-bot
-      ❌ exit ≠0 → Failed (original code untouched)
-  → Makimono: ⚔️ badge + HealPanel (diagnosis, colored diff, confidence, MR link)
+Stage ❌ failure (kage_bunshin: true, Fail-Fast: 1 heal/pipeline)
+  → stage = Healing, remaining stages = Skipped, pipeline stays "running"
+  → Kafka: shinobi.jutsu.kage-bunshin (offset: earliest) → KageBunshinConsumer
+  → CAS claim_heal() → Sensei reads logs + targeted files → {diagnosis, hunks[], confidence}
+  → confidence ≥ 0.5 → apply hunks in ephemeral shadow workspace → shadow Docker re-run
+      ✅ exit 0  → Healed → push shadow branch kage-bunshin/* → auto MR (shinobi-sensei-bot)
+                   targeting real parent.ref_name + auto-close obsolete shadow MRs & purge old branches
+      ❌ exit ≠0 → Failed (original code untouched; orphan shadow branch purged if MR fails)
+  → FinalizePipelineUseCase (CAS) → commit status + pipeline_completed webhook
+  → Watchdog (60s tick) expires stale heals > KAGE_BUNSHIN_TIMEOUT_SECS
 ```
+
+### 🐝 Swarm Tribunal & 🛡️ Governance
+
+- **Swarm (`jutsu/swarm`)**: three judges (**Sannin** architecture, **Oracle** security, **Ronin** tests/edge-cases) review the MR diff, full modified files, and up to **6 related files** (`related_context`). **The Swarm judges — it never repairs.**
+- **Merge Guards (`Settings → General`)**: owner-only `ci_guard_mode` (`off | green_if_present | green_required`) and `swarm_veto_blocks`. Blocks merge with `409 Conflict` (owner bypass explicitly logged in timeline + webhook).
+- **Branch Protection (`Settings → General`)**: owner-only exact/prefix patterns (`main`, `release/*`). Atomic pre-write rejection in native Git `report-status` format; non-owners and AI agents must open an MR; owner bypasses (if enabled) are recorded in `repo_audit_events` and visible in **`Settings → 📒 Audit Log`** (strict human-owner only).
 
 ### Run pipelines from the terminal (ANBU)
 
 ```bash
 anbu jutsu trigger --ref main        # remote trigger on the Shinobi server
-anbu jutsu logs --last -f            # follow logs live (zero-flicker TUI)
+anbu jutsu logs --last -f            # follow logs live (zero-flicker ANSI TUI)
 anbu jutsu run --local               # run jutsu.yml locally via your Docker
 anbu jutsu run --local --dry-run     # validate the YAML only
 ```
 
-> 📚 Full references: [`Docs/jutsu-runner.md`](./Docs/jutsu-runner.md) · [`Docs/kage-bunshin.md`](./Docs/kage-bunshin.md) · [`Docs/ci-cd-integration.md`](./Docs/ci-cd-integration.md) (external CI via Commit Status API)
+> 📚 Full references: [`Docs/jutsu-runner.md`](./Docs/jutsu-runner.md) · [`Docs/kage-bunshin.md`](./Docs/kage-bunshin.md) · [`Docs/swarm.md`](./Docs/swarm.md) · [`Docs/ci-cd-integration.md`](./Docs/ci-cd-integration.md)
 
 ---
 
 ## 📡 API Overview
 
-### REST API — 84+ Routes (Port 3000)
+### REST API — 3-Layer Bouclier Global (Port 3000)
 
-| Category | Routes | Auth |
-|----------|--------|------|
+| Category | Routes | Auth & Visibility |
+|----------|--------|-------------------|
 | **System** | `GET /health`, `/api/v1/status`, `/metrics` | Public |
-| **Auth** | register, login, GitHub OAuth, PAT CRUD | Mixed |
-| **Repos** | CRUD, visibility, soft delete, clone URL, fork | Semi-Public / Private |
-| **Git HTTP** | info/refs, receive-pack, upload-pack | PAT (Basic Auth) |
-| **Operations** | create, list, get, diff, diff-content | Semi-Public / Private |
-| **Chunks** | search by name, semantic RAG search | Semi-Public |
-| **Merge Requests** | create (incl. cross-repo), list, get, review, merge, close, diff | Semi-Public / Private |
-| **Issues** | create, list, get, update, close, reopen, comment | Semi-Public / Private |
-| **Labels** | create, list, delete, assign, unassign | Semi-Public / Private |
-| **Pipelines** | list, detail, stages, trigger, **heals** | Semi-Public / Private |
-| **Commit Statuses** | report / list external CI statuses | PAT |
+| **Auth** | register, login, `POST /logout`, `GET /me`, GitHub OAuth (Redis `GETDEL`), PAT CRUD | Public / `HttpOnly` Cookie + CSRF / Bearer |
+| **Repos & Files** | CRUD, visibility, soft delete, fork, tree, blob, **`GET …/raw/{*rev}?path=…`** (10 MiB, anti-XSS) | Semi-Public (`404` on private) / Private |
+| **Settings & Audit** | `PATCH …/settings` (privacy, guards, branch protection, `llm_routes`), **`GET …/audit-events`** | Strict human owner-only (`403` collaborators & AI bots, `404` private) |
+| **Git Smart HTTP** | `info/refs`, `git-receive-pack` (Branch Protection + Sync Hook), `git-upload-pack` (gzip) | PAT (Basic Auth) |
+| **Operations** | create (`AuthUser`-derived author), list, get, diff, diff-content | Semi-Public (`404` private) / Write RBAC |
+| **Chunks** | search by name, semantic RAG search | Semi-Public (repo-visibility filtered) |
+| **Merge Requests** | CRUD (incl. cross-repo), review, merge (Merge Guards), close, diff, **`/merge-guard`**, **`/swarm`**, **`/swarm/runs`** | Semi-Public (`404` private) / Write RBAC |
+| **Issues & Labels** | CRUD, update, close, reopen, comment, repo-scoped labels | Semi-Public (`404` private) / Write RBAC |
+| **Pipelines** | list, detail, stages, trigger (write RBAC), heals | Semi-Public (`404` private) / Write RBAC |
+| **Commit Statuses** | report / list external CI statuses (`jutsu/*` reserved; Service Accounts supported) | PAT / Bearer |
+| **LLM Catalog** | `GET /api/v1/llm/providers` (logical provider IDs + defaults, zero secrets) | Private |
 | **Webhooks** | CRUD, deliveries, ping, regenerate secret | Private (owner) |
 | **Notifications** | list, unread count, mark read | Private |
-| **Sensei** | chat (SSE), models, warmup | Private |
-| **ANBU** | checkpoint upload, list, IPFS proxy | Private |
+| **Sensei** | chat (SSE), models, warmup | Private (Privacy Shield enforced) |
+| **ANBU** | checkpoint upload (fail-fast write RBAC + anti-IDOR), list, get, IPFS proxy | Private (`404` private/cross-repo) |
 | **Federation** | WebFinger, NodeInfo, Actor, Inbox, Outbox, Followers | Mixed |
 
 ### gRPC — Ninpo Protocol (Port 50051)
@@ -325,50 +352,34 @@ anbu jutsu run --local --dry-run     # validate the YAML only
 
 ---
 
-## 🤖 AI Triad
+## 🤖 AI Triad & Agent Hub
 
-Shinobi employs three specialized AI agents working in concert:
+Shinobi employs specialized AI agents working in concert:
 
 ```
-┌──────────────┐   ┌──────────────┐   ┌──────────────┐
-│   TENSAI     │   │   ORACLE     │   │   SENSEI     │
-│  Archiviste  │   │  Reviewer    │   │ Mentor+Healer│
-│ Nomic + RAG  │   │ Granite3 2B  │   │ SmolLM2 1.7B │
-│  (pgvector)  │   │   Ollama     │   │   Ollama     │
-│  Async Kafka │   │  Async Kafka │   │ SSE + Kafka  │
-└──────────────┘   └──────────────┘   └──────────────┘
+┌──────────────┐   ┌──────────────┐   ┌──────────────┐   ┌────────────────────┐
+│   TENSAI     │   │   ORACLE     │   │   SENSEI     │   │   SWARM TRIBUNAL   │
+│  Archiviste  │   │  Reviewer    │   │ Mentor+Healer│   │ Sannin·Oracle·Ronin│
+│ Nomic + RAG  │   │ Granite3 2B  │   │ SmolLM2 1.7B │   │ 3-Judge MR Review  │
+│  (pgvector)  │   │ +related_ctx │   │ SSE + Kage B.│   │ Consensus + Guards │
+└──────────────┘   └──────────────┘   └──────────────┘   └────────────────────┘
 ```
 
-| Agent | Model | Role | Interface |
-|-------|-------|------|-----------|
-| **Tensai** | Nomic-Embed-Text-v1.5 (ONNX, 256d) | Semantic chunking + vectorization + RAG | Kafka consumer |
-| **Oracle** | Granite3 Dense 2B (Ollama) | Automated code review, score 0–100 | Kafka consumer |
-| **Sensei** | SmolLM2 1.7B (Ollama) | Chat mentor with RAG context + Kage Bunshin CI diagnosis | SSE streaming + Kafka consumer |
+AI work is traceable: **ANBU** checkpoints are stored in IPFS and linked to commits via an `ai-checkpoint:{CID}` trailer, and AI bots (`shinobi-sensei-bot`, `shinobi-sannin-bot`, `shinobi-oracle-bot`, `shinobi-ronin-bot`) act as first-class **service accounts**.
 
-AI work is traceable: **ANBU** checkpoints are stored in IPFS and linked to commits via an `ai-checkpoint:{CID}` trailer, and Sensei's fixes are authored by a dedicated **service account** (`shinobi-sensei-bot`).
+### 🧠🔌 Agent Hub & 🔒 Global Privacy Shield
 
-### 🧠🔌 Agent Hub — Multi-provider LLMs
+Every LLM-powered task is **provider-agnostic** (hexagonal `LlmService` port). Ollama remains the local default (`format: "json"` preserved for small `2B–3B` models); remote providers are opt-in per task and overridable per repository:
 
-Every LLM-powered task is **provider-agnostic** (hexagonal `LlmService` port). Ollama remains the default; remote providers are opt-in per task:
+| Provider | Adapter | Classification |
+|----------|---------|----------------|
+| **Ollama** | `OllamaService` | Local default (`OLLAMA_NUM_CTX=8192`, serialized by `Semaphore(1)`) |
+| **Google Gemini** | `GeminiService` | External (`systemInstruction`, SSE via `?alt=sse`) |
+| **OpenAI / DeepSeek** | `OpenAiCompatibleService` | External (`/chat/completions`) |
+| **vLLM / LM Studio** | `OpenAiCompatibleService` | External (**fail-closed** — remote URL possible) |
 
-| Provider | Adapter | Notes |
-|----------|---------|-------|
-| **Ollama** | `OllamaService` | Local default (Oracle + Sensei instances) |
-| **Google Gemini** | `GeminiService` | System prompt mapped to `systemInstruction`, SSE via `?alt=sse` |
-| **OpenAI / DeepSeek / vLLM / LM Studio** | `OpenAiCompatibleService` | `/chat/completions`, `Bearer not-needed` when keyless |
-
-```bash
-# Offload Kage Bunshin (large context) to Gemini, keep chat & reviews local
-GEMINI_API_KEY=...
-GEMINI_MODEL=<current-gemini-model>   # required when the key is set
-LLM_ROUTE_KAGE_BUNSHIN=gemini          # ollama | gemini | openai | deepseek | vllm | auto
-LLM_ROUTE_SENSEI=ollama
-LLM_ROUTE_ORACLE=ollama
-```
-
-If a remote provider fails, the task **falls back to Ollama** automatically (for streaming, only before the first token, so a chat answer is never mixed from two models).
-
-> ⚠️ A remote route sends code (diffs, CI logs, files) to the third-party provider, **including private repositories**. A per-repository opt-in is planned.
+- **Global Privacy Shield (`allow_external_llm`, default `false`)**: enforced uniformly across Oracle, Sensei, Kage Bunshin, and Swarm (`llm_privacy::select_llm`). When disabled, no code or logs leave the host — remote routes automatically fall back to local Ollama (or skip cleanly if Ollama is unavailable).
+- **Per-Repo LLM Routing (`repositories.llm_routes`, migration `040`)**: repository owners can override routes per task (`default`, `oracle`, `sensei`, `kage_bunshin`, `sannin`, `ronin`) in **Settings → General → 🧠 LLM Routing**. For cross-repo MRs, both `llm_routes` and `allow_external_llm` are always read from the **target repository**.
 
 ### Semantic Search (RAG)
 
@@ -402,59 +413,44 @@ Shinobi implements **ActivityPub** and **ForgeFed** for decentralized code forge
 ## 🧪 Testing
 
 ```bash
-# Taijutsu
+# Taijutsu (use -j 2 on Windows MSVC to avoid LNK1102)
 cd taijutsu
-cargo test --workspace                 # Unit tests
-cargo test --workspace -- --ignored    # Integration tests (Docker required)
+cargo test --workspace --lib --bins -j 2    # Unit tests (648 passing, 0 warnings)
+cargo test --workspace -- --ignored         # Integration tests (Docker required)
 
 # ANBU
 cd ../anbu
-cargo test
+cargo test                                  # 37 passing
 
 # Makimono
 cd ../makimono
-npx tsc --noEmit
+bun test                                    # 40 passing
+bunx tsc --noEmit                           # 0 errors
+bun run lint                                # 0 errors, 0 warnings (react/no-danger enforced)
 ```
 
-**Current status:** 345 Taijutsu tests passing, 0 failed (incl. 44 Agent Hub tests, HTTP-mocked with `wiremock`) · ANBU 37 · TypeScript 0 errors.
+**Current status (HEAD `ba5994f`):** **725 tests passing · 0 failed · 0 warnings** (`648` Taijutsu · `40` Makimono · `37` ANBU) · `tsc` 0 · `eslint` 0.
 
 ---
 
 ## ⚙️ Configuration
 
-All configuration via environment variables (loaded from `.env`). Key variables:
+All server configuration is loaded from `taijutsu/.env` (see [`taijutsu/.env.example`](./taijutsu/.env.example) for the complete, commented list of all 70+ variables synchronized with `config.rs`). Key groups:
 
-| Variable | Description |
-|----------|-------------|
-| `DATABASE_URL` | PostgreSQL connection string |
-| `REDIS_URL` | Redis connection string |
-| `REST_PORT` | Axum HTTP server port (default: 3000) |
-| `GRPC_PORT` | Tonic gRPC port (default: 50051) |
-| `VCS_WORKSPACE_ROOT` | jj-lib multi-tenant storage path |
-| `JWT_SECRET` | Secret for JWT token signing |
-| `GITHUB_CLIENT_ID` / `SECRET` | GitHub OAuth credentials |
-| `KAFKA_BROKERS` | Kafka brokers (default: localhost:9092) |
-| `IPFS_API_URL` | IPFS Kubo RPC endpoint |
-| `OLLAMA_URL` / `OLLAMA_MODEL` | Oracle Ollama instance (local LLM) |
-| `SENSEI_OLLAMA_URL` / `SENSEI_OLLAMA_MODEL` | Sensei Ollama instance (local LLM, also Kage Bunshin's local fallback) |
-| `GEMINI_API_KEY` / `GEMINI_MODEL` | Gemini provider (model **required** when the key is set) |
-| `OPENAI_API_KEY` / `OPENAI_MODEL` / `OPENAI_BASE_URL` | OpenAI provider |
-| `DEEPSEEK_API_KEY` / `DEEPSEEK_MODEL` | DeepSeek provider (default model: `deepseek-chat`) |
-| `VLLM_BASE_URL` / `VLLM_MODEL` / `VLLM_API_KEY` | vLLM / LM Studio (OpenAI-compatible, URL incl. `/v1`) |
-| `LLM_ROUTE_ORACLE` / `LLM_ROUTE_SENSEI` / `LLM_ROUTE_KAGE_BUNSHIN` | Per-task route (defaults: `ollama` / `ollama` / `auto`) |
-| `LLM_FALLBACK_ENABLED` / `LLM_EXTERNAL_TIMEOUT_SECS` | Remote → Ollama fallback (default `true`) / remote timeout (default `120`) |
-| `FEDERATION_DOMAIN` | Public domain for ActivityPub (e.g. `api.jjshinobi.dev`) |
-| `FEDERATION_ENABLED` | Enable/disable federation features |
-| `EMBEDDING_ENABLED` | Enable/disable RAG embeddings |
-| `CHAKRA_ENABLED` / `CHAKRA_TOPIC` | Webhooks pipeline (default topic: `shinobi.events.webhooks`) |
-| `JUTSU_TOPIC` | Pipeline events topic (default: `shinobi.jutsu.pipeline`) |
-| `KAGE_BUNSHIN_ENABLED` | Enable AI auto-healing globally (default: `true`) |
-| `KAGE_BUNSHIN_TOPIC` | Healing topic (default: `shinobi.jutsu.kage-bunshin`) |
-| `KAGE_BUNSHIN_CONFIDENCE_THRESHOLD` | Minimum Sensei confidence to apply a patch (default: `0.5`) |
-| `KAGE_BUNSHIN_SHADOW_TIMEOUT_SECS` | Shadow re-run timeout (default: `120`) |
-| `NEXT_PUBLIC_GIT_URL` *(Makimono)* | Base URL shown for clone commands (default: `https://api.jjshinobi.dev`) |
-
-> See `taijutsu/.env.example` for the complete list.
+| Group | Key Variables |
+|-------|---------------|
+| **Core & Storage** | `DATABASE_URL`, `REDIS_URL`, `REST_PORT` (`3000`), `GRPC_PORT` (`50051`), `VCS_WORKSPACE_ROOT`, `IPFS_API_URL` |
+| **Auth & Security** | `JWT_SECRET`, `JWT_DURATION_SECS` (`604800`), `COOKIE_SECURE` (`auto\|true\|false`), `FRONTEND_URL`, `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` |
+| **Kafka & Tuning** | `KAFKA_BROKERS`, `KAFKA_TOPIC`, `KAFKA_ANALYSIS_TOPIC`, `KAFKA_MAX_POLL_INTERVAL_MS` *(auto by default)* |
+| **RAG & ONNX** | `EMBEDDING_ENABLED`, `EMBEDDING_DIMENSIONS` (`256`), `ONNX_THREADS` (`2`), `ONNX_BATCH_SIZE` (`32`) |
+| **Local LLMs** | `OLLAMA_URL` (`:11435`), `OLLAMA_MODEL`, `OLLAMA_NUM_CTX` (`8192`), `SENSEI_OLLAMA_URL` (`:11436`), `SENSEI_OLLAMA_MODEL` |
+| **Agent Hub** | `GEMINI_*`, `OPENAI_*`, `DEEPSEEK_*`, `VLLM_*`, `LLM_ROUTE_{ORACLE,SENSEI,KAGE_BUNSHIN,SANNIN,RONIN}`, `LLM_FALLBACK_ENABLED`, `LLM_EXTERNAL_TIMEOUT_SECS` |
+| **Chakra Webhooks** | `CHAKRA_ENABLED`, `CHAKRA_TOPIC`, `CHAKRA_CONSUMER_GROUP`, `CHAKRA_WORKER_COUNT` (`4`), `CHAKRA_MAX_WEBHOOKS_PER_REPO` (`20`), `CHAKRA_ALLOW_LOCAL` |
+| **Jutsu Runner** | `JUTSU_ENABLED`, `JUTSU_TOPIC`, `JUTSU_CONSUMER_GROUP`, `JUTSU_WORKER_COUNT` (`2`), `JUTSU_STAGE_TIMEOUT_SECS` (`600`), `JUTSU_PIPELINE_TIMEOUT_SECS` (`1800`) |
+| **Kage Bunshin** | `KAGE_BUNSHIN_ENABLED`, `KAGE_BUNSHIN_TOPIC`, `KAGE_BUNSHIN_CONSUMER_GROUP`, `KAGE_BUNSHIN_WORKER_COUNT` (`1`), `KAGE_BUNSHIN_SHADOW_TIMEOUT_SECS` (`120`), `KAGE_BUNSHIN_CONFIDENCE_THRESHOLD` (`0.5`), `KAGE_BUNSHIN_TIMEOUT_SECS` (`600`) |
+| **Swarm Tribunal** | `SWARM_ENABLED`, `SWARM_TOPIC`, `SWARM_CONSUMER_GROUP`, `SWARM_WORKER_COUNT` (`1`), `SWARM_AGENT_TIMEOUT_SECS` (`240`), `SWARM_RUN_TIMEOUT_SECS` (`600`) |
+| **Federation** | `FEDERATION_DOMAIN`, `FEDERATION_ENABLED` |
+| **Makimono** | `TAIJUTSU_URL`, `NEXT_PUBLIC_APP_URL`, `NEXT_PUBLIC_GIT_URL` *(default: `https://api.jjshinobi.dev`)* |
 
 ---
 
@@ -463,25 +459,25 @@ All configuration via environment variables (loaded from `.env`). Key variables:
 | Category | Technology |
 |----------|------------|
 | Language | Rust 1.96 (Edition 2024) |
-| Async Runtime | Tokio |
+| Async Runtime | Tokio 1.52 |
 | REST | Axum 0.8 |
 | gRPC | Tonic 0.14 + Protobuf |
-| Database | PostgreSQL 17 + pgvector + Redis 8 |
-| VCS Engine | jj-lib 0.41.0 (GitBackend, multi-tenant, native `jj_lib::git`) |
-| Event Bus | Apache Kafka (KRaft, rdkafka) |
+| Database | PostgreSQL 17 + pgvector + Redis 8 (40 SQLx migrations) |
+| VCS Engine | `jj-lib` 0.41.0 (GitBackend, multi-tenant, lazy `get_or_open`, native `jj_lib::git`) |
+| Event Bus | Apache Kafka (KRaft, `rdkafka`) |
 | Distributed Storage | IPFS Kubo (Merkle DAG IPLD) |
-| CI/CD Execution | bollard (Docker Engine API) |
-| AI Embeddings | fastembed (Nomic-Embed-Text-v1.5, ONNX 256d) |
-| AI LLMs | Ollama (Granite3 2B + SmolLM2 1.7B) + optional Gemini / OpenAI-compatible (DeepSeek, vLLM, LM Studio) |
+| CI/CD Execution | `bollard` (Docker Engine API) |
+| AI Embeddings | `fastembed` (Nomic-Embed-Text-v1.5, ONNX 256d) |
+| AI LLMs | Ollama (Granite3 2B + SmolLM2 1.7B) + optional Gemini / OpenAI / DeepSeek / vLLM |
 | Semantic Parsing | Tree-sitter 0.25 (Rust, TS, TSX, CSS, Python) |
-| Frontend | Next.js 16 (Turbopack) + Bun 1.3.8 |
-| Code Highlighting | Shiki 4.2 |
-| Auth | JWT + PAT + GitHub OAuth + RBAC + Service Accounts |
+| Frontend | Next.js 16.4.6 (Turbopack) + React 19.2.4 + TypeScript 5.9 + Bun 1.3.8 |
+| Code Highlighting & Markdown | Shiki 4.6 (dual theme) + `react-markdown` (no raw HTML, ESLint `react/no-danger` lock) |
+| Auth & Security | `HttpOnly` JWT cookie + CSRF guard + PAT + GitHub OAuth (`GETDEL`) + RBAC + Service Accounts |
 | Federation | ActivityPub + ForgeFed + HTTP Signatures (Draft-Cavage-12) |
 | Webhooks | HMAC-SHA256 + CloudEvents 1.0 |
-| Observability | tracing + Prometheus + Grafana (17 panels) |
-| Exposure | Cloudflare Tunnel (`jjshinobi.dev`) |
-| Error Handling | thiserror (domain) + anyhow (binary) |
+| Observability | `tracing` + Prometheus + Grafana (17 panels) |
+| Exposure | Cloudflare Tunnel (`jjshinobi.dev` / `api.jjshinobi.dev`) |
+| Error Handling | `thiserror` (domain) + `anyhow` (binary) |
 
 ---
 
@@ -489,55 +485,48 @@ All configuration via environment variables (loaded from `.env`). Key variables:
 
 | Decision | Rationale |
 |----------|-----------|
-| **Hexagonal Architecture** | Domain stays pure — no framework deps. Adapters are swappable. |
-| **jj-lib (not Git directly)** | First-class conflicts, anonymous branching, operation log — zero `git` subprocess in the VCS engine |
-| **Unified ticket counter** | Issues and MRs share `next_ticket_number` — `#ID` is unambiguous per repo |
-| **Native CI/CD** | `jutsu.yml` + Docker via bollard — no external runner required (external CI still supported via Commit Status API) |
-| **Dedicated healing topic** | Kage Bunshin runs on its own Kafka topic/consumer so slow LLM calls never block regular pipelines |
-| **Shadow workspace verification** | An AI patch is only proposed (as an MR) after it passes a real re-run — never pushed directly |
-| **Bots as first-class actors** | Sensei's fixes are authored by a service account — full provenance & RBAC |
-| **Nomic over MiniLM** | MTEB ~59.4 vs ~56.3, 8192 token context (16×), Matryoshka support |
-| **ONNX local (not API)** | Zero network latency, zero cost, offline-capable |
-| **pgvector HNSW** | No VACUUM required, consistent quality, O(log n) |
-| **Dual Ollama instances** | Oracle (review) and Sensei (chat/heal) run separately — zero contention |
-| **Provider-agnostic LLM port** | Per-task routing (Agent Hub) offloads heavy tasks to remote APIs without touching use cases; Ollama stays the fallback |
-| **3-layer auth** | Public / Semi-Public / Private — Bouclier Global enforced at router level |
-| **ActivityPub federation** | Decentralized, no vendor lock-in, interop with Mastodon/Forgejo |
-| **Fire-and-forget events** | Webhooks/notifications never block the business operation (graceful degradation) |
-| **Poison Pill protection** | Inbox Worker always marks activities as processed, even on error — prevents infinite loops |
-| **Manual mocks (no framework)** | Zero compile-time overhead, total control, zero macro magic |
+| **Hexagonal Architecture** | Domain stays pure — zero framework deps; adapters are swappable. |
+| **`jj-lib` native (lazy open)** | First-class conflicts, anonymous branching, operation log — zero `git` CLI subprocess, lazy `get_or_open` + 5 s fork-fetch cooldown. |
+| **Unified ticket counter** | Issues and MRs share `next_ticket_number` — `#ID` is unambiguous per repo. |
+| **Native CI/CD + dedicated topics** | `jutsu.yml` + Docker via `bollard`; Kage Bunshin & Swarm run on isolated Kafka topics with adaptive `max.poll.interval.ms`. |
+| **Swarm judges, never repairs** | Clear separation of responsibilities: Kage Bunshin proposes verified shadow-run MRs; the Swarm Tribunal only reviews & votes. |
+| **Global Privacy Shield (fail-closed)** | External LLMs (including `vllm`) are strictly opt-in per repo (`allow_external_llm = false` by default) and resolved on the target repo for cross-repo MRs. |
+| **`HttpOnly` cookie + targeted CSRF** | Zero client-readable JWT in Makimono (`localStorage` eliminated); `Sec-Fetch-Site` / `Origin` CSRF checks protect cookie mutations while keeping PAT/CLI & Git HTTP frictionless. |
+| **Anti-oracle private repos (`404`)** | Unauthorized reads/writes on private repositories return `404 Not Found` across all REST routes and cross-repo lookups. |
+| **Atomic Branch Protection & Owner Audit Log** | Push decisions happen before any Git write; owner bypasses are logged post-write in `repo_audit_events` and readable exclusively by the human owner. |
+| **Safe Markdown (`react/no-danger`)** | Zero raw HTML from LLMs or Markdown — enforced at lint time by ESLint. |
+| **Dual Ollama instances + ONNX local** | Oracle/Swarm and Sensei run separately with `Semaphore(1)` gating; embeddings run offline with bounded ONNX threads/batches. |
+| **Manual mocks (no framework)** | Zero compile-time overhead, full control, 648 fast Rust unit tests with 0 warnings. |
 
 ---
 
 ## 🛣️ Roadmap
 
-- [x] **Phases 1–9** — Foundations, hexagonal arch, VCS, IPFS, Kafka, AI Tensai, Oracle, RAG vectoriel
-- [x] **Phases 10–12** — Multi-tenant forge, Git Smart HTTP, sync hooks
-- [x] **Phases 14–18** — Oracle UI, Sensei chat, commits/diff, SWR cache
-- [x] **Phases 19–21** — Auth (JWT + PAT + OAuth), GitHub import, VCS multi-tenant
-- [x] **Phases 22–25** — Kafka decouple, private repos, soft delete, service accounts, profiles
-- [x] **Phase 26** — Merge Requests (full lifecycle + Optimistic UI)
-- [x] **Phases 27–27quater** — ActivityPub/ForgeFed federation (WebFinger → Inbox → Outbox → Fanout)
-- [x] **Phases 28–28F** — ANBU CLI (AI checkpoint capture, Copilot collector, IPFS artifacts)
-- [x] **Phases 29–32** — AI Provenance gutter, UnifiedDiffViewer V2, Federation Dashboard, Inbox Worker
-- [x] **Phase 33** — Issues/Tickets (Le Parchemin des Doléances)
-- [x] **Phase 34 (V1→V4)** — Chakra Webhooks (Kafka→HTTP, auto-emission, ANBU audit, dashboard)
-- [x] **Phases 35–36** — Tech-debt liquidation + Sync Hook surgery
-- [x] **Phase 37 (A→F)** — Public profile, forks, @mentions, federated forks, cross-repo MR, federated mentions
-- [x] **Phase 38** — Notifications (in-app bell + redesign)
-- [x] **Phase 39** — External CI bridge (Commit Status API + Drone/Woodpecker/Jenkins guides)
-- [x] **Phase 40 / 40-C / 40-E** — Jutsu Runner native CI/CD (backend + Makimono dashboard + `anbu jutsu`)
-- [x] **Phase 41 / 41-B / 41-C** — Kage Bunshin auto-healing (backend + HealPanel UI + docs & `jjshinobi.dev`)
-- [x] **Phase 42-pre** — Agent Hub 🧠🔌 (multi-provider LLMs: Gemini + OpenAI-compatible, per-task routing, Ollama fallback)
-- [ ] **E2E validation** — Run [`Docs/test-e2e-scenario.md`](./Docs/test-e2e-scenario.md) on a fresh repository
-- [ ] **Git over `jjshinobi.dev`** — Proxy Git Smart HTTP through the UI domain (or `git.jjshinobi.dev`)
-- [ ] **Agent Hub V2** — Per-repository opt-in for remote LLMs (private code) + per-repo routing
-- [ ] **Phase 42** — Swarm Mode 🐝 (Architect Tensai + Auditor Oracle on MRs, optional Ronin agent)
+### ✅ Completed (Phases 1 → 43-D + Hardening + Pre-Beta + Session 8)
+
+- [x] **Phases 1–18** — Foundations, hexagonal architecture, `jj-lib` GitBackend, IPFS Merkle DAG, Kafka, Tensai RAG, Oracle, Sensei, Git Smart HTTP, Makimono explorer/commits/diff/SWR
+- [x] **Phases 19–26** — Auth (JWT + PAT + GitHub OAuth), GitHub import, private repos, soft delete, Service Accounts, Merge Requests (full lifecycle + Optimistic UI)
+- [x] **Phases 27–38** — ActivityPub/ForgeFed federation (Signed Fetch, federated forks & mentions), ANBU CLI + IPFS Artifact Viewer, Issues/Labels, Chakra Webhooks (V1–V4), Notifications
+- [x] **Phases 39–41** — Commit Status API, Jutsu Runner native CI/CD (+ UI + `anbu jutsu`), Kage Bunshin auto-healing (+ UI + `jjshinobi.dev`)
+- [x] **Phases 42-pre → 42-pre V2** — Multi-provider Agent Hub, Kage Bunshin V2 (fail-fast/CAS/Watchdog), Global Privacy Shield (`allow_external_llm`), per-repo `llm_routes` (`040`)
+- [x] **Phases 43 & 43-D** — Swarm 3-judge Tribunal (`Sannin · Oracle · Ronin`), `related_context` (6 files), Merge Guards & Markdown MRs
+- [x] **Hardening (`D1`–`D9`, `S0`, Proxy Git)** — 0 Rust/ESLint warnings, security audits, Kage Bunshin MR CI & `ci_guard_mode`, atomic Branch Protection (`038`), safe Markdown (`react/no-danger`), Service Account statuses, adaptive Kafka poll budget + heartbeat CAS, `*.git` proxy
+- [x] **Pre-Beta (`P1`–`P6`)** — Cross-repo MR links & private sealing, Scroll theme & dual-theme Shiki, lazy `JujutsuEngine::get_or_open`, secure `raw` route (10 MiB anti-XSS), `HttpOnly` cookie + logout + CSRF guard, full D2 E2E validation
+- [x] **Session 8 (Micro & Product Residuals)** — Complete private-repo `404`/RBAC/anti-IDOR sweep (Issues/Labels/Checkpoints/Operations/Pipelines), atomic Redis `GETDEL` OAuth state, Makimono `inFlight` dedup + 5 s fork-fetch cooldown, Kage Bunshin `parent.ref_name` + auto-close & shadow cleanup, strict human-owner `GET …/audit-events` + `Settings → 📒 Audit Log`, Cloudflare-safe `<FediverseBadge>`
+
+### 🚀 Next Feature
+
+- [ ] **Phase 44 — Session « Fellow »** 🤝 — Repository Collaborators CRUD (`RepoRole`: `owner | maintainer | contributor | viewer`), `Settings → Collaborators` UI, Follow/Fellow activation on `/[owner]`, non-owner E2E matrix
+
+### 🧹 Production Backlog (Hetzner Hardening)
+
+- [ ] **Unified Git Domain (Option 1A)** — `NEXT_PUBLIC_GIT_URL=https://jjshinobi.dev` behind Caddy/Nginx reverse proxy
+- [ ] **TLS & Rate Limiting** — Reverse proxy TLS termination, API rate limiting, configurable D2 rejected-push drain limits
+- [ ] **Notification Dropdown Opacity** — Fix `.notif-panel` background opacity across themes
 - [ ] **Phase 37F-Fix3** — Mastodon silent drop on federated mention notifications
 - [ ] **Phase 28G** — Service Worker IPFS (decentralized browser resolution)
-- [ ] **Production hardening** — TLS reverse proxy, rate limiting
 
-> 📜 Full architectural journal: [`CODEX_BOARD.md`](./CODEX_BOARD.md) (Vol. I) · [`CODEX_BOARD_1.md`](./CODEX_BOARD_1.md) (Vol. II) · [`CODEX_BOARD_2.md`](./CODEX_BOARD_2.md) (Vol. III)
+> 📜 Full architectural journals (local): `CODEX_BOARD.md` (Vol. I) · `CODEX_BOARD_1.md` (Vol. II) · `CODEX_BOARD_2.md` (Vol. III) · `CODEX_BOARD_3.md` (Vol. IV)
 
 ---
 
