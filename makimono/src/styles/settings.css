@@ -1,0 +1,565 @@
+/* ═══════════════════════════════════════════════════════════════
+   PHASE 42-PRE-FIX — REPO SETTINGS (Privacy by Design 🔒)
+   ═══════════════════════════════════════════════════════════════ */
+
+/* ── Shell + sub-navigation ─────────────────────────────────── */
+.st-shell {
+  display: flex;
+  gap: 1.5rem;
+  padding: 1.5rem 2rem;
+  max-width: 1100px;
+  margin: 0 auto;
+}
+
+.st-subnav {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  width: 180px;
+  flex-shrink: 0;
+}
+
+.st-subnav-item {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0.8rem;
+  border-radius: 8px;
+  font-size: 0.85rem;
+  color: var(--muted-foreground);
+  text-decoration: none;
+  transition: background 0.15s, color 0.15s;
+}
+
+.st-subnav-item:hover {
+  background: color-mix(in oklch, var(--muted) 50%, transparent);
+  color: var(--foreground);
+}
+
+.st-subnav-active {
+  background: color-mix(in oklch, var(--primary) 14%, transparent);
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.st-content {
+  flex: 1;
+  min-width: 0;
+}
+
+/* ── Page ───────────────────────────────────────────────────── */
+.st-page-header {
+  margin-bottom: 1.2rem;
+}
+
+.st-page-title {
+  font-size: 1.4rem;
+  font-weight: 700;
+  margin: 0;
+  color: var(--foreground);
+}
+
+/* ── Card ───────────────────────────────────────────────────── */
+.st-card {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 1.2rem 1.3rem;
+  background: color-mix(in oklch, var(--card, var(--background)) 92%, transparent);
+  backdrop-filter: blur(6px);
+  animation: st-fade-in 0.25s ease-out;
+}
+
+.st-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1rem;
+}
+
+.st-card-title {
+  font-size: 1.05rem;
+  font-weight: 700;
+  margin: 0 0 0.2rem;
+  color: var(--foreground);
+}
+
+.st-card-sub {
+  font-size: 0.8rem;
+  margin: 0;
+  color: var(--muted-foreground);
+}
+
+/* ── Status badge ───────────────────────────────────────────── */
+.st-badge {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 0.25rem 0.65rem;
+  border-radius: 999px;
+  white-space: nowrap;
+  transition: background 0.2s, color 0.2s;
+}
+
+.st-badge-local {
+  background: oklch(0.72 0.15 155 / 0.16);
+  color: oklch(0.78 0.15 155);
+}
+
+.st-badge-external {
+  background: oklch(0.78 0.15 70 / 0.16);
+  color: oklch(0.82 0.14 70);
+}
+
+/* ── Setting row ────────────────────────────────────────────── */
+.st-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1.5rem;
+  padding: 0.9rem 0;
+  border-top: 1px solid var(--border);
+}
+
+.st-row-text {
+  min-width: 0;
+}
+
+.st-row-label {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--foreground);
+  cursor: pointer;
+}
+
+.st-row-desc {
+  font-size: 0.78rem;
+  line-height: 1.5;
+  margin: 0.3rem 0 0;
+  color: var(--muted-foreground);
+  max-width: 62ch;
+}
+
+/* ── Switch ─────────────────────────────────────────────────── */
+.st-switch {
+  position: relative;
+  width: 44px;
+  height: 24px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--muted);
+  cursor: pointer;
+  padding: 0;
+  transition: background 0.2s, border-color 0.2s, opacity 0.2s;
+}
+
+.st-switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--foreground);
+  transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.st-switch-on {
+  background: oklch(0.72 0.15 70);
+  border-color: oklch(0.72 0.15 70);
+}
+
+.st-switch-on .st-switch-thumb {
+  transform: translateX(20px);
+  background: #fff;
+}
+
+.st-switch:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.st-switch:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+/* ── Misc ───────────────────────────────────────────────────── */
+.st-note {
+  font-size: 0.76rem;
+  margin: 0.4rem 0 0;
+  color: var(--muted-foreground);
+}
+
+.st-error {
+  font-size: 0.8rem;
+  margin: 0.6rem 0 0;
+  color: oklch(0.7 0.18 25);
+}
+
+.st-skeleton {
+  height: 150px;
+  border-radius: 12px;
+  background: var(--muted);
+  animation: st-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes st-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes st-pulse {
+  50% {
+    opacity: 0.5;
+  }
+}
+
+@media (max-width: 720px) {
+  .st-shell {
+    flex-direction: column;
+    padding: 1rem;
+  }
+
+  .st-subnav {
+    flex-direction: row;
+    width: auto;
+  }
+
+  .st-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+
+/* Phase 43-D - Merge Guards : empilement de cartes / lignes */
+.st-card+.st-card {
+  margin-top: 1.1rem;
+}
+
+.st-row+.st-row {
+  margin-top: 0.9rem;
+  padding-top: 0.9rem;
+  border-top: 1px dashed var(--border);
+}
+
+.st-row-desc code,
+.st-note code {
+  font-size: 0.85em;
+  padding: 0.05rem 0.3rem;
+  border-radius: 4px;
+  background: color-mix(in oklch, var(--foreground) 8%, transparent);
+}
+
+/* Phase D1 - Mode CI des Merge Guards : sélecteur 3 états + avertissement */
+.st-seg {
+  display: inline-flex;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.st-seg-btn {
+  font-size: 0.76rem;
+  font-weight: 600;
+  padding: 0.4rem 0.7rem;
+  border: 0;
+  cursor: pointer;
+  background: transparent;
+  color: var(--muted-foreground);
+  transition: background 0.2s, color 0.2s;
+}
+
+.st-seg-btn+.st-seg-btn {
+  border-left: 1px solid var(--border);
+}
+
+.st-seg-btn[aria-checked="true"] {
+  background: oklch(0.72 0.15 70);
+  color: #fff;
+}
+
+.st-seg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.st-seg-btn:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+.st-warn {
+  font-size: 0.78rem;
+  line-height: 1.5;
+  margin: 0.6rem 0 0;
+  padding: 0.55rem 0.75rem;
+  border-radius: 8px;
+  color: var(--foreground);
+  background: oklch(0.78 0.15 70 / 0.14);
+  border: 1px solid oklch(0.72 0.15 70 / 0.45);
+}
+
+/* Phase D2 - Protection de branche : puces de motifs + formulaire inline */
+.st-chips { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.55rem; }
+.st-chip {
+  display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.78rem; padding: 0.2rem 0.5rem;
+  border-radius: 999px; border: 1px solid var(--border); background: color-mix(in oklch, var(--foreground) 6%, transparent);
+}
+.st-chip-remove { border: 0; background: transparent; cursor: pointer; color: var(--muted-foreground); font-size: 0.95rem; line-height: 1; padding: 0 0.1rem; }
+.st-chip-remove:hover { color: oklch(0.7 0.18 25); }
+.st-inline-form { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.6rem; align-items: center; }
+.st-input {
+  font-size: 0.8rem; padding: 0.38rem 0.6rem; border-radius: 8px; border: 1px solid var(--border);
+  background: transparent; color: var(--foreground); min-width: 12rem;
+}
+.st-inline-form .st-seg-btn { border: 1px solid var(--border); border-radius: 8px; }
+
+/* Phase 42-pre V2 — LLM Routing par dépôt 🧠🔌 */
+.st-badge-neutral {
+  background: color-mix(in oklch, var(--foreground) 10%, transparent);
+  color: var(--foreground);
+}
+
+.st-route-control {
+  flex-shrink: 0;
+}
+
+.st-select {
+  font-size: 0.8rem;
+  font-weight: 500;
+  padding: 0.42rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--background);
+  color: var(--foreground);
+  min-width: 15.5rem;
+  max-width: 20rem;
+  cursor: pointer;
+  transition: border-color 0.15s, opacity 0.15s;
+}
+
+.st-select option {
+  background: var(--background);
+  color: var(--foreground);
+}
+
+.st-select:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.st-select:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.st-privacy-block-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  margin-top: 0.4rem;
+  padding: 0.18rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: oklch(0.78 0.15 70 / 0.16);
+  color: oklch(0.82 0.14 70);
+  border: 1px solid oklch(0.72 0.15 70 / 0.35);
+}
+
+.st-card-actions {
+  margin-top: 0.85rem;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.st-card-actions .st-seg-btn {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+/* Visibility toggle & inline confirmation 👁️🔒 */
+.st-action-btn {
+  flex-shrink: 0;
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 0.44rem 0.85rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--foreground);
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+}
+
+.st-action-btn:hover:not(:disabled) {
+  background: color-mix(in oklch, var(--foreground) 8%, transparent);
+}
+
+.st-action-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.st-action-btn-warn {
+  border-color: oklch(0.72 0.15 70 / 0.65);
+  background: oklch(0.72 0.15 70 / 0.18);
+  color: var(--foreground);
+}
+
+.st-action-btn-warn:hover:not(:disabled) {
+  background: oklch(0.72 0.15 70 / 0.3);
+}
+
+.st-confirm-box {
+  margin-top: 0.4rem;
+}
+
+.st-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.65rem;
+}
+
+/* ── Session 8 Ch3 — Journal d'audit du dépôt (Audit Log 📒) ── */
+.st-badge-danger {
+  background: oklch(0.62 0.2 25 / 0.16);
+  color: oklch(0.75 0.18 25);
+  border: 1px solid oklch(0.62 0.2 25 / 0.35);
+}
+
+.st-audit-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.75rem 0;
+  border-top: 1px solid var(--border);
+}
+
+.st-audit-filter-label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--muted-foreground);
+}
+
+.st-audit-empty {
+  padding: 1rem 0 0.25rem;
+  border-top: 1px solid var(--border);
+}
+
+.st-audit-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--border);
+}
+
+.st-audit-item {
+  padding: 0.85rem 0;
+  border-bottom: 1px dashed var(--border);
+}
+
+.st-audit-item:last-child {
+  border-bottom: none;
+  padding-bottom: 0.15rem;
+}
+
+.st-audit-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.st-audit-event-type {
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.st-audit-actor {
+  font-size: 0.76rem;
+  color: var(--muted-foreground);
+}
+
+.st-audit-detail {
+  margin-top: 0.45rem;
+}
+
+.st-audit-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.st-audit-pill,
+.st-audit-sha {
+  font-size: 0.76rem;
+  color: var(--foreground);
+  padding: 0.15rem 0.45rem;
+  border-radius: 6px;
+  background: color-mix(in oklch, var(--foreground) 7%, transparent);
+  border: 1px solid var(--border);
+}
+
+.st-audit-raw {
+  margin: 0.25rem 0 0;
+  padding: 0.55rem 0.75rem;
+  border-radius: 8px;
+  font-size: 0.74rem;
+  line-height: 1.5;
+  color: var(--foreground);
+  background: color-mix(in oklch, var(--foreground) 6%, transparent);
+  border: 1px solid var(--border);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.st-audit-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-top: 0.9rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border);
+}
+
+/* ── Thème Parchemin (`[data-theme="scroll"]`) — Contrastes WCAG AA+ ── */
+[data-theme="scroll"] .st-badge-local {
+  background: oklch(0.45 0.12 152 / 0.14);
+  color: #14532d;
+}
+
+[data-theme="scroll"] .st-badge-external {
+  background: oklch(0.55 0.14 60 / 0.15);
+  color: #7c2d12;
+}
+
+[data-theme="scroll"] .st-badge-danger {
+  background: oklch(0.5 0.18 25 / 0.14);
+  color: #991b1b;
+  border-color: oklch(0.5 0.18 25 / 0.35);
+}
+
+[data-theme="scroll"] .st-audit-pill,
+[data-theme="scroll"] .st-audit-sha,
+[data-theme="scroll"] .st-audit-raw {
+  background: var(--muted);
+  color: var(--foreground);
+  border-color: var(--border);
+}

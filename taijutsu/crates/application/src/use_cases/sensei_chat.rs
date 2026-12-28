@@ -18,17 +18,34 @@
 //! latence UI < 500ms (premier token).
 //!
 //! ## Phase 15 — L'Éveil du Mentor
+//!
+//! ## Phase 42 — Privacy Shield Global 🔒
+//! - Le LLM est choisi par `llm_privacy::select_llm` selon `allow_external_llm`
+//!   du dépôt (repli local, ou 403 si aucun LLM n'est autorisé).
+//! - Le RAG et le contexte Oracle sont **limités au dépôt courant** :
+//!   aucun fragment d'un autre dépôt ne peut atteindre le prompt.
 
 use std::sync::Arc;
 
 use tracing::{info, warn};
+use uuid::Uuid;
 
+use domain::entities::llm_routing::{LlmRoute, LlmTask};
 use domain::errors::DomainError;
+use domain::ports::llm_router::LlmRouter;
 use domain::ports::llm_service::{LlmService, LlmStreamChunk};
 use domain::ports::repository::OperationRepository;
 use domain::ports::review_repository::ReviewRepository;
 
+use super::llm_privacy::{resolve_and_select_llm, LlmChoice, PrivacyMode};
 use super::search_chunks::SearchChunksUseCase;
+use super::text_budget::{budget_file_content, max_file_bytes_for, truncate_utf8};
+
+/// Taille max d'un fragment RAG dans le prompt (octets, coupe UTF-8 sûre).
+const MAX_RAG_CHUNK_BYTES: usize = 500;
+
+/// Message renvoyé (HTTP 403) quand aucun LLM n'est autorisé à voir le code.
+pub const SENSEI_PRIVACY_DENIED: &str = "🔒 Ce dépôt n'autorise pas l'envoi de code à un LLM externe et aucun LLM local n'est disponible.";
 
 /// Use case: conversation IA contextuelle avec le développeur.
 ///
@@ -39,8 +56,12 @@ pub struct SenseiChatUseCase {
     search_chunks: Arc<SearchChunksUseCase>,
     /// Héritage Oracle : consulte les reviews et scores.
     review_repo: Arc<dyn ReviewRepository>,
-    /// LLM conversationnel (Ollama #2, modèle Sensei).
+    /// LLM conversationnel routé par le Hub d'Agents (peut être externe).
     llm: Arc<dyn LlmService>,
+    /// Phase 42 — LLM local (Ollama #2) de repli confidentialité.
+    local_llm: Option<Arc<dyn LlmService>>,
+    /// Phase 42-pre V2 — routeur dynamique pour les surcharges `Repository::llm_routes`.
+    llm_router: Option<Arc<dyn LlmRouter>>,
     /// Contexte commit : pour résoudre la dernière opération (Phase 17+).
     _operation_repo: Arc<dyn OperationRepository>,
 }
@@ -59,7 +80,8 @@ pub struct SenseiChatRequest {
     pub query: String,
     /// Chemin du fichier ouvert dans l'explorateur.
     pub file_path: String,
-    /// Contenu du fichier (tronqué à ~3000 chars côté frontend).
+    /// Contenu du fichier (plafonné à 64k côté frontend, budget final appliqué ici
+    /// selon le provider : voir `text_budget::max_file_bytes_for`).
     pub file_content: Option<String>,
     /// Langage du fichier (ex: "rust", "typescript").
     pub language: Option<String>,
@@ -69,6 +91,12 @@ pub struct SenseiChatRequest {
     pub repo: String,
     /// Historique de la conversation (multi-tour).
     pub history: Vec<ChatMessage>,
+    /// Phase 42 — UUID du dépôt résolu (périmètre du RAG et du contexte Oracle).
+    pub repository_id: Uuid,
+    /// Phase 42 — opt-in confidentialité du dépôt.
+    pub allow_external_llm: bool,
+    /// Phase 42-pre V2 — surcharge éventuelle du routage LLM (`repo.llm_routes.for_task(Sensei)`).
+    pub llm_route_override: Option<LlmRoute>,
 }
 
 /// Métadonnées RAG et Oracle collectées avant l'appel LLM.
@@ -83,6 +111,12 @@ pub struct SenseiContext {
     pub oracle_score: Option<f32>,
     /// Résumé de la review Oracle, si disponible.
     pub oracle_summary: Option<String>,
+    /// Phase 42 — fournisseur du LLM effectivement utilisé (ex: "ollama", "gemini").
+    pub llm_provider: String,
+    /// Phase 42 — modèle effectivement utilisé.
+    pub llm_model: String,
+    /// Phase 42 — mode de confidentialité effectif (badge 🔒/🌐 côté UI).
+    pub privacy_mode: PrivacyMode,
 }
 
 /// Source RAG (fragment de code trouvé par Tensai).
@@ -103,18 +137,50 @@ impl SenseiChatUseCase {
         review_repo: Arc<dyn ReviewRepository>,
         llm: Arc<dyn LlmService>,
         operation_repo: Arc<dyn OperationRepository>,
+        local_llm: Option<Arc<dyn LlmService>>,
     ) -> Self {
         Self {
             search_chunks,
             review_repo,
             llm,
+            local_llm,
+            llm_router: None,
             _operation_repo: operation_repo,
         }
+    }
+
+    /// Phase 42-pre V2 — Branche le routeur LLM dynamique (surcharges par dépôt).
+    pub fn with_llm_router(mut self, router: Arc<dyn LlmRouter>) -> Self {
+        self.llm_router = Some(router);
+        self
     }
 
     /// Nom du modèle LLM actif (pour le badge UI et l'API /models).
     pub fn model_name(&self) -> &str {
         self.llm.model_name()
+    }
+
+    /// LLM routé de Sensei (Phase 42-pre — models/warmup via le port).
+    pub fn llm(&self) -> &Arc<dyn LlmService> {
+        &self.llm
+    }
+
+    /// Phase 42-pre V2 — Résout le LLM effectif de Sensei pour un dépôt donné
+    /// (surcharge `llm_routes.sensei` > `llm_routes.default` > serveur, puis Privacy Shield).
+    pub fn resolve_llm(
+        &self,
+        allow_external_llm: bool,
+        llm_route_override: Option<LlmRoute>,
+    ) -> LlmChoice {
+        resolve_and_select_llm(
+            "Sensei",
+            LlmTask::Sensei,
+            &self.llm,
+            self.llm_router.as_ref(),
+            llm_route_override,
+            self.local_llm.as_ref(),
+            allow_external_llm,
+        )
     }
 
     /// Exécute une conversation Sensei en streaming.
@@ -132,15 +198,31 @@ impl SenseiChatUseCase {
             file_path = %request.file_path,
             owner = %request.owner,
             repo = %request.repo,
+            repository_id = %request.repository_id,
             history_len = request.history.len(),
-            model = %self.llm.model_name(),
+            routed_model = %self.llm.model_name(),
             "🥷 Sensei — Nouvelle question reçue"
         );
 
-        // ── 1. RAG : Interroger Tensai (recherche sémantique) ──────────
+        // ── 0. Routage par dépôt + Privacy Shield : AVANT tout accès au code ──
+        let (llm, privacy_mode) = match self.resolve_llm(
+            request.allow_external_llm,
+            request.llm_route_override,
+        ) {
+            LlmChoice::Use { llm, mode } => (llm, mode),
+            LlmChoice::Denied => {
+                warn!(
+                    repository_id = %request.repository_id,
+                    "🔒 Sensei — Refus : LLM externe non autorisé et aucun LLM local disponible"
+                );
+                return Err(DomainError::Forbidden(SENSEI_PRIVACY_DENIED.to_string()));
+            }
+        };
+
+        // ── 1. RAG : Interroger Tensai (limité au dépôt courant) ───────
         let rag_chunks = match self
             .search_chunks
-            .execute_semantic(&request.query, 5, 0.3)
+            .execute_semantic_in_repository(&request.repository_id, &request.query, 5, 0.3)
             .await
         {
             Ok(result) => {
@@ -172,18 +254,23 @@ impl SenseiChatUseCase {
             })
             .collect();
 
-        // ── 2. Oracle : Consulter la dernière review ──────────────────
-        let (oracle_score, oracle_summary) = self.fetch_oracle_context().await;
+        // ── 2. Oracle : dernière review du dépôt courant ──────────────
+        let (oracle_score, oracle_summary) =
+            self.fetch_oracle_context(&request.repository_id).await;
 
         // Construire le contexte à envoyer au frontend.
         let context = SenseiContext {
             sources: sources.clone(),
             oracle_score,
             oracle_summary: oracle_summary.clone(),
+            llm_provider: llm.provider().to_string(),
+            llm_model: llm.model_name().to_string(),
+            privacy_mode,
         };
 
         // ── 3. Assembler le Super-Prompt ──────────────────────────────
         let prompt = build_sensei_prompt(
+            &format!("{}/{}", request.owner, request.repo),
             &request.query,
             &request.file_path,
             request.file_content.as_deref(),
@@ -192,46 +279,41 @@ impl SenseiChatUseCase {
             oracle_score,
             oracle_summary.as_deref(),
             &request.history,
+            max_file_bytes_for(llm.provider()),
         );
 
         info!(
             prompt_len = prompt.len(),
             sources = sources.len(),
             oracle_score = ?oracle_score,
+            provider = %llm.provider(),
+            model = %llm.model_name(),
+            privacy_mode = ?privacy_mode,
             "🥷 Sensei — Super-Prompt assemblé"
         );
 
         // ── 4. Streaming LLM ─────────────────────────────────────────
-        let rx = self
-            .llm
-            .generate_stream(&prompt, SENSEI_SYSTEM_PROMPT)
-            .await?;
+        let rx = llm.generate_stream(&prompt, SENSEI_SYSTEM_PROMPT).await?;
 
         Ok((context, rx))
     }
 
-    /// Récupère le contexte Oracle (dernière review avec score).
-    async fn fetch_oracle_context(&self) -> (Option<f32>, Option<String>) {
-        // Récupérer les derniers scores pour trouver la review la plus récente.
-        match self.review_repo.find_recent_scores(1).await {
-            Ok(scores) if !scores.is_empty() => {
-                let score = scores[0].score;
-                let op_id = scores[0].operation_id;
-
-                // Récupérer la review complète pour le résumé.
-                match self.review_repo.find_by_operation(&op_id).await {
-                    Ok(reviews) if !reviews.is_empty() => {
-                        let review = &reviews[0];
-                        (
-                            Some(score * 100.0), // Convertir 0.0-1.0 → 0-100
-                            Some(review.summary.clone()),
-                        )
-                    }
-                    _ => (Some(score * 100.0), None),
-                }
-            }
-            Ok(_) => {
-                info!("🥷 Sensei — Aucune review Oracle disponible");
+    /// Récupère le contexte Oracle (dernière review notée **du dépôt**).
+    ///
+    /// Aucune review → `(None, None)` : la section Oracle est simplement
+    /// omise du prompt (graceful degradation).
+    async fn fetch_oracle_context(&self, repository_id: &Uuid) -> (Option<f32>, Option<String>) {
+        match self
+            .review_repo
+            .find_latest_scored_for_repository(repository_id)
+            .await
+        {
+            Ok(Some(review)) => (
+                review.score.map(|s| s * 100.0), // Convertir 0.0-1.0 → 0-100
+                Some(review.summary),
+            ),
+            Ok(None) => {
+                info!("🥷 Sensei — Aucune review Oracle disponible pour ce dépôt");
                 (None, None)
             }
             Err(e) => {
@@ -252,8 +334,12 @@ impl SenseiChatUseCase {
 /// Définit la personnalité, les règles, et le format de sortie.
 /// Contrairement à l'Oracle (strict, scoring), Sensei est pédagogue
 /// et conversationnel.
-const SENSEI_SYSTEM_PROMPT: &str = r#"Tu es Sensei , le mentor IA du projet SHINOBI.
+const SENSEI_SYSTEM_PROMPT: &str = r#"Tu es Sensei , le mentor IA intégré à la forge SHINOBI.
 Tu guides les développeurs avec pédagogie, expertise et bienveillance.
+
+SHINOBI est la PLATEFORME qui héberge le code, pas le projet étudié. Le projet sur
+lequel tu travailles est le dépôt indiqué dans la section « Dépôt analysé » du message :
+désigne-le par son nom et ne le présente jamais comme « le projet SHINOBI ».
 
 Tu as accès à trois sources de contexte :
 1. **Le fichier source** ouvert par le développeur dans l'explorateur de code
@@ -262,6 +348,7 @@ Tu as accès à trois sources de contexte :
 
 Règles :
 - Réponds en français, en Markdown structuré
+- N'utilise pas de LaTeX (`$...$`) : écris les symboles en Unicode (→, ≤, ×) ou en `code`
 - Sois pédagogue : explique le "pourquoi" autant que le "comment"
 - Cite les fragments de code pertinents avec le nom du fichier source
 - Si l'Oracle a détecté des problèmes, mentionne-les en les contextualisant
@@ -274,8 +361,10 @@ Règles :
 
 /// Construit le prompt utilisateur enrichi avec tout le contexte Sensei.
 ///
-/// Assemblage : fichier ouvert + fragments RAG + review Oracle + historique + question.
+/// Assemblage : dépôt + fichier ouvert + fragments RAG + review Oracle + historique + question.
+#[allow(clippy::too_many_arguments)]
 fn build_sensei_prompt(
+    repo_slug: &str,
     query: &str,
     file_path: &str,
     file_content: Option<&str>,
@@ -284,24 +373,23 @@ fn build_sensei_prompt(
     oracle_score: Option<f32>,
     oracle_summary: Option<&str>,
     history: &[ChatMessage],
+    max_file_bytes: usize,
 ) -> String {
     let mut prompt = String::with_capacity(8192);
+
+    // ── Section dépôt (Phase D8-fix : Sensei confondait le dépôt et la plateforme) ──
+    prompt.push_str(&format!(
+        "## Dépôt analysé : `{repo_slug}`\n\nToutes tes réponses portent sur le projet `{repo_slug}` \
+         (hébergé sur la forge SHINOBI, qui n'est PAS le projet étudié).\n\n"
+    ));
 
     // ── Section fichier ouvert ───────────────
     let lang = language.unwrap_or("text");
     prompt.push_str(&format!("## Fichier ouvert : `{file_path}` ({lang})\n\n"));
 
     if let Some(content) = file_content {
-        // Tronquer à ~3000 caractères pour rester dans la fenêtre de contexte.
-        let truncated = if content.len() > 3000 {
-            format!(
-                "{}...\n[tronqué — {} octets au total]",
-                &content[..3000],
-                content.len()
-            )
-        } else {
-            content.to_string()
-        };
+        // Tronquer selon le budget du provider (coupe UTF-8 sûre).
+        let truncated = budget_file_content(content, max_file_bytes);
         prompt.push_str(&format!("```{lang}\n{truncated}\n```\n\n"));
     }
 
@@ -321,11 +409,10 @@ fn build_sensei_prompt(
                 chunk.end_line,
                 similarity_pct,
             ));
-            // Limiter chaque chunk à 500 chars pour ne pas exploser le contexte.
-            let chunk_content = if chunk.content.len() > 500 {
-                format!("{}...", &chunk.content[..500])
-            } else {
-                chunk.content.clone()
+            // Limiter chaque chunk pour ne pas exploser le contexte (coupe UTF-8 sûre).
+            let chunk_content = match truncate_utf8(&chunk.content, MAX_RAG_CHUNK_BYTES) {
+                (slice, true) => format!("{slice}..."),
+                (slice, false) => slice.to_string(),
             };
             prompt.push_str(&format!(
                 "```{}\n{}\n```\n\n",
@@ -366,3 +453,9 @@ fn build_sensei_prompt(
 
     prompt
 }
+
+// ── Tests ─────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+#[path = "sensei_chat_test.rs"]
+mod tests;

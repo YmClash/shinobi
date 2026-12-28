@@ -11,6 +11,8 @@
 mod config;
 mod jutsu_consumer;
 mod kage_bunshin_consumer;
+mod kage_bunshin_watchdog; // Phase 42-pre-Fix
+mod swarm_consumer; // Phase 43 — Tribunal de Revue Multi-Agents
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -63,6 +65,7 @@ use infrastructure::events::kafka_producer::KafkaEventPublisher;
 use infrastructure::events::oracle_consumer::OracleKafkaConsumer;
 use infrastructure::github::github_client::GitHubClient;
 use infrastructure::llm::ollama_service::OllamaService;
+use infrastructure::llm::registry::{LlmRegistry, LlmRoute, LlmTask};
 use infrastructure::persistence::postgres_actor_repo::PostgresActorRepository;
 use infrastructure::persistence::postgres_chunk_repo::PostgresChunkRepository;
 use infrastructure::persistence::postgres_federation_repo::PostgresFederationRepository;
@@ -85,7 +88,13 @@ use config::Config;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // ── Charger .env (silencieux si absent) ───────
-    dotenvy::dotenv().ok();
+    // ⚠️ dotenvy s'arrête à la première ligne invalide : les variables suivantes
+    // sont ignorées. On signale l'erreur (le tracing n'est pas encore initialisé).
+    if let Err(e) = dotenvy::dotenv() {
+        if !e.not_found() {
+            eprintln!("⚠️  .env partiellement chargé — ligne invalide, variables suivantes ignorées : {e}");
+        }
+    }
 
     // ── Observabilité ──────────────────────────────
     tracing_subscriber::registry()
@@ -192,13 +201,49 @@ async fn main() -> anyhow::Result<()> {
             None
         };
 
-    // Oracle: Ollama LLM Service (Phase 9 — optionnel)
-    let llm_service: Option<Arc<dyn domain::ports::llm_service::LlmService>> =
-        match OllamaService::new(&config.ollama_url, &config.ollama_model) {
+    // ── Phase 42-pre / V2 : Hub d'Agents (Mercenary Switch) 🧠🔌 ──────
+    // Chaque tâche reçoit son propre `Arc<dyn LlmService>` selon LLM_ROUTE_*.
+    // `llm_registry` conserve aussi les instances locales pré-construites
+    // (Oracle/Swarm vs Sensei/Kage Bunshin) pour la surcharge dynamique par dépôt.
+    let route_for = |task: LlmTask, raw: &str| -> LlmRoute {
+        raw.parse::<LlmRoute>().unwrap_or_else(|e| {
+            warn!(%task, "⚠️ {e} — repli sur 'ollama'");
+            LlmRoute::Ollama
+        })
+    };
+    let server_default_routes = domain::entities::llm_routing::ServerDefaultRoutes {
+        oracle: route_for(LlmTask::Oracle, &config.llm_route_oracle),
+        sensei: route_for(LlmTask::Sensei, &config.llm_route_sensei),
+        kage_bunshin: route_for(LlmTask::KageBunshin, &config.llm_route_kage_bunshin),
+        sannin: route_for(LlmTask::Sannin, &config.llm_route_sannin),
+        ronin: route_for(LlmTask::Ronin, &config.llm_route_ronin),
+    };
+
+    // Oracle: Ollama LLM Service (Phase 9 — optionnel) = LLM local de l'Oracle + Swarm.
+    let effective_ollama_num_ctx =
+        infrastructure::llm::ollama_service::clamp_ollama_num_ctx(config.ollama_num_ctx);
+    if effective_ollama_num_ctx != config.ollama_num_ctx {
+        warn!(
+            raw = config.ollama_num_ctx,
+            clamped = effective_ollama_num_ctx,
+            "⚠️ OLLAMA_NUM_CTX={} hors bornes [{}, {}] — borné à {}",
+            config.ollama_num_ctx,
+            infrastructure::llm::ollama_service::MIN_OLLAMA_NUM_CTX,
+            infrastructure::llm::ollama_service::MAX_OLLAMA_NUM_CTX,
+            effective_ollama_num_ctx,
+        );
+    }
+    let oracle_local_llm: Option<Arc<dyn domain::ports::llm_service::LlmService>> =
+        match OllamaService::with_num_ctx(
+            &config.ollama_url,
+            &config.ollama_model,
+            effective_ollama_num_ctx,
+        ) {
             Ok(service) => {
                 info!(
                     url = %config.ollama_url,
                     model = %config.ollama_model,
+                    num_ctx = effective_ollama_num_ctx,
                     "✅ OllamaService initialisé (LLM local)"
                 );
                 Some(Arc::new(service))
@@ -208,6 +253,79 @@ async fn main() -> anyhow::Result<()> {
                 None
             }
         };
+
+    // Phase 15 / 42-pre V2 : Ollama #2 = LLM local de Sensei et du Kage Bunshin
+    // (instance séparée de l'Oracle, num_ctx fixe 4096 pour éviter tout rechargement).
+    let sensei_local_llm: Option<Arc<dyn domain::ports::llm_service::LlmService>> =
+        if config.sensei_enabled {
+            match OllamaService::with_num_ctx(
+                &config.sensei_ollama_url,
+                &config.sensei_ollama_model,
+                infrastructure::llm::ollama_service::SENSEI_OLLAMA_NUM_CTX,
+            ) {
+                Ok(sensei_llm) => {
+                    info!(
+                        url = %config.sensei_ollama_url,
+                        model = %config.sensei_ollama_model,
+                        num_ctx = infrastructure::llm::ollama_service::SENSEI_OLLAMA_NUM_CTX,
+                        "🥷 Sensei LLM local — Initialisé (Ollama #2)"
+                    );
+                    Some(Arc::new(sensei_llm))
+                }
+                Err(e) => {
+                    warn!("⚠️ Sensei LLM local désactivé — Ollama #2 non disponible: {e}");
+                    None
+                }
+            }
+        } else {
+            info!("ℹ️ Sensei Agent désactivé par configuration (SENSEI_ENABLED=false)");
+            None
+        };
+
+    let llm_registry = Arc::new(
+        LlmRegistry::from_config(&config.llm_hub_config())
+            .with_locals(oracle_local_llm.clone(), sensei_local_llm.clone())
+            .with_default_routes(server_default_routes),
+    );
+    let llm_router: Arc<dyn domain::ports::llm_router::LlmRouter> = llm_registry.clone();
+
+    let llm_service = llm_registry.resolve(
+        LlmTask::Oracle,
+        server_default_routes.oracle,
+        oracle_local_llm.clone(), // Phase 42 : conservé pour le repli confidentialité
+    );
+
+    // ── Phase 43 : juges du Swarm (un LLM routé par juge) 🐝 ──────────
+    // Sannin et Ronin ont leur propre route (défaut : celle de l'Oracle) ;
+    // l'Oracle juge réutilise le LLM de l'Oracle. Repli local = Ollama Oracle.
+    let swarm_judges: Vec<application::use_cases::swarm_review::SwarmJudge> = if config.swarm_enabled {
+        use domain::entities::swarm::SwarmAgent;
+        let sannin = llm_registry.resolve(
+            LlmTask::Sannin,
+            server_default_routes.sannin,
+            oracle_local_llm.clone(),
+        );
+        let ronin = llm_registry.resolve(
+            LlmTask::Ronin,
+            server_default_routes.ronin,
+            oracle_local_llm.clone(),
+        );
+        [
+            (SwarmAgent::Sannin, sannin),
+            (SwarmAgent::Oracle, llm_service.clone()),
+            (SwarmAgent::Ronin, ronin),
+        ]
+        .into_iter()
+        .filter_map(|(agent, llm)| {
+            if llm.is_none() {
+                warn!(agent = agent.as_str(), "⚠️ Juge Swarm sans LLM — il siégera absent");
+            }
+            llm.map(|llm| application::use_cases::swarm_review::SwarmJudge { agent, llm })
+        })
+        .collect()
+    } else {
+        Vec::new()
+    };
 
     // ── Use Cases (couche application) ───────────
     let create_operation = Arc::new(CreateOperationUseCase::new(
@@ -304,48 +422,57 @@ async fn main() -> anyhow::Result<()> {
     let list_refs_uc = Arc::new(ListRefsUseCase::new(vcs.clone(), resolve_repo.clone()));
 
     // ── Phase 15 : Agent Sensei (先生) — LLM conversationnel ─────────
-    // Phase 41 : Le LLM Sensei est partagé avec le Kage Bunshin (auto-healing).
+    // Phase 42-pre / V2 : `sensei_local_llm` est déjà initialisé ci-dessus et
+    // enregistré dans `llm_registry` ; chaque tâche est routée par défaut puis
+    // surchargeable par dépôt via `llm_router`.
     let sensei_llm_arc: Option<Arc<dyn domain::ports::llm_service::LlmService>> =
         if config.sensei_enabled {
-            match OllamaService::new(&config.sensei_ollama_url, &config.sensei_ollama_model) {
-                Ok(sensei_llm) => {
-                    info!(
-                        url = %config.sensei_ollama_url,
-                        model = %config.sensei_ollama_model,
-                        "🥷 Sensei LLM — Initialisé (Ollama #2, partagé Chat + KageBunshin)"
-                    );
-                    Some(Arc::new(sensei_llm))
-                }
-                Err(e) => {
-                    warn!("⚠️ Sensei LLM désactivé — Ollama #2 non disponible: {e}");
-                    None
-                }
-            }
+            llm_registry.resolve(
+                LlmTask::Sensei,
+                server_default_routes.sensei,
+                sensei_local_llm.clone(),
+            )
         } else {
-            info!("ℹ️ Sensei Agent désactivé par configuration (SENSEI_ENABLED=false)");
+            None
+        };
+
+    // Phase 42-pre : le Kage Bunshin (gros contexte) a sa propre route —
+    // il ne partage plus le LLM de Sensei.
+    let kage_bunshin_llm: Option<Arc<dyn domain::ports::llm_service::LlmService>> =
+        if config.kage_bunshin_enabled {
+            llm_registry.resolve(
+                LlmTask::KageBunshin,
+                server_default_routes.kage_bunshin,
+                sensei_local_llm.clone(),
+            )
+        } else {
             None
         };
 
     let sensei_chat: Option<Arc<SenseiChatUseCase>> = sensei_llm_arc.as_ref().map(|llm| {
-        Arc::new(SenseiChatUseCase::new(
-            search_chunks.clone(),
-            review_repo.clone(),
-            llm.clone(),
-            repo.clone(),
-        ))
+        Arc::new(
+            SenseiChatUseCase::new(
+                search_chunks.clone(),
+                review_repo.clone(),
+                llm.clone(),
+                repo.clone(),
+                sensei_local_llm.clone(), // Phase 42 : repli local (confidentialité)
+            )
+            // Phase 42-pre V2 : surcharge du routage LLM par dépôt
+            .with_llm_router(llm_router.clone()),
+        )
     });
 
     // ── Phase 19B : GitHub Import (Le Pont des Mondes) ────────
     let github_service: Arc<dyn domain::ports::github_service::GitHubService> =
         Arc::new(GitHubClient::new());
 
-    let vcs_concrete = Arc::new(JujutsuEngine::new(&config.vcs_workspace_root));
-
+    // Phase P2 (3A) — Partager l'instance unique `vcs` (plus de 2ᵉ DashMap isolé `vcs_concrete`).
     let import_github_repo = Arc::new(ImportGitHubRepoUseCase::new(
         github_service.clone(),
         actor_repo.clone(),
         repo_repo.clone(),
-        vcs_concrete.clone(),
+        vcs.clone(),
         repo.clone(),
         content_store.clone(),
         event_publisher.clone(),
@@ -460,12 +587,20 @@ async fn main() -> anyhow::Result<()> {
 
     let manage_commit_statuses = Arc::new(
         application::use_cases::manage_commit_statuses::ManageCommitStatusesUseCase::new(
-            commit_status_repo,
+            commit_status_repo.clone(),
             repo_repo.clone(),
             actor_repo.clone(),
         ),
     );
     info!("🌉 Commit Status API initialisé (Phase 39 — Le Pont CI/CD)");
+
+    // ── Phase 43-D — Merge Guards 🛡️ (source de vérité merge + UI) ──
+    let merge_guard = Arc::new(
+        application::use_cases::merge_guard::EvaluateMergeGuardsUseCase::new(
+            vcs.clone(),
+            commit_status_repo.clone(),
+        ),
+    );
 
     // ── Phase 40 — Jutsu Runner (CI/CD natif) 🥷⚡ ────────────────────
     let pipeline_repo: Arc<dyn domain::ports::pipeline_repository::PipelineRepository> = Arc::new(
@@ -535,6 +670,12 @@ async fn main() -> anyhow::Result<()> {
         &config.kage_bunshin_topic, // Phase 41 : topic auto-healing dédié
     ) {
         Ok(publisher) => {
+            // Phase 43 : topic du Swarm (sinon les demandes sont ignorées).
+            let publisher = if config.swarm_enabled && !swarm_judges.is_empty() {
+                publisher.with_swarm_topic(&config.swarm_topic)
+            } else {
+                publisher
+            };
             info!(
                 brokers = %config.kafka_brokers,
                 topic = %config.kafka_topic,
@@ -550,17 +691,32 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    // ── Phase 42-pre-Fix — Finalisation unifiée des pipelines ────────────
+    // Point unique partagé par le runner, le KageBunshinConsumer et le
+    // watchdog : CAS BDD + commit status + webhook `pipeline_completed`.
+    let finalize_pipeline = Arc::new(
+        application::use_cases::finalize_pipeline::FinalizePipelineUseCase::new(
+            pipeline_repo.clone(),
+            manage_commit_statuses.clone()
+                as Arc<dyn application::use_cases::finalize_pipeline::CommitStatusReporter>,
+            event_publisher.clone().map(|p| p as Arc<dyn domain::ports::event_publisher::EventPublisher>),
+        ),
+    );
+
     // ── Phase 40+41 — RunPipelineUseCase ────────────────────────────────
     // Construit APRÈS event_publisher car il a besoin du publisher pour
     // déclencher le Kage Bunshin sur la file Kafka dédiée (Phase 41).
+    // Phase 42-pre-Fix : pas de heal si aucun LLM n'est routé pour le
+    // Kage Bunshin (sinon la demande ne serait jamais consommée).
+    let kage_bunshin_active = config.kage_bunshin_enabled && kage_bunshin_llm.is_some();
     let run_pipeline = container_runner.as_ref().map(|runner| {
         Arc::new(
             application::use_cases::run_pipeline::RunPipelineUseCase::new(
                 pipeline_repo.clone(),
                 runner.clone(),
-                manage_commit_statuses.clone(),
+                finalize_pipeline.clone(),
                 event_publisher.clone().map(|p| p as Arc<dyn domain::ports::event_publisher::EventPublisher>),
-                config.kage_bunshin_enabled,
+                kage_bunshin_active,
                 std::time::Duration::from_secs(config.jutsu_stage_timeout_secs),
                 std::time::Duration::from_secs(config.jutsu_pipeline_timeout_secs),
             ),
@@ -589,12 +745,18 @@ async fn main() -> anyhow::Result<()> {
         mr_repo.clone(),
         repo_repo.clone(),
     ));
-    let merge_mr = Arc::new(application::use_cases::merge_mr::MergeMrUseCase::new(
-        mr_repo.clone(),
-        repo_repo.clone(),
-        vcs.clone(),
-        event_publisher.clone(), // Phase 34-V2
-    ));
+    let merge_mr = Arc::new(
+        application::use_cases::merge_mr::MergeMrUseCase::new(
+            mr_repo.clone(),
+            repo_repo.clone(),
+            vcs.clone(),
+            event_publisher.clone(), // Phase 34-V2
+        )
+        // Phase 42-pre-Fix — commits fusionnés visibles dans la page Commits
+        .with_operation_repo(repo.clone())
+        // Phase 43-D — Merge Guards (CI verte, veto du Swarm)
+        .with_merge_guards(merge_guard.clone()),
+    );
     let close_mr = Arc::new(application::use_cases::close_mr::CloseMrUseCase::new(
         mr_repo.clone(),
         repo_repo.clone(),
@@ -620,6 +782,95 @@ async fn main() -> anyhow::Result<()> {
         ),
     );
     info!("🕳️⚡ Cross-Repo MR initialisé (Phase 37E — Le Trou de Ver Git)");
+
+    // ── Phase 43 — Swarm (Tribunal de Revue Multi-Agents) 🐝⚖️ ──────────
+    let swarm_repo: Arc<dyn domain::ports::swarm_repository::SwarmRepository> = Arc::new(
+        infrastructure::persistence::postgres_swarm_repo::PostgresSwarmRepo::new(pg_pool.clone()),
+    );
+    let swarm_status_reporter =
+        manage_commit_statuses.clone() as Arc<dyn application::use_cases::finalize_pipeline::CommitStatusReporter>;
+    // Actif seulement si au moins un juge a un LLM et que Kafka est joignable.
+    let swarm_active =
+        config.swarm_enabled && !swarm_judges.is_empty() && event_publisher.is_some();
+    let swarm_review = Arc::new(
+        application::use_cases::swarm_review::SwarmReviewUseCase::new(
+            mr_repo.clone(),
+            repo_repo.clone(),
+            vcs.clone(),
+            swarm_repo.clone(),
+            swarm_status_reporter.clone(),
+            swarm_judges.clone(),
+            oracle_local_llm.clone(),
+        )
+        // Phase D7 — timeout par juge configurable (`SWARM_AGENT_TIMEOUT_SECS`).
+        .with_agent_timeout(std::time::Duration::from_secs(config.swarm_agent_timeout_secs))
+        // Phase D6 — rattrapage `after_stages` si la CI est déjà verte à l'ouverture de la MR.
+        .with_pipeline_repo(pipeline_repo.clone())
+        // Phase 42-pre V2 — surcharge du routage LLM lue sur le dépôt cible.
+        .with_llm_router(llm_router.clone()),
+    );
+    // Phase D7 — détection du goulot Ollama (route directe ou repli local Privacy Shield)
+    // et avertissements de configuration au démarrage.
+    let swarm_uses_direct_ollama = swarm_judges
+        .iter()
+        .any(|j| j.llm.provider() == application::use_cases::llm_privacy::LOCAL_PROVIDER);
+    let swarm_has_local_bottleneck = swarm_uses_direct_ollama || oracle_local_llm.is_some();
+    let swarm_workers = domain::entities::poll_interval::effective_worker_count(config.swarm_worker_count);
+
+    if let Some(raw_ms) = config.kafka_max_poll_interval_ms {
+        let clamped = domain::entities::poll_interval::clamp_poll_interval_ms(raw_ms);
+        if clamped != raw_ms {
+            warn!(
+                raw_ms,
+                clamped_ms = clamped,
+                "⚠️ KAFKA_MAX_POLL_INTERVAL_MS={}ms hors bornes librdkafka [{}, {}] — borné à {}ms",
+                raw_ms,
+                domain::entities::poll_interval::MIN_POLL_INTERVAL_MS,
+                domain::entities::poll_interval::MAX_POLL_INTERVAL_MS,
+                clamped,
+            );
+        }
+    }
+    if config.swarm_enabled && config.swarm_run_timeout_secs < config.swarm_agent_timeout_secs {
+        warn!(
+            swarm_run_timeout_secs = config.swarm_run_timeout_secs,
+            swarm_agent_timeout_secs = config.swarm_agent_timeout_secs,
+            "⚠️🐝 SWARM_RUN_TIMEOUT_SECS ({}s) < SWARM_AGENT_TIMEOUT_SECS ({}s) : le watchdog peut expirer \
+             un run avant qu'un seul juge n'atteigne son timeout (heartbeat émis après chaque juge).",
+            config.swarm_run_timeout_secs,
+            config.swarm_agent_timeout_secs,
+        );
+    }
+    if swarm_active && swarm_workers > 1 && swarm_has_local_bottleneck {
+        warn!(
+            workers = swarm_workers,
+            direct_ollama = swarm_uses_direct_ollama,
+            local_fallback = oracle_local_llm.is_some(),
+            "⚠️🐝 SWARM_WORKER_COUNT={} avec Ollama ({}) : les appels locaux sont sérialisés par Semaphore(1) — \
+             risque de contention et d'expiration watchdog sur SWARM_RUN_TIMEOUT_SECS ({}s). \
+             Gardez SWARM_WORKER_COUNT=1 en local ou augmentez SWARM_RUN_TIMEOUT_SECS.",
+            swarm_workers,
+            if swarm_uses_direct_ollama {
+                "juge routé Ollama"
+            } else {
+                "repli local / fallback Ollama"
+            },
+            config.swarm_run_timeout_secs,
+        );
+    }
+    if swarm_active {
+        info!(
+            judges = swarm_judges.len(),
+            topic = %config.swarm_topic,
+            agent_timeout_secs = config.swarm_agent_timeout_secs,
+            run_timeout_secs = config.swarm_run_timeout_secs,
+            "🐝⚖️ Swarm initialisé (Phase 43 — Tribunal de Revue Multi-Agents)"
+        );
+    } else if config.swarm_enabled {
+        warn!("⚠️ Swarm inactif — aucun juge n'a de LLM ou Kafka indisponible");
+    } else {
+        info!("ℹ️ Swarm désactivé par configuration (SWARM_ENABLED=false)");
+    }
 
     // ── Phase 28B — ANBU Checkpoints ──────────────────
     let anbu_repo: Arc<dyn domain::ports::anbu_repository::AnbuRepository> = Arc::new(
@@ -654,11 +905,13 @@ async fn main() -> anyhow::Result<()> {
         application::use_cases::update_issue::UpdateIssueUseCase::new(
             issue_repo.clone(),
             repo_repo.clone(),
+            actor_repo.clone(),
         ),
     );
     let close_issue = Arc::new(application::use_cases::close_issue::CloseIssueUseCase::new(
         issue_repo.clone(),
         repo_repo.clone(),
+        actor_repo.clone(),
         event_publisher.clone(), // Phase 34-V2
     ));
     // comment_issue construit après le bloc fédération (Phase 37F — besoin de remote_fetcher)
@@ -666,6 +919,7 @@ async fn main() -> anyhow::Result<()> {
         application::use_cases::manage_labels::ManageLabelsUseCase::new(
             issue_repo.clone(),
             repo_repo.clone(),
+            actor_repo.clone(),
         ),
     );
     info!("🎯 Issues/Tickets initialisé (Phase 33)");
@@ -782,6 +1036,13 @@ async fn main() -> anyhow::Result<()> {
         ),
     );
 
+    // Session 8 Ch3 — Journal d'audit générique par dépôt partagé (REST + Git HTTP) 📒
+    let repo_audit_repo: Arc<dyn domain::ports::repo_audit::RepoAuditRepository> = Arc::new(
+        infrastructure::persistence::postgres_repo_audit::PostgresRepoAuditRepo::new(
+            pg_pool.clone(),
+        ),
+    );
+
     let shared_state = SharedState {
         create_operation,
         get_operation,
@@ -798,16 +1059,13 @@ async fn main() -> anyhow::Result<()> {
         get_blob,
         list_refs: list_refs_uc,
         sensei_chat,
-        sensei_ollama_url: if config.sensei_enabled {
-            Some(config.sensei_ollama_url.clone())
-        } else {
-            None
-        },
         // Phase 17 — Diff Colorisé
         vcs_engine: vcs.clone(),
         operation_repo: repo.clone(),
-        // Phase 19A — Auth & RBAC
+        // Phase 19A — Auth & RBAC (Phase P6 : cookie HttpOnly)
         auth_service: auth_service.clone(),
+        jwt_duration_secs: config.jwt_duration_secs,
+        cookie_secure: config.cookie_secure,
         actor_repo: actor_repo.clone(),
         repo_repo: repo_repo.clone(),
         register_actor,
@@ -818,7 +1076,10 @@ async fn main() -> anyhow::Result<()> {
         github_service: github_service.clone(),
         // Phase 20 — GitHub OAuth
         oauth_github,
-        frontend_url: std::env::var("FRONTEND_URL").ok(),
+        frontend_url: std::env::var("FRONTEND_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty()),
         // Phase 20B — Le Clonage Massif
         list_github_repos,
         bulk_import_github,
@@ -866,6 +1127,15 @@ async fn main() -> anyhow::Result<()> {
         run_pipeline: run_pipeline.clone(),
         pipeline_repo: pipeline_repo.clone(),
         event_publisher: event_publisher.clone(),
+        // Phase 43 — Swarm (Tribunal de Revue Multi-Agents) 🐝
+        swarm_repo: swarm_repo.clone(),
+        swarm_enabled: swarm_active,
+        // Phase 43-D — Merge Guards 🛡️
+        merge_guard,
+        // Phase 42-pre V2 — Routage LLM dynamique 🧠🔌
+        llm_router: Some(llm_router.clone()),
+        // Session 8 Ch3 — Journal d'audit générique par dépôt 📒
+        repo_audit_repo: repo_audit_repo.clone(),
     };
 
     // ── Git Bridge HTTP (Phase 12A) ────────────────────
@@ -898,6 +1168,14 @@ async fn main() -> anyhow::Result<()> {
             // Phase 27-ter — Federation Push fanout
             federation_service: federation_service.clone(),
             federation_domain: config.federation_domain.clone(),
+            // Phase D2 — Protection de branche au push (+ journal d'audit partagé)
+            authorize_branch_push: Arc::new(
+                application::use_cases::authorize_branch_push::AuthorizeBranchPushUseCase::new(Some(
+                    repo_audit_repo.clone(),
+                )),
+            ),
+            // Session 8 Ch3 — Auto-fermeture best-effort des MR Kage Bunshin obsolètes
+            mr_repo: mr_repo.clone(),
         };
         create_router(shared_state.clone()).merge(create_git_router(git_state))
     } else {
@@ -1004,15 +1282,21 @@ async fn main() -> anyhow::Result<()> {
     // ── Phase 40 : Jutsu Consumer (Kafka → Docker CI/CD) ───────────
     if config.jutsu_enabled {
         if let Some(run_pipeline_uc) = run_pipeline.clone() {
+            let jutsu_max_poll_ms = domain::entities::poll_interval::jutsu_max_poll_interval_ms(
+                config.jutsu_pipeline_timeout_secs,
+                config.kafka_max_poll_interval_ms,
+            );
+            let jutsu_workers =
+                domain::entities::poll_interval::effective_worker_count(config.jutsu_worker_count);
             match JutsuConsumer::new(
                 &config.kafka_brokers,
                 &config.jutsu_topic,
                 &config.jutsu_consumer_group,
+                jutsu_max_poll_ms,
                 cancel_token.clone(),
             ) {
                 Ok(consumer) => {
                     let workspace_root = std::path::PathBuf::from(&config.vcs_workspace_root);
-                    let worker_count = config.jutsu_worker_count;
                     let vcs_for_jutsu: Arc<dyn domain::ports::vcs_engine::VcsEngine> = vcs.clone();
 
                     tokio::spawn(consumer.run(
@@ -1021,12 +1305,16 @@ async fn main() -> anyhow::Result<()> {
                         vcs_for_jutsu,
                         repo_repo.clone()
                             as Arc<dyn domain::ports::repo_repository::RepoRepository>,
+                        pipeline_repo.clone(), // Phase 42-pre-Fix : garde d'idempotence
                         workspace_root,
-                        worker_count,
+                        jutsu_workers,
                     ));
                     info!(
-                        "🥷 Jutsu Consumer démarré (Phase 40 — {} workers, topic: {})",
-                        config.jutsu_worker_count, config.jutsu_topic
+                        workers = jutsu_workers,
+                        max_poll_interval_ms = jutsu_max_poll_ms,
+                        topic = %config.jutsu_topic,
+                        "🥷 Jutsu Consumer démarré (Phase 40/D7 — {} workers, max.poll.interval.ms={}ms, topic: {})",
+                        jutsu_workers, jutsu_max_poll_ms, config.jutsu_topic
                     );
                 }
                 Err(e) => {
@@ -1040,42 +1328,62 @@ async fn main() -> anyhow::Result<()> {
 
     // ── Phase 41 : Kage Bunshin Consumer (Kafka → Auto-Healing) ─────
     if config.kage_bunshin_enabled {
-        if let (Some(llm), Some(runner)) = (sensei_llm_arc.clone(), container_runner.clone()) {
+        if let (Some(llm), Some(runner)) = (kage_bunshin_llm.clone(), container_runner.clone()) {
             let kage_bunshin_uc = Arc::new(
                 application::use_cases::kage_bunshin::KageBunshinUseCase::new(
                     llm,
+                    sensei_local_llm.clone(), // Phase 42-pre-Fix : repli local (confidentialité)
                     pipeline_repo.clone(),
                     runner,
                     std::time::Duration::from_secs(config.kage_bunshin_shadow_timeout_secs),
                     config.kage_bunshin_confidence_threshold,
-                ),
+                )
+                // Phase 42-pre V2 — surcharge du routage LLM par dépôt.
+                .with_llm_router(llm_router.clone()),
+            );
+            let kb_max_poll_ms = domain::entities::poll_interval::kage_bunshin_max_poll_interval_ms(
+                config.kage_bunshin_heal_timeout_secs,
+                config.kafka_max_poll_interval_ms,
+            );
+            let kb_workers = domain::entities::poll_interval::effective_worker_count(
+                config.kage_bunshin_worker_count,
             );
 
             match kage_bunshin_consumer::KageBunshinConsumer::new(
                 &config.kafka_brokers,
                 &config.kage_bunshin_topic,
                 &config.kage_bunshin_consumer_group,
+                kb_max_poll_ms,
                 cancel_token.clone(),
             ) {
                 Ok(consumer) => {
+                    // Phase 43 (Q4) — les MR auto-fix passent devant le Tribunal.
+                    let consumer = consumer
+                        .with_swarm_publisher(if swarm_active { event_publisher.clone() } else { None })
+                        // Phase D1 — CI du commit shadow (MR auto-fix protégée par les Merge Guards).
+                        .with_pipeline_publisher(event_publisher.clone());
                     let workspace_root = std::path::PathBuf::from(&config.vcs_workspace_root);
-                    let worker_count = config.kage_bunshin_worker_count;
                     let vcs_for_kb: Arc<dyn domain::ports::vcs_engine::VcsEngine> = vcs.clone();
 
                     tokio::spawn(consumer.run(
                         kage_bunshin_uc,
+                        finalize_pipeline.clone(), // Phase 42-pre-Fix
                         pipeline_repo.clone(),
                         vcs_for_kb,
                         repo_repo.clone()
                             as Arc<dyn domain::ports::repo_repository::RepoRepository>,
                         mr_repo.clone(),
                         actor_repo.clone(),
+                        notification_repo.clone(), // Phase 42-pre-Fix — notif MR auto-fix
                         workspace_root,
-                        worker_count,
+                        kb_workers,
                     ));
                     info!(
-                        "🥷 Kage Bunshin Consumer démarré (Phase 41 — {} workers, topic: {})",
-                        config.kage_bunshin_worker_count, config.kage_bunshin_topic
+                        workers = kb_workers,
+                        max_poll_interval_ms = kb_max_poll_ms,
+                        topic = %config.kage_bunshin_topic,
+                        "🥷 Kage Bunshin Consumer démarré (Phase 41/D7 — {} workers, max.poll.interval.ms={}ms, topic: {})",
+                        kb_workers, kb_max_poll_ms, config.kage_bunshin_topic
                     );
                 }
                 Err(e) => {
@@ -1083,11 +1391,57 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         } else {
-            warn!("⚠️ Kage Bunshin non démarré — Sensei LLM ou Docker non disponible");
+            warn!("⚠️ Kage Bunshin non démarré — aucun LLM routé ou Docker non disponible");
         }
     } else {
         info!("ℹ️ Kage Bunshin désactivé par configuration (KAGE_BUNSHIN_ENABLED=false)");
     }
+
+    // ── Phase 42-pre-Fix : Watchdog Kage Bunshin ───────────────────────
+    // Toujours actif : expire aussi les heals orphelins hérités d'un
+    // redémarrage ou d'un consumer indisponible (pipeline « running » à vie).
+    tokio::spawn(kage_bunshin_watchdog::run(
+        finalize_pipeline.clone(),
+        std::time::Duration::from_secs(config.kage_bunshin_heal_timeout_secs),
+        cancel_token.clone(),
+    ));
+
+    // ── Phase 43 : Swarm Consumer + Watchdog (Kafka → Tribunal) 🐝 ───────
+    if swarm_active {
+        let swarm_max_poll_ms = domain::entities::poll_interval::swarm_max_poll_interval_ms(
+            config.swarm_run_timeout_secs,
+            config.swarm_agent_timeout_secs,
+            swarm_workers,
+            swarm_has_local_bottleneck,
+            config.kafka_max_poll_interval_ms,
+        );
+        match swarm_consumer::SwarmConsumer::new(
+            &config.kafka_brokers,
+            &config.swarm_topic,
+            &config.swarm_consumer_group,
+            swarm_max_poll_ms,
+            cancel_token.clone(),
+        ) {
+            Ok(consumer) => {
+                tokio::spawn(consumer.run(swarm_review.clone(), swarm_workers));
+                info!(
+                    workers = swarm_workers,
+                    max_poll_interval_ms = swarm_max_poll_ms,
+                    topic = %config.swarm_topic,
+                    "🐝 Swarm Consumer démarré (Phase 43/D7 — {} workers, max.poll.interval.ms={}ms, topic: {})",
+                    swarm_workers, swarm_max_poll_ms, config.swarm_topic
+                );
+            }
+            Err(e) => warn!("⚠️ Swarm Consumer non disponible: {e}"),
+        }
+    }
+    // Toujours actif : expire aussi les runs orphelins hérités d'un redémarrage.
+    tokio::spawn(swarm_consumer::run_watchdog(
+        swarm_repo.clone(),
+        swarm_status_reporter.clone(),
+        std::time::Duration::from_secs(config.swarm_run_timeout_secs),
+        cancel_token.clone(),
+    ));
 
     // ── Serveur Tonic (gRPC / Ninpo) ───────────────
     let grpc_addr = SocketAddr::from(([0, 0, 0, 0], config.grpc_port));
@@ -1187,18 +1541,26 @@ async fn main() -> anyhow::Result<()> {
             ),
         ) {
             (Some(cs), Some(llm), Ok(consumer)) => {
-                let reviewer = Arc::new(ReviewOperationUseCase::new(
-                    repo.clone(),
-                    vcs.clone(),
-                    llm.clone(),
-                    review_repo.clone(),
-                    cs.clone(),
-                ));
+                let reviewer = Arc::new(
+                    ReviewOperationUseCase::new(
+                        repo.clone(),
+                        vcs.clone(),
+                        llm.clone(),
+                        review_repo.clone(),
+                        cs.clone(),
+                        // Phase 42 — Privacy Shield : politique du dépôt + repli local
+                        repo_repo.clone() as Arc<dyn domain::ports::repo_repository::RepoRepository>,
+                        oracle_local_llm.clone(),
+                    )
+                    // Phase 42-pre V2 — surcharge du routage LLM par dépôt.
+                    .with_llm_router(llm_router.clone()),
+                );
 
                 info!(
                     topic = %config.kafka_analysis_topic,
                     group = %config.oracle_consumer_group,
-                    model = %config.ollama_model,
+                    model = %llm.model_name(),
+                    provider = %llm.provider(),
                     "🔮 Oracle Reviewer — Consumer Kafka actif"
                 );
 

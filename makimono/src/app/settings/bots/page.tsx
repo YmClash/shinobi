@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { useAuth } from "@/hooks/use-auth";
+import { getGitCloneUrl } from "@/lib/api";
 import {
   createServiceAccount,
   listServiceAccounts,
@@ -50,9 +51,24 @@ export default function BotsPage() {
     }
   }, []);
 
+  // Chargement initial — setState uniquement dans les callbacks asynchrones (Phase D3).
   useEffect(() => {
-    if (user) loadBots();
-  }, [user, loadBots]);
+    if (!user) return;
+    let cancelled = false;
+    listServiceAccounts()
+      .then((res) => {
+        if (!cancelled) setBots(res.service_accounts);
+      })
+      .catch(() => {
+        if (!cancelled) setError("Impossible de charger vos Service Accounts");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -119,12 +135,13 @@ export default function BotsPage() {
           🤖 Service Accounts
         </h1>
         <p className="text-sm text-muted-foreground mt-1">
-          Les Service Accounts sont des agents IA qui héritent de vos permissions.
-          Ils peuvent publier du code via{" "}
+          Les Service Accounts sont des agents IA qui héritent de vos permissions
+          (plafonnées à <code className="text-xs font-mono bg-muted px-1 py-0.5 rounded">contributor</code> pour
+          les statuts CI et pipelines). Ils peuvent pousser du code via{" "}
           <code className="text-xs font-mono bg-muted px-1.5 py-0.5 rounded">
             git push
           </code>{" "}
-          en utilisant leur propre PAT.
+          ou reporter des statuts CI avec leur propre PAT.
         </p>
       </div>
 
@@ -168,17 +185,23 @@ export default function BotsPage() {
 
         <form onSubmit={handleCreate} className="bot-create-form">
           <div className="bot-form-row">
-            <input
-              type="text"
-              placeholder="Handle (ex: my-oracle-bot)"
-              value={handle}
-              onChange={(e) => setHandle(e.target.value)}
-              className="auth-input"
-              disabled={creating}
-              required
-              pattern="[a-z0-9\-_]+"
-              maxLength={39}
-            />
+            {/* Phase D9-fix — préfixe automatique `{parent}-` pour isoler les noms par compte */}
+            <div className="bot-handle-field">
+              <span className="bot-handle-prefix" title="Préfixe automatique de votre compte">
+                @{user.handle.toLowerCase()}-
+              </span>
+              <input
+                type="text"
+                placeholder="Nom du bot (ex: ci-bot)"
+                value={handle}
+                onChange={(e) => setHandle(e.target.value)}
+                className="bot-handle-input"
+                disabled={creating}
+                required
+                pattern="[a-z0-9\-_]+"
+                maxLength={39}
+              />
+            </div>
             <input
               type="text"
               placeholder="Nom d'affichage (optionnel)"
@@ -189,6 +212,11 @@ export default function BotsPage() {
               maxLength={64}
             />
           </div>
+          {handle.trim() && (
+            <p className="text-xs text-muted-foreground font-mono">
+              Handle global : @{user.handle.toLowerCase()}-{handle.toLowerCase().trim().replace(new RegExp(`^${user.handle.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-(?=[^-])`), "")}
+            </p>
+          )}
           <button
             type="submit"
             disabled={creating || !handle.trim()}
@@ -328,11 +356,16 @@ export default function BotsPage() {
         </div>
         <pre className="pat-code-block mt-4">
           <code>
-            {`# Votre bot peut pusher sur vos repos
-git remote add shinobi ${process.env.NEXT_PUBLIC_GIT_URL || "https://api.jjshinobi.dev"}/${user.handle}/mon-repo.git
+            {`# Git push (Basic Auth) ou Commit Status API (Bearer PAT)
+git remote add shinobi ${getGitCloneUrl(user.handle, "mon-repo")}
 git push shinobi main
-# Username: <bot-handle>
-# Password: shb_xxxxxxxxxxxxxxxxxxxxxxxx...`}
+# Username: ${user.handle.toLowerCase()}-ci-bot  |  Password: shb_xxxxxxxxxxxxxxxx...
+
+# Reporter un statut CI externe (Phase D9)
+curl -X POST -H "Authorization: Bearer shb_xxxxxxxx..." \\
+  -H "Content-Type: application/json" \\
+  -d '{"state":"success","context":"drone/build"}' \\
+  ${process.env.NEXT_PUBLIC_API_URL || "http://localhost:3000"}/api/v1/repos/${user.handle}/mon-repo/statuses/<SHA>`}
           </code>
         </pre>
       </div>

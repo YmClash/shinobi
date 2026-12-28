@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useAuth } from "@/hooks/use-auth";
 import { useHealth } from "@/hooks/use-api";
 import { Badge } from "@/components/ui/badge";
@@ -10,6 +10,13 @@ export function Header() {
   const { data: health } = useHealth();
   const { user, loading: authLoading, logout } = useAuth();
   const pathname = usePathname();
+  const router = useRouter();
+
+  const handleLogout = async () => {
+    await logout();
+    // Revalide un éventuel RSC privé affiché après suppression du cookie HttpOnly.
+    router.refresh();
+  };
 
   // Detect repo context from URL: /[owner]/[repo]/...
   const segments = pathname.split("/").filter(Boolean);
@@ -54,9 +61,12 @@ export function Header() {
                   title="Voir mon profil"
                 >
                   {user.avatar_url ? (
+                    // eslint-disable-next-line @next/next/no-img-element -- avatar fédéré (domaine arbitraire) : incompatible avec les remotePatterns de next/image
                     <img
                       src={user.avatar_url}
                       alt={user.handle}
+                      loading="lazy"
+                      referrerPolicy="no-referrer"
                       className="header-user-avatar-img"
                     />
                   ) : (
@@ -67,7 +77,7 @@ export function Header() {
                   <span className="header-user-handle">{user.handle}</span>
                 </Link>
                 <button
-                  onClick={logout}
+                  onClick={handleLogout}
                   className="header-logout-btn"
                   title="Déconnexion"
                 >

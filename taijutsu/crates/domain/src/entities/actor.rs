@@ -24,6 +24,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::errors::DomainError;
+
 // ── Noms Réservés (Phase 25 — Bouclier Anti-Usurpation) ──────────────
 
 /// Handles réservés par le système SHINOBI.
@@ -40,6 +42,8 @@ pub const RESERVED_HANDLES: &[&str] = &[
     // Phase 27-pre — Élargissement du bouclier
     "noreply", "security", "administrator",
     "abuse", "postmaster", "webmaster",
+    // Phase 43 — Les juges du Tribunal (Swarm)
+    "sannin", "ronin",
 ];
 
 /// Vérifie si un handle est réservé par le système.
@@ -65,6 +69,22 @@ pub const SYSTEM_ACTOR_ID: Uuid = Uuid::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 ///
 /// Vegapunk Tweak #11 : identité du clone.
 pub const SENSEI_ACTOR_HANDLE: &str = "shinobi-sensei-bot";
+
+// ── Phase 43 — Les 3 Juges du Swarm (synchronisés avec migration 035) ──
+
+/// 📜 Sannin — Architecture & Clean Code. `00000000-0000-0000-0000-00000000a001`
+pub const SANNIN_BOT_ID: Uuid =
+    Uuid::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xa0, 0x01]);
+/// 🔍 Oracle — Sécurité & Robustesse. `00000000-0000-0000-0000-00000000a002`
+pub const ORACLE_BOT_ID: Uuid =
+    Uuid::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xa0, 0x02]);
+/// 😈 Ronin — Tests, Chaos & Edge-Cases. `00000000-0000-0000-0000-00000000a003`
+pub const RONIN_BOT_ID: Uuid =
+    Uuid::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xa0, 0x03]);
+
+pub const SANNIN_BOT_HANDLE: &str = "shinobi-sannin-bot";
+pub const ORACLE_BOT_HANDLE: &str = "shinobi-oracle-bot";
+pub const RONIN_BOT_HANDLE: &str = "shinobi-ronin-bot";
 
 /// UUID déterministe du dépôt par défaut.
 /// Les opérations MVP existantes y sont rattachées lors de la migration.
@@ -238,6 +258,113 @@ impl Actor {
     }
 }
 
+/// Longueur maximale d'un handle de Service Account préfixé (`{parent}-{nom}`, Phase D9-fix).
+pub const MAX_BOT_HANDLE_LEN: usize = 64;
+
+/// Valide un nom court de bot (1..=39 car., `[a-z0-9-_]`, sans tiret en bordure).
+pub fn validate_bot_name(name: &str) -> Result<(), DomainError> {
+    if name.is_empty() || name.len() > 39 {
+        return Err(DomainError::BusinessRule(
+            "Le nom du bot doit contenir entre 1 et 39 caractères".to_string(),
+        ));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    {
+        return Err(DomainError::BusinessRule(
+            "Le nom du bot ne peut contenir que des lettres minuscules, chiffres, tirets et underscores"
+                .to_string(),
+        ));
+    }
+    if name.starts_with('-') || name.ends_with('-') {
+        return Err(DomainError::BusinessRule(
+            "Le nom du bot ne peut pas commencer ou finir par un tiret".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Phase D9-fix — Construit le handle global unique d'un Service Account scopé
+/// par son créateur humain : `{parent_handle}-{nom}`.
+///
+/// - Deux comptes distincts peuvent créer chacun un bot `ci-bot` sans collision
+///   (`@naruto-ci-bot` vs `@ymclash-ci-bot`) ;
+/// - Un tiers ne peut plus squatter le préfixe d'un autre humain (`@ymclash`
+///   saisissant `naruto-ci-bot` obtient `@ymclash-naruto-ci-bot`) ;
+/// - Compatibilité API : si le créateur passe déjà `{parent}-{nom}`, le préfixe
+///   n'est pas doublé (`naruto-ci-bot` reste `naruto-ci-bot`).
+pub fn scope_service_account_handle(
+    parent_handle: &str,
+    raw_name: &str,
+) -> Result<String, DomainError> {
+    validate_bot_name(raw_name)?;
+
+    let prefix = format!("{}-", parent_handle.to_ascii_lowercase());
+    let short_name = match raw_name.strip_prefix(&prefix) {
+        Some(rest) if !rest.is_empty() && !rest.starts_with('-') => rest,
+        _ => raw_name,
+    };
+
+    let scoped = format!("{prefix}{short_name}");
+    if scoped.len() > MAX_BOT_HANDLE_LEN {
+        return Err(DomainError::BusinessRule(format!(
+            "Le handle complet '{scoped}' dépasse la limite de {MAX_BOT_HANDLE_LEN} caractères"
+        )));
+    }
+    if is_reserved_handle(&scoped) {
+        return Err(DomainError::BusinessRule(format!(
+            "Le handle '{scoped}' est réservé par le système SHINOBI et ne peut pas être utilisé"
+        )));
+    }
+    Ok(scoped)
+}
+
+// ── Phase D9 — Héritage RBAC plafonné des Service Accounts ────────────
+
+/// Calcule le rôle effectif d'un acteur sur un dépôt (Phase D9).
+///
+/// Règles pures :
+/// 1. Un rôle **direct** (table `collaborators` ou `owner_id`) prime toujours —
+///    y compris un rôle `viewer` explicitement attribué à un bot (session Fellow),
+///    qui **restreint** alors ses droits plutôt que d'hériter du parent.
+/// 2. Sans rôle direct, un Service Account (`is_ai_agent == true`) hérite du rôle
+///    de son parent humain, **plafonné à `contributor`** : un agent IA n'hérite
+///    jamais du rôle `owner` (ni `maintainer`) pour préserver l'inviolabilité des
+///    Merge Guards, Settings et protections de branche (Phase D2).
+/// 3. Un parent `viewer` transmet `viewer` (lecture seule sur dépôt privé).
+pub fn effective_repo_role<'a>(
+    direct_role: Option<&'a str>,
+    is_ai_agent: bool,
+    parent_role: Option<&str>,
+) -> Option<&'a str> {
+    if direct_role.is_some() {
+        return direct_role;
+    }
+    if !is_ai_agent {
+        return None;
+    }
+    match parent_role {
+        Some("owner" | "maintainer" | "contributor") => Some("contributor"),
+        Some("viewer") => Some("viewer"),
+        _ => None,
+    }
+}
+
+/// Phase D9 — Garde de lecture sur un dépôt (public, ou acteur avec un rôle effectif).
+pub fn check_repo_read_access(
+    is_public: bool,
+    effective_role: Option<&str>,
+) -> Result<(), DomainError> {
+    if is_public || effective_role.is_some() {
+        Ok(())
+    } else {
+        Err(DomainError::Forbidden(
+            "Accès refusé : ce dépôt est privé".to_string(),
+        ))
+    }
+}
+
 // ── Tests unitaires ───────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -341,5 +468,99 @@ mod tests {
         assert!(is_reserved_handle("admin"));
         assert!(!is_reserved_handle("alice"));
         assert!(!is_reserved_handle("ymclash-oracle-bot"));
+    }
+
+    // ── Phase D9 — Héritage RBAC plafonné & lecture privée ──
+
+    #[test]
+    fn effective_role_direct_always_wins() {
+        assert_eq!(effective_repo_role(Some("owner"), false, None), Some("owner"));
+        // Bot explicitement restreint en viewer (Fellow) : ne doit PAS hériter de son parent owner
+        assert_eq!(
+            effective_repo_role(Some("viewer"), true, Some("owner")),
+            Some("viewer")
+        );
+        // Bot explicitement collaborateur sur le dépôt d'un tiers
+        assert_eq!(
+            effective_repo_role(Some("contributor"), true, None),
+            Some("contributor")
+        );
+    }
+
+    #[test]
+    fn effective_role_service_account_inherits_capped_to_contributor() {
+        assert_eq!(
+            effective_repo_role(None, true, Some("owner")),
+            Some("contributor")
+        );
+        assert_eq!(
+            effective_repo_role(None, true, Some("maintainer")),
+            Some("contributor")
+        );
+        assert_eq!(
+            effective_repo_role(None, true, Some("contributor")),
+            Some("contributor")
+        );
+        assert_eq!(
+            effective_repo_role(None, true, Some("viewer")),
+            Some("viewer")
+        );
+        assert_eq!(effective_repo_role(None, true, None), None);
+        assert_eq!(effective_repo_role(None, true, Some("unknown")), None);
+    }
+
+    #[test]
+    fn effective_role_human_never_inherits() {
+        assert_eq!(effective_repo_role(None, false, Some("owner")), None);
+    }
+
+    #[test]
+    fn read_access_allows_public_and_any_role_denies_stranger_on_private() {
+        assert!(check_repo_read_access(true, None).is_ok());
+        assert!(check_repo_read_access(false, Some("viewer")).is_ok());
+        assert!(check_repo_read_access(false, Some("contributor")).is_ok());
+        assert!(matches!(
+            check_repo_read_access(false, None),
+            Err(DomainError::Forbidden(_))
+        ));
+    }
+
+    // ── Phase D9-fix — Handles de Service Accounts scopés par parent ──
+
+    #[test]
+    fn scope_service_account_isolates_accounts_and_prevents_squatting() {
+        assert_eq!(
+            scope_service_account_handle("naruto", "ci-bot").unwrap(),
+            "naruto-ci-bot"
+        );
+        assert_eq!(
+            scope_service_account_handle("ymclash", "ci-bot").unwrap(),
+            "ymclash-ci-bot"
+        );
+        // Un autre compte qui tente "naruto-ci-bot" reste confiné à son propre préfixe
+        assert_eq!(
+            scope_service_account_handle("ymclash", "naruto-ci-bot").unwrap(),
+            "ymclash-naruto-ci-bot"
+        );
+        // Compatibilité API : le créateur qui passe déjà son préfixe ne le double pas
+        assert_eq!(
+            scope_service_account_handle("naruto", "naruto-ci-bot").unwrap(),
+            "naruto-ci-bot"
+        );
+        // Nom court identique au parent → naruto-naruto (valide, sans strip abusif)
+        assert_eq!(
+            scope_service_account_handle("naruto", "naruto").unwrap(),
+            "naruto-naruto"
+        );
+    }
+
+    #[test]
+    fn scope_service_account_rejects_invalid_names_and_overflow() {
+        for bad in ["", "-bad", "bad-", "BAD", "has space", "a.b"] {
+            assert!(scope_service_account_handle("naruto", bad).is_err());
+        }
+        let long_parent = "a".repeat(35);
+        let long_bot = "b".repeat(35);
+        assert!(scope_service_account_handle(&long_parent, &long_bot).is_err());
     }
 }

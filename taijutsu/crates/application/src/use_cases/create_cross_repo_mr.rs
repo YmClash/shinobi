@@ -177,6 +177,10 @@ impl CreateCrossRepoMrUseCase {
         // un nouveau méthode sur MrRepository, mais c'est OK pour la V1.
 
         // ── Étape 7 : Trou de Ver — Ouverture du portail ────────────
+        // Phase D6-fix : s'assurer que les deux workspaces sont chargés en mémoire
+        // (après redémarrage, un des deux peut manquer dans `JujutsuEngine.handles`).
+        self.vcs.init_workspace(&parent.owner_id, &parent.id).await?;
+        self.vcs.init_workspace(&fork.owner_id, &fork.id).await?;
         self.vcs
             .fetch_fork_refs(&parent.id, &fork.id)
             .await?;
@@ -370,6 +374,16 @@ impl CreateCrossRepoMrUseCase {
                 "repository": { "id": parent.id },
                 "sender": { "id": cmd.author_id },
             }),
+        );
+
+        // Phase 43 — Convoquer le Tribunal (jutsu.yml du dépôt PARENT fait loi).
+        super::swarm_review::request_swarm_fire_and_forget(
+            &self.event_publisher,
+            domain::entities::swarm::SwarmRequest::for_mr(
+                mr.repository_id,
+                mr.id,
+                domain::entities::swarm::SwarmTrigger::MrOpened,
+            ),
         );
 
         Ok(mr)

@@ -51,6 +51,7 @@ export async function ShikiCodeBlock({
       <div
         className="shiki-content p-0 overflow-x-auto text-xs leading-5 font-mono"
         style={{ counterReset: `line ${startLine - 1}` }}
+        // eslint-disable-next-line react/no-danger -- Phase D8 : HTML généré par Shiki `codeToHtml` (code échappé, aucun transformer), jamais issu de Markdown ni d'un LLM
         dangerouslySetInnerHTML={{ __html: html }}
       />
     </div>

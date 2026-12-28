@@ -6,7 +6,7 @@
 // Uses @floating-ui for rock-solid positioning.
 // ═══════════════════════════════════════════════════════════════
 
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useRef, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import {
   useFloating,
@@ -41,6 +41,10 @@ function getNotifIcon(type: string) {
       return "🔒";
     case "mr_merged":
       return "⚔️";
+    case "mr_opened":
+      return "🔀";
+    case "auto_heal_mr": // Phase 42-pre-Fix — MR auto-fix Sensei
+      return "🥷";
     default:
       return "🔔";
   }
@@ -87,7 +91,9 @@ export function NotificationBell({ collapsed = false }: NotificationBellProps) {
   } = useNotifications(5); // Max 5 in mini-dropdown
 
   // ── @floating-ui positioning ─────────────────────────────
-  const { refs, floatingStyles } = useFloating({
+  // Phase D3 : `elements` (état) plutôt que `refs.reference.current` ; setters extraits
+  // une fois (aucun accès à un ref pendant le rendu).
+  const floating = useFloating({
     strategy: "fixed",
     placement: "right-start",
     middleware: [
@@ -97,6 +103,9 @@ export function NotificationBell({ collapsed = false }: NotificationBellProps) {
     ],
     whileElementsMounted: autoUpdate,
   });
+  const { floatingStyles } = floating;
+  const { setReference, setFloating } = floating.refs;
+  const referenceEl = floating.elements.reference;
 
   // ── Close on outside click ────────────────────────────────
   useEffect(() => {
@@ -105,14 +114,14 @@ export function NotificationBell({ collapsed = false }: NotificationBellProps) {
       const target = e.target as Node;
       if (
         panelRef.current && !panelRef.current.contains(target) &&
-        refs.reference.current && !(refs.reference.current as HTMLElement).contains(target)
+        referenceEl instanceof Element && !referenceEl.contains(target)
       ) {
         setOpen(false);
       }
     }
     document.addEventListener("mousedown", handleClick);
     return () => document.removeEventListener("mousedown", handleClick);
-  }, [open, refs.reference]);
+  }, [open, referenceEl]);
 
   // ── Close on Escape key ───────────────────────────────────
   useEffect(() => {
@@ -151,7 +160,7 @@ export function NotificationBell({ collapsed = false }: NotificationBellProps) {
     <div className="notif-bell-container">
       {/* Bell Button */}
       <button
-        ref={refs.setReference}
+        ref={setReference}
         className={`notif-bell-btn ${collapsed ? "collapsed" : ""}`}
         onClick={handleToggle}
         title="Notifications"
@@ -182,7 +191,7 @@ export function NotificationBell({ collapsed = false }: NotificationBellProps) {
           <div
             ref={(node) => {
               panelRef.current = node;
-              refs.setFloating(node);
+              setFloating(node);
             }}
             className="notif-panel"
             style={floatingStyles}

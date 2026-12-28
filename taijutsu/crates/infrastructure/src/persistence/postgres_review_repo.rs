@@ -101,6 +101,70 @@ impl ReviewRepository for PostgresReviewRepository {
 
         Ok(rows.into_iter().map(|r| r.into()).collect())
     }
+
+    /// Phase 42-pre V2 (3A) — N derniers scores filtrés aux dépôts accessibles
+    /// par `actor_ids` (aucune fuite de dépôts privés d'autrui).
+    #[instrument(skip(self))]
+    async fn find_recent_scores_visible(
+        &self,
+        limit: usize,
+        actor_ids: &[Uuid],
+    ) -> Result<Vec<ScorePoint>, DomainError> {
+        let rows = sqlx::query_as::<_, ScorePointRow>(
+            r#"
+            SELECT rev.operation_id, rev.score, rev.created_at
+            FROM operation_reviews rev
+            JOIN operations o ON o.id = rev.operation_id
+            JOIN repositories r ON r.id = o.repository_id AND r.deleted_at IS NULL
+            WHERE rev.score IS NOT NULL
+              AND (
+                  r.visibility = 'public'
+                  OR r.owner_id = ANY($2)
+                  OR EXISTS (
+                      SELECT 1 FROM collaborators c
+                      WHERE c.repository_id = r.id AND c.actor_id = ANY($2)
+                  )
+              )
+            ORDER BY rev.created_at DESC
+            LIMIT $1
+            "#,
+        )
+        .bind(limit as i64)
+        .bind(actor_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::Persistence(format!("find_recent_scores_visible failed: {e}")))?;
+
+        Ok(rows.into_iter().map(|r| r.into()).collect())
+    }
+
+    /// Phase 42 — Privacy Shield : dernière review notée **du dépôt** uniquement.
+    #[instrument(skip(self))]
+    async fn find_latest_scored_for_repository(
+        &self,
+        repository_id: &Uuid,
+    ) -> Result<Option<OperationReview>, DomainError> {
+        let row = sqlx::query_as::<_, ReviewRow>(
+            r#"
+            SELECT r.id, r.operation_id, r.reviewer, r.model, r.summary, r.content,
+                   r.score, r.duration_ms, r.created_at
+            FROM operation_reviews r
+            JOIN operations o ON o.id = r.operation_id
+            WHERE o.repository_id = $1
+              AND r.score IS NOT NULL
+            ORDER BY r.created_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(repository_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| {
+            DomainError::Persistence(format!("find_latest_scored_for_repository failed: {e}"))
+        })?;
+
+        Ok(row.map(|r| r.into()))
+    }
 }
 
 // ── Row mapping (sqlx) ───────────────────────────────────────────────

@@ -160,6 +160,11 @@ impl ForkRepositoryUseCase {
             mirror_synced_at: None,
             deleted_at: None,
             forked_from_id: Some(source.id),
+            allow_external_llm: false, // Privacy by Design : opt-in à refaire sur le fork
+            llm_routes: Default::default(), // Phase 42-pre V2 : pas d'héritage des routes du parent
+            // Phase 43-D — les protections appartiennent à l'owner du fork
+            merge_guards: Default::default(),
+            branch_protection: Default::default(), // Phase D2
         };
 
         // ── Étape 7 : Persister en base ─────────────────────────────

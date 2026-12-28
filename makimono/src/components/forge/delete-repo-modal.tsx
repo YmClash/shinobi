@@ -1,8 +1,8 @@
 "use client";
 
-import React, { useState, useCallback, useEffect } from "react";
+import React, { useState, useCallback } from "react";
 import { archiveRepository } from "@/lib/api";
-import { getToken } from "@/lib/auth";
+import { useAuth } from "@/hooks/use-auth";
 import { useRouter } from "next/navigation";
 
 // ── Word lists for generating confirmation phrases ──────────────
@@ -41,18 +41,14 @@ export default function DeleteRepoModal({
   displayName,
 }: DeleteRepoModalProps) {
   const router = useRouter();
-  const [challengeWord, setChallengeWord] = useState("");
+  const { user } = useAuth();
+  const [challengeWord] = useState(generateChallengeWord);
   const [inputValue, setInputValue] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (isOpen) {
-      setChallengeWord(generateChallengeWord());
-      setInputValue("");
-      setError(null);
-    }
-  }, [isOpen]);
+  // Phase D3 — le parent ne monte la modale qu'à l'ouverture : chaque ouverture
+  // repart d'un état neuf (nouveau mot de défi, saisie et erreur vides).
 
   const isMatch = inputValue === challengeWord;
 
@@ -62,14 +58,13 @@ export default function DeleteRepoModal({
     setError(null);
 
     try {
-      const token = getToken();
-      if (!token) {
+      if (!user) {
         setError("Vous devez être connecté pour supprimer un dépôt.");
         setLoading(false);
         return;
       }
 
-      await archiveRepository(owner, repo, challengeWord, challengeWord, token);
+      await archiveRepository(owner, repo, challengeWord, challengeWord);
       onClose();
       router.push("/forge");
       router.refresh();
@@ -79,7 +74,7 @@ export default function DeleteRepoModal({
     } finally {
       setLoading(false);
     }
-  }, [isMatch, owner, repo, challengeWord, onClose, router]);
+  }, [isMatch, user, owner, repo, challengeWord, onClose, router]);
 
   if (!isOpen) return null;
 

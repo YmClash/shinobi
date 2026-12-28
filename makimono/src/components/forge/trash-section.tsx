@@ -2,7 +2,6 @@
 
 import React, { useState, useEffect, useCallback } from "react";
 import { listTrashRepositories, restoreRepository, type TrashRepository } from "@/lib/api";
-import { getToken } from "@/lib/auth";
 import { useAuth } from "@/hooks/use-auth";
 
 /**
@@ -12,39 +11,44 @@ import { useAuth } from "@/hooks/use-auth";
  */
 export function TrashSection({ onRestored }: { onRestored?: () => void }) {
   const { user } = useAuth();
+  const handle = user?.handle ?? null;
   const [trash, setTrash] = useState<TrashRepository[]>([]);
-  const [loading, setLoading] = useState(false);
+  // Phase D3 — `loading` dérivé : vrai tant que le 1er chargement pour ce handle n'est pas terminé.
+  const [loadedHandle, setLoadedHandle] = useState<string | null>(null);
+  const loading = handle !== null && loadedHandle !== handle;
   const [restoring, setRestoring] = useState<string | null>(null);
 
-  const fetchTrash = useCallback(async () => {
-    const token = getToken();
-    if (!user?.handle || !token) return;
-
-    setLoading(true);
-    try {
-      const res = await listTrashRepositories(user.handle, token);
-      setTrash(res.trash);
-    } catch {
-      // Silently ignore
-    } finally {
-      setLoading(false);
-    }
-  }, [user?.handle]);
-
+  // Chargement + rafraîchissement 60 s — setState uniquement dans les callbacks asynchrones.
   useEffect(() => {
-    fetchTrash();
-    const interval = setInterval(fetchTrash, 60_000);
-    return () => clearInterval(interval);
-  }, [fetchTrash]);
+    if (!handle) return;
+    let cancelled = false;
+    const load = () => {
+      listTrashRepositories(handle)
+        .then((res) => {
+          if (!cancelled) setTrash(res.trash);
+        })
+        .catch(() => {
+          // Silently ignore
+        })
+        .finally(() => {
+          if (!cancelled) setLoadedHandle(handle);
+        });
+    };
+    load();
+    const interval = setInterval(load, 60_000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [handle]);
 
   const handleRestore = useCallback(
     async (repo: TrashRepository) => {
-      const token = getToken();
-      if (!user?.handle || !token) return;
+      if (!handle) return;
 
       setRestoring(repo.id);
       try {
-        await restoreRepository(user.handle, repo.name, token);
+        await restoreRepository(handle, repo.name);
         setTrash((prev) => prev.filter((r) => r.id !== repo.id));
         onRestored?.();
       } catch (e: unknown) {
@@ -54,7 +58,7 @@ export function TrashSection({ onRestored }: { onRestored?: () => void }) {
         setRestoring(null);
       }
     },
-    [user?.handle, onRestored]
+    [handle, onRestored]
   );
 
   if (trash.length === 0 && !loading) return null;

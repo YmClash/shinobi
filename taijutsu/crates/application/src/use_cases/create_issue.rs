@@ -23,6 +23,9 @@ use domain::ports::notification_repository::NotificationRepository;
 use domain::ports::repo_repository::RepoRepository;
 use domain::ports::event_publisher::EventPublisher;
 
+use crate::use_cases::manage_commit_statuses::{
+    check_repo_write_role, resolve_effective_repo_role,
+};
 use crate::use_cases::mention_service;
 use crate::use_cases::webhook_emit;
 
@@ -91,16 +94,17 @@ impl CreateIssueUseCase {
             })?;
 
         if repo_entity.visibility == domain::entities::repository::Visibility::Private {
-            let is_collab = self
-                .repo_repo
-                .is_collaborator(&cmd.author_id, &cmd.repository_id)
-                .await?;
-            if !is_collab {
-                return Err(DomainError::Forbidden(
-                    "Seuls les collaborateurs peuvent ouvrir une issue sur un dépôt privé"
-                        .to_string(),
-                ));
-            }
+            let role = resolve_effective_repo_role(
+                self.actor_repo.as_ref(),
+                self.repo_repo.as_ref(),
+                &cmd.author_id,
+                &repo_entity,
+            )
+            .await?;
+            check_repo_write_role(
+                role.as_deref(),
+                "ouvrir une issue sur un dépôt privé",
+            )?;
         }
 
         // 2. Validation métier
@@ -109,6 +113,10 @@ impl CreateIssueUseCase {
                 "Le titre de l'issue ne peut pas être vide".to_string(),
             ));
         }
+
+        // 2b. Validation atomique des label_ids AVANT insertion (anti-IDOR cross-repo
+        //     et zéro issue orpheline si un label appartient à un autre dépôt).
+        validate_issue_labels(self.issue_repo.as_ref(), &cmd.repository_id, &cmd.label_ids).await?;
 
         // 3. Numéro atomique (compteur partagé MR/Issue — anti race-condition)
         let number = self.issue_repo.next_number(&cmd.repository_id).await?;
@@ -280,4 +288,22 @@ impl CreateIssueUseCase {
 
         Ok(issue)
     }
+}
+
+/// Vérifie que tous les `label_ids` appartiennent au dépôt cible avant création
+/// d'une issue (évite une issue orpheline ou un attachement cross-repo).
+pub(crate) async fn validate_issue_labels(
+    issue_repo: &dyn IssueRepository,
+    repo_id: &Uuid,
+    label_ids: &[Uuid],
+) -> Result<(), DomainError> {
+    for label_id in label_ids {
+        if !issue_repo.label_belongs_to_repo(repo_id, label_id).await? {
+            return Err(DomainError::NotFound {
+                entity_type: "IssueLabel",
+                id: *label_id,
+            });
+        }
+    }
+    Ok(())
 }

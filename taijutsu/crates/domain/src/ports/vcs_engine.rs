@@ -62,6 +62,18 @@ pub struct RefInfo {
     pub kind: RefKind,
 }
 
+/// Métadonnées minimales d'un commit (Phase 42-pre-Fix).
+///
+/// Utilisé pour persister une `Operation` après un merge serveur
+/// (qui ne passe pas par le Sync Hook post-push).
+#[derive(Debug, Clone, Default)]
+pub struct CommitMeta {
+    /// Message du commit.
+    pub description: String,
+    /// SHA-1 hex des parents Git (sans le root commit jj).
+    pub parent_commit_ids: Vec<String>,
+}
+
 // ── Trait VcsEngine ───────────────────────────────────────────────────
 
 /// Contrat d'interaction avec le moteur VCS.
@@ -105,6 +117,35 @@ pub trait VcsEngine: Send + Sync {
     /// Liste les changements depuis une opération donnée dans un dépôt.
     async fn diff_since(&self, repo_id: &Uuid, content_id: &ContentId) -> Result<Vec<String>, DomainError>;
 
+    /// Phase 42-pre-Fix — Resynchronise le graphe jj avec les refs Git
+    /// écrites directement dans le store (ex : branche shadow poussée par
+    /// le Kage Bunshin). Sans cet import, jj ignore la nouvelle branche.
+    ///
+    /// Implémentation par défaut no-op (mocks de test).
+    async fn import_git_refs(&self, _repo_id: &Uuid) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    /// Phase 42-pre-Fix — Supprime une branche (`refs/heads/<branch>`).
+    ///
+    /// Retourne `Ok(true)` si la branche existait et a été supprimée,
+    /// `Ok(false)` si elle était absente. Implémentation par défaut :
+    /// `Ok(false)` (mocks de test).
+    async fn delete_branch(&self, _repo_id: &Uuid, _branch: &str) -> Result<bool, DomainError> {
+        Ok(false)
+    }
+
+    /// Phase 42-pre-Fix — Lit la description et les parents d'un commit.
+    ///
+    /// `Ok(None)` si non supporté (implémentation par défaut, mocks).
+    async fn commit_meta(
+        &self,
+        _repo_id: &Uuid,
+        _commit_id: &str,
+    ) -> Result<Option<CommitMeta>, DomainError> {
+        Ok(None)
+    }
+
     // ── Phase 6 — Explorateur de Code ────────────────────────────────
 
     /// Liste les entrées d'un répertoire à une révision donnée.
@@ -135,6 +176,25 @@ pub trait VcsEngine: Send + Sync {
         revision: &str,
         path: &str,
     ) -> Result<Vec<u8>, DomainError>;
+
+    /// Phase P5 — Retourne le contenu brut d'un fichier plafonné à `max_bytes` octets.
+    ///
+    /// Retourne `DomainError::PayloadTooLarge` si le fichier dépasse `max_bytes`
+    /// sans charger la totalité en RAM côté implémentation réelle.
+    /// Implémentation par défaut rétro-compatible pour les mocks de test.
+    async fn read_blob_limited(
+        &self,
+        repo_id: &Uuid,
+        revision: &str,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, DomainError> {
+        let content = self.read_blob(repo_id, revision, path).await?;
+        if content.len() as u64 > max_bytes {
+            return Err(DomainError::PayloadTooLarge { max_bytes });
+        }
+        Ok(content)
+    }
 
     /// Liste toutes les branches (bookmarks jj) et tags du dépôt.
     ///

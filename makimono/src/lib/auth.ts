@@ -1,9 +1,10 @@
 // ═══════════════════════════════════════════════════════════════
-// SHINOBI — Makimono Auth Client (Phase 19A)
-// JWT token management + API calls for register/login/me/tokens
+// SHINOBI — Makimono Auth Client (Phase 19A / P6)
+// Authentification navigateur via cookie HttpOnly `shinobi_jwt`
+// (zéro JWT dans localStorage ni dans document.cookie)
 // ═══════════════════════════════════════════════════════════════
 
-import { getBaseUrl } from "./api";
+import { ApiError, getBaseUrl, SHINOBI_JWT_KEY } from "./api";
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -41,81 +42,97 @@ export interface PatListResponse {
   count: number;
 }
 
-// ── Token Storage ────────────────────────────────────────────
+// ── Cache UX utilisateur (non secret) & purge legacy ─────────
 
-const TOKEN_KEY = "shinobi_jwt";
+const LEGACY_TOKEN_KEY = SHINOBI_JWT_KEY;
 const USER_KEY = "shinobi_user";
 
-/** Persiste le JWT dans localStorage. */
-export function setToken(token: string): void {
-  if (typeof window !== "undefined") {
-    localStorage.setItem(TOKEN_KEY, token);
+/**
+ * Supprime l'ancien JWT éventuellement stocké dans localStorage (migration Phase P6).
+ * Ne touche pas au cookie : un éventuel ancien cookie JS reste valide jusqu'au
+ * prochain login/register/OAuth (où le serveur le promeut en HttpOnly) ou logout.
+ */
+export function purgeLegacyJwt(): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.removeItem(LEGACY_TOKEN_KEY);
+  } catch {
+    // localStorage indisponible (navigation privée / stockage bloqué)
   }
 }
 
-/** Récupère le JWT depuis localStorage. */
-export function getToken(): string | null {
-  if (typeof window === "undefined") return null;
-  return localStorage.getItem(TOKEN_KEY);
-}
-
-/** Supprime le JWT. */
-export function clearToken(): void {
-  if (typeof window !== "undefined") {
-    localStorage.removeItem(TOKEN_KEY);
-    localStorage.removeItem(USER_KEY);
-  }
-}
-
-/** Persiste l'acteur dans localStorage (cache UX). */
+/** Persiste l'acteur (données non secrètes) dans localStorage (cache UX). */
 export function setStoredUser(actor: AuthActor): void {
-  if (typeof window !== "undefined") {
+  if (typeof window === "undefined") return;
+  try {
     localStorage.setItem(USER_KEY, JSON.stringify(actor));
+  } catch {
+    // Ignorer si stockage bloqué
   }
 }
 
 /** Récupère l'acteur caché pour hydratation instantanée. */
 export function getStoredUser(): AuthActor | null {
   if (typeof window === "undefined") return null;
-  const raw = localStorage.getItem(USER_KEY);
-  if (!raw) return null;
   try {
+    const raw = localStorage.getItem(USER_KEY);
+    if (!raw) return null;
     return JSON.parse(raw) as AuthActor;
   } catch {
     return null;
   }
 }
 
-// ── Auth Headers ────────────────────────────────────────────
+/** Efface le cache UX utilisateur (et tout résidu JWT legacy). */
+export function clearStoredUser(): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.removeItem(USER_KEY);
+    localStorage.removeItem(LEGACY_TOKEN_KEY);
+  } catch {
+    // Ignorer si stockage bloqué
+  }
+}
 
-/** Retourne les headers avec le JWT si disponible. */
-export function authHeaders(): HeadersInit {
-  const token = getToken();
-  const headers: Record<string, string> = {
+// ── Headers & options JSON ──────────────────────────────────
+
+/** En-têtes JSON standard (l'authentification passe par le cookie HttpOnly same-origin). */
+export function jsonHeaders(): Record<string, string> {
+  return {
     "Content-Type": "application/json",
   };
-  if (token) {
-    headers["Authorization"] = `Bearer ${token}`;
-  }
-  return headers;
+}
+
+/** Options `fetch` de base pour les requêtes API JSON authentifiées par cookie same-origin. */
+export function apiRequestInit(init?: RequestInit): RequestInit {
+  return {
+    credentials: "same-origin",
+    ...init,
+    headers: {
+      ...jsonHeaders(),
+      ...(init?.headers as Record<string, string> | undefined),
+    },
+  };
 }
 
 // ── API Calls ───────────────────────────────────────────────
 
 const base = () => getBaseUrl();
 
-/** POST /api/v1/auth/register — Inscription. */
+/** POST /api/v1/auth/register — Inscription (le serveur pose le cookie HttpOnly). */
 export async function register(data: {
   handle: string;
   display_name: string;
   email: string;
   password: string;
 }): Promise<AuthResponse> {
-  const res = await fetch(`${base()}/api/v1/auth/register`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(data),
-  });
+  const res = await fetch(
+    `${base()}/api/v1/auth/register`,
+    apiRequestInit({
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  );
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err?.error?.message ?? `Erreur ${res.status}`);
@@ -123,16 +140,18 @@ export async function register(data: {
   return res.json();
 }
 
-/** POST /api/v1/auth/login — Connexion. */
+/** POST /api/v1/auth/login — Connexion (le serveur pose le cookie HttpOnly). */
 export async function login(data: {
   email: string;
   password: string;
 }): Promise<AuthResponse> {
-  const res = await fetch(`${base()}/api/v1/auth/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(data),
-  });
+  const res = await fetch(
+    `${base()}/api/v1/auth/login`,
+    apiRequestInit({
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  );
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err?.error?.message ?? `Identifiants invalides`);
@@ -140,24 +159,49 @@ export async function login(data: {
   return res.json();
 }
 
-/** GET /api/v1/auth/me — Profil de l'acteur authentifié. */
-export async function fetchMe(): Promise<AuthActor> {
-  const res = await fetch(`${base()}/api/v1/auth/me`, {
-    headers: authHeaders(),
-  });
+/** POST /api/v1/auth/logout — Déconnexion (efface le cookie HttpOnly côté serveur). */
+export async function logout(): Promise<void> {
+  const res = await fetch(
+    `${base()}/api/v1/auth/logout`,
+    apiRequestInit({ method: "POST" }),
+  );
   if (!res.ok) {
-    throw new Error("Session expirée");
+    const text = await res.text().catch(() => "");
+    throw new ApiError(res.status, text || `Erreur déconnexion ${res.status}`);
+  }
+}
+
+/** Indique si une erreur `fetchMe()` correspond à une session absente/invalide (401/404). */
+export function isSessionInvalidError(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 401 || err.status === 404);
+}
+
+/**
+ * GET /api/v1/auth/me — Profil de l'acteur authentifié (cookie HttpOnly).
+ * Lève `ApiError(status, message)` pour distinguer `401`/`404` (session invalide)
+ * d'une erreur `5xx` ou réseau (ne pas déconnecter l'utilisateur).
+ */
+export async function fetchMe(): Promise<AuthActor> {
+  const res = await fetch(
+    `${base()}/api/v1/auth/me`,
+    apiRequestInit({ cache: "no-store" }),
+  );
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new ApiError(res.status, text || "Session expirée");
   }
   return res.json();
 }
 
 /** POST /api/v1/auth/tokens — Créer un PAT. */
 export async function createPat(label?: string): Promise<PatToken> {
-  const res = await fetch(`${base()}/api/v1/auth/tokens`, {
-    method: "POST",
-    headers: authHeaders(),
-    body: JSON.stringify({ label: label || null }),
-  });
+  const res = await fetch(
+    `${base()}/api/v1/auth/tokens`,
+    apiRequestInit({
+      method: "POST",
+      body: JSON.stringify({ label: label || null }),
+    }),
+  );
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err?.error?.message ?? `Erreur ${res.status}`);
@@ -167,9 +211,7 @@ export async function createPat(label?: string): Promise<PatToken> {
 
 /** GET /api/v1/auth/tokens — Lister les PAT. */
 export async function listPats(): Promise<PatListResponse> {
-  const res = await fetch(`${base()}/api/v1/auth/tokens`, {
-    headers: authHeaders(),
-  });
+  const res = await fetch(`${base()}/api/v1/auth/tokens`, apiRequestInit());
   if (!res.ok) {
     throw new Error("Impossible de charger les tokens");
   }
@@ -184,7 +226,9 @@ export interface GitHubOAuthResponse extends AuthResponse {
 
 /** GET /api/v1/auth/github — Récupère l'URL d'autorisation GitHub (avec state anti-CSRF). */
 export async function getGitHubAuthUrl(): Promise<string> {
-  const res = await fetch(`${base()}/api/v1/auth/github`);
+  const res = await fetch(`${base()}/api/v1/auth/github`, {
+    credentials: "same-origin",
+  });
   if (!res.ok) {
     throw new Error("GitHub OAuth non disponible");
   }
@@ -192,16 +236,18 @@ export async function getGitHubAuthUrl(): Promise<string> {
   return data.url;
 }
 
-/** POST /api/v1/auth/github/callback — Échange le code OAuth contre un JWT SHINOBI. */
+/** POST /api/v1/auth/github/callback — Échange le code OAuth (le serveur pose le cookie HttpOnly). */
 export async function exchangeGitHubCode(
   code: string,
   state: string
 ): Promise<GitHubOAuthResponse> {
-  const res = await fetch(`${base()}/api/v1/auth/github/callback`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ code, state }),
-  });
+  const res = await fetch(
+    `${base()}/api/v1/auth/github/callback`,
+    apiRequestInit({
+      method: "POST",
+      body: JSON.stringify({ code, state }),
+    }),
+  );
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err?.error?.message ?? `Erreur GitHub OAuth ${res.status}`);
@@ -247,9 +293,7 @@ export interface BulkImportResult {
 
 /** GET /api/v1/github/my-repos — Liste les repos GitHub de l'utilisateur connecté. */
 export async function fetchGitHubRepos(): Promise<GitHubReposResponse> {
-  const res = await fetch(`${base()}/api/v1/github/my-repos`, {
-    headers: authHeaders(),
-  });
+  const res = await fetch(`${base()}/api/v1/github/my-repos`, apiRequestInit());
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err?.error?.message ?? `Erreur ${res.status}`);
@@ -261,11 +305,13 @@ export async function fetchGitHubRepos(): Promise<GitHubReposResponse> {
 export async function bulkImportGitHub(
   repoUrls: string[]
 ): Promise<BulkImportResult> {
-  const res = await fetch(`${base()}/api/v1/github/bulk-import`, {
-    method: "POST",
-    headers: authHeaders(),
-    body: JSON.stringify({ repo_urls: repoUrls }),
-  });
+  const res = await fetch(
+    `${base()}/api/v1/github/bulk-import`,
+    apiRequestInit({
+      method: "POST",
+      body: JSON.stringify({ repo_urls: repoUrls }),
+    }),
+  );
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err?.error?.message ?? `Erreur ${res.status}`);
@@ -307,11 +353,13 @@ export async function createServiceAccount(data: {
   display_name: string;
   label?: string;
 }): Promise<CreateServiceAccountResponse> {
-  const res = await fetch(`${base()}/api/v1/auth/service-accounts`, {
-    method: "POST",
-    headers: authHeaders(),
-    body: JSON.stringify(data),
-  });
+  const res = await fetch(
+    `${base()}/api/v1/auth/service-accounts`,
+    apiRequestInit({
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  );
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err?.error?.message ?? `Erreur ${res.status}`);
@@ -321,9 +369,10 @@ export async function createServiceAccount(data: {
 
 /** GET /api/v1/auth/service-accounts — Lister mes bots. */
 export async function listServiceAccounts(): Promise<ServiceAccountsListResponse> {
-  const res = await fetch(`${base()}/api/v1/auth/service-accounts`, {
-    headers: authHeaders(),
-  });
+  const res = await fetch(
+    `${base()}/api/v1/auth/service-accounts`,
+    apiRequestInit(),
+  );
   if (!res.ok) {
     throw new Error("Impossible de charger les Service Accounts");
   }
@@ -336,10 +385,7 @@ export async function deleteServiceAccount(
 ): Promise<DeleteServiceAccountResponse> {
   const res = await fetch(
     `${base()}/api/v1/auth/service-accounts/${encodeURIComponent(botId)}`,
-    {
-      method: "DELETE",
-      headers: authHeaders(),
-    }
+    apiRequestInit({ method: "DELETE" }),
   );
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));

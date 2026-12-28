@@ -131,7 +131,9 @@ export function Sidebar() {
               href={repoPath}
               className={`sidebar-repo-item ${isActive ? "active" : ""}`}
             >
-              <span className="sidebar-repo-icon">📦</span>
+              <span className="sidebar-repo-icon" title={repo.visibility === "private" ? "Dépôt privé" : "Dépôt public"}>
+                {repo.visibility === "private" ? "🔒" : "📦"}
+              </span>
               {!collapsed && (
                 <span className="sidebar-repo-name">{repo.display_name}</span>
               )}
@@ -177,9 +179,12 @@ export function Sidebar() {
               className={`sidebar-user-item ${collapsed ? "justify-center" : ""}`}
             >
               {user.avatar_url ? (
+                // eslint-disable-next-line @next/next/no-img-element -- avatar fédéré (domaine arbitraire) : incompatible avec les remotePatterns de next/image
                 <img
                   src={user.avatar_url}
                   alt={user.handle}
+                  loading="lazy"
+                  referrerPolicy="no-referrer"
                   className="sidebar-user-avatar-img"
                 />
               ) : (

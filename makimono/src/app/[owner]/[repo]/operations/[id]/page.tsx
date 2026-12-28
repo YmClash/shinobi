@@ -24,7 +24,7 @@ export default function OperationDetailPage() {
 
   const { data: operation, loading: loadingOp, error: errorOp } = useOperation(repoPrefix, id);
   const { data: chunksData, loading: loadingChunks } = useOperationChunks(repoPrefix, id);
-  const { data: diffData, loading: loadingDiff } = useOperationDiff(repoPrefix, id);
+  const { data: diffData } = useOperationDiff(repoPrefix, id);
   const { data: diffContent, loading: loadingDiffContent } = useCommitDiff(repoPrefix, id);
 
   if (errorOp) {

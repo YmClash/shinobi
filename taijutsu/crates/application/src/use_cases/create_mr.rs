@@ -240,6 +240,16 @@ impl CreateMrUseCase {
             }),
         );
 
+        // Phase 43 — Convoquer le Tribunal (le consumer vérifie jutsu.yml de la cible).
+        super::swarm_review::request_swarm_fire_and_forget(
+            &self.event_publisher,
+            domain::entities::swarm::SwarmRequest::for_mr(
+                mr.repository_id,
+                mr.id,
+                domain::entities::swarm::SwarmTrigger::MrOpened,
+            ),
+        );
+
         info!(
             mr_id = %mr.id,
             number = mr.number,

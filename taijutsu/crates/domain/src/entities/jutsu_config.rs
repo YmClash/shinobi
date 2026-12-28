@@ -32,6 +32,8 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
+use super::swarm::SwarmSetting;
+
 /// Configuration complète d'un pipeline Jutsu.
 ///
 /// Correspond au fichier `jutsu.yml` à la racine du dépôt.
@@ -50,6 +52,13 @@ pub struct JutsuConfig {
     /// est déterminé par le champ `requires` de chaque stage
     /// (Dynamic Scheduling).
     pub stages: BTreeMap<String, JutsuStage>,
+
+    /// Outil natif #2 — Tribunal multi-agents (Phase 43, optionnel).
+    ///
+    /// `swarm: true` | `swarm: { agents, consensus, auto_trigger }`.
+    /// Absent → désactivé (rétrocompatible avec les `jutsu.yml` existants).
+    #[serde(default)]
+    pub swarm: SwarmSetting,
 }
 
 /// Définition d'un stage Jutsu.

@@ -6,6 +6,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { useState, useRef, useEffect } from "react";
+import Link from "next/link";
 import { Download, Copy, Check } from "lucide-react";
 import { getGitCloneUrl } from "@/lib/api";
 
@@ -107,7 +108,7 @@ export default function CloneDropdown({ owner, repo }: CloneDropdownProps) {
           </div>
 
           <div className="clone-footer">
-            🔑 Utilisez votre <a href="/settings/tokens" className="clone-footer-link">PAT</a> comme mot de passe
+            🔑 Utilisez votre <Link href="/settings/tokens" className="clone-footer-link">PAT</Link> comme mot de passe
           </div>
         </div>
       )}

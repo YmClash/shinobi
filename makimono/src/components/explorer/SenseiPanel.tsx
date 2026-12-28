@@ -17,6 +17,7 @@
 
 import React, { useState, useRef, useEffect, useCallback } from "react";
 import { createPortal } from "react-dom";
+import { SafeMarkdown, type SafeMarkdownClassNames } from "@/components/ui/safe-markdown";
 import {
   X,
   Sparkles,
@@ -29,6 +30,8 @@ import {
   StopCircle,
   Clock,
   Shield,
+  Lock,
+  Globe,
 } from "lucide-react";
 import {
   senseiChatStream,
@@ -37,8 +40,8 @@ import {
   type SenseiMessage,
   type SenseiSource,
   type SenseiModelInfo,
+  type SenseiLlmInfo,
 } from "@/lib/api";
-import { getToken } from "@/lib/auth";
 
 interface SenseiPanelProps {
   isOpen: boolean;
@@ -59,8 +62,34 @@ interface ChatMessage {
   oracleSummary?: string | null;
   model?: string;
   durationMs?: number;
+  /** Phase 42 — LLM réellement utilisé + mode de confidentialité. */
+  llm?: SenseiLlmInfo | null;
   timestamp: Date;
   isStreaming?: boolean;
+}
+
+/** Libellé + tooltip du badge de confidentialité (Phase 42 — Privacy Shield). */
+function privacyBadge(llm: SenseiLlmInfo): { label: string; title: string; local: boolean } {
+  switch (llm.privacyMode) {
+    case "external_allowed":
+      return {
+        label: `${llm.provider} · ${llm.model}`,
+        title: "Ce dépôt autorise l'envoi de code à un LLM externe",
+        local: false,
+      };
+    case "local_fallback":
+      return {
+        label: `Repli local · ${llm.model}`,
+        title: "LLM externe non autorisé pour ce dépôt — réponse générée localement, le code n'a pas quitté le serveur",
+        local: true,
+      };
+    default:
+      return {
+        label: `Local · ${llm.model}`,
+        title: "LLM local — le code n'a pas quitté le serveur",
+        local: true,
+      };
+  }
 }
 
 export default function SenseiPanel({
@@ -84,43 +113,45 @@ export default function SenseiPanel({
   const filename = filePath.split("/").pop() ?? filePath;
   const lineCount = fileContent.split("\n").length;
 
-  // Auto-focus input + fetch models when panel opens
+  // Auto-focus input + fetch effective Sensei models for (owner, repo) when panel opens
   useEffect(() => {
-    if (isOpen) {
-      setTimeout(() => inputRef.current?.focus(), 200);
-      const token = getToken();
-      // Charger la liste des modèles et déclencher le warmup du modèle actif
-      getSenseiModels(token)
-        .then((data) => {
-          setAvailableModels(data.models);
-          if (!activeModel && data.active) {
-            setActiveModel(data.active);
-          }
-          // Auto-warmup du modèle actif à l'ouverture
-          const modelToWarm = activeModel || data.active;
-          if (modelToWarm) {
-            setIsWarmingUp(true);
-            warmupSenseiModel(modelToWarm, token)
-              .catch(() => {}) // silencieux
-              .finally(() => setIsWarmingUp(false));
-          }
-        })
-        .catch(() => {}); // silencieux si Sensei est désactivé
-    }
-  }, [isOpen]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (!isOpen) return;
+    let cancelled = false;
+    setTimeout(() => inputRef.current?.focus(), 200);
+    const repoCtx = { owner, repo };
+    // Charger le modèle effectif du dépôt (route par dépôt + Privacy Shield) et déclencher le warmup
+    getSenseiModels(repoCtx)
+      .then((data) => {
+        if (cancelled) return;
+        setAvailableModels(data.models);
+        setActiveModel(data.active || null);
+        if (data.active) {
+          setIsWarmingUp(true);
+          warmupSenseiModel(data.active, repoCtx)
+            .catch(() => {}) // silencieux
+            .finally(() => {
+              if (!cancelled) setIsWarmingUp(false);
+            });
+        }
+      })
+      .catch(() => {}); // silencieux si Sensei est désactivé
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, owner, repo]);
 
   // Handler pour changer de modèle
   const handleModelChange = useCallback(async (modelName: string) => {
     setActiveModel(modelName);
     setIsWarmingUp(true);
     try {
-      await warmupSenseiModel(modelName, getToken());
+      await warmupSenseiModel(modelName, { owner, repo });
     } catch {
       // silencieux
     } finally {
       setIsWarmingUp(false);
     }
-  }, []);
+  }, [owner, repo]);
 
   // Scroll to bottom on new message
   useEffect(() => {
@@ -200,10 +231,12 @@ export default function SenseiPanel({
       setQuery("");
       setIsStreaming(true);
 
-      // Truncate file content for the prompt (~3000 chars)
+      // Phase 42 — le backend tronque selon le provider (local 12k / distant 64k).
+      // Ici, simple plafond de sécurité pour limiter la taille de la requête HTTP.
+      const MAX_FILE_CHARS = 64_000;
       const truncatedContent =
-        fileContent.length > 3000
-          ? fileContent.slice(0, 3000) + "\n// ... (tronqué)"
+        fileContent.length > MAX_FILE_CHARS
+          ? fileContent.slice(0, MAX_FILE_CHARS) + "\n// ... (tronqué)"
           : fileContent;
 
       // Start SSE stream
@@ -218,12 +251,15 @@ export default function SenseiPanel({
           history,
         },
         {
-          onContext: (sources, oracleScore, oracleSummary) => {
+          onContext: (sources, oracleScore, oracleSummary, llm) => {
+            if (llm?.model) {
+              setActiveModel(llm.model);
+            }
             // Update the assistant message with context metadata
             setMessages((prev) =>
               prev.map((msg) =>
                 msg.id === assistantMsgId
-                  ? { ...msg, sources, oracleScore, oracleSummary }
+                  ? { ...msg, sources, oracleScore, oracleSummary, llm }
                   : msg,
               ),
             );
@@ -260,7 +296,10 @@ export default function SenseiPanel({
                   ? {
                       ...msg,
                       role: "system" as const,
-                      content: `⚠️ Erreur Sensei : ${error}`,
+                      // Refus Privacy Shield (🔒) : message explicite, pas un « bug ».
+                      content: error.startsWith("🔒")
+                        ? error
+                        : `⚠️ Erreur Sensei : ${error}`,
                       isStreaming: false,
                     }
                   : msg,
@@ -268,7 +307,6 @@ export default function SenseiPanel({
             );
           },
         },
-        getToken(),
       );
 
       abortControllerRef.current = controller;
@@ -302,7 +340,7 @@ export default function SenseiPanel({
           <div className="sensei-header-left">
             <Sparkles size={18} className="sensei-icon-sparkle" />
             <span className="sensei-title">Sensei 先生</span>
-            {availableModels.length > 0 ? (
+            {availableModels.length > 1 ? (
               <select
                 className="sensei-model-select"
                 value={activeModel || ""}
@@ -312,10 +350,22 @@ export default function SenseiPanel({
               >
                 {availableModels.map((m) => (
                   <option key={m.name} value={m.name}>
-                    {m.name} ({(m.size / 1e9).toFixed(1)} GB)
+                    {m.size > 0
+                      ? `${m.name} (${(m.size / 1e9).toFixed(1)} GB)`
+                      : m.provider
+                        ? `${m.provider} · ${m.name}`
+                        : m.name}
                   </option>
                 ))}
               </select>
+            ) : availableModels.length === 1 ? (
+              <span className="sensei-model-badge" title="Modèle effectif pour ce dépôt">
+                {availableModels[0].size > 0
+                  ? `${availableModels[0].name} (${(availableModels[0].size / 1e9).toFixed(1)} GB)`
+                  : availableModels[0].provider
+                    ? `${availableModels[0].provider} · ${availableModels[0].name}`
+                    : availableModels[0].name}
+              </span>
             ) : activeModel ? (
               <span className="sensei-model-badge">{activeModel}</span>
             ) : null}
@@ -379,12 +429,24 @@ export default function SenseiPanel({
                   <p className="sensei-msg-error">{msg.content}</p>
                 ) : (
                   <>
-                    <div
-                      className="sensei-msg-md"
-                      dangerouslySetInnerHTML={{
-                        __html: simpleMarkdown(msg.content),
-                      }}
-                    />
+                    {/* Phase 42 — Badge de confidentialité : qui lit ce code ? */}
+                    {msg.llm && (() => {
+                      const badge = privacyBadge(msg.llm);
+                      return (
+                        <div
+                          className={`sensei-privacy-badge ${
+                            badge.local ? "sensei-privacy-local" : "sensei-privacy-external"
+                          }`}
+                          title={badge.title}
+                        >
+                          {badge.local ? <Lock size={11} /> : <Globe size={11} />}
+                          <span>{badge.label}</span>
+                        </div>
+                      );
+                    })()}
+                    {/* Phase D8 — Markdown sécurisé (aucun HTML brut, pas d'image distante) ;
+                        SafeMarkdown est mémoïsé : seule la bulle en streaming est re-parsée. */}
+                    <SafeMarkdown text={msg.content} className="sensei-msg-md" classNames={SENSEI_MD_CLASSES} />
                     {msg.isStreaming && (
                       <span className="sensei-cursor" />
                     )}
@@ -501,17 +563,10 @@ export default function SenseiPanel({
   );
 }
 
-// ── Simple Markdown → HTML (inline, no deps) ─────────────────
-function simpleMarkdown(text: string): string {
-  return text
-    .replace(
-      /```(\w+)?\n([\s\S]*?)```/g,
-      '<pre class="sensei-code-block"><code>$2</code></pre>',
-    )
-    .replace(/`([^`]+)`/g, '<code class="sensei-inline-code">$1</code>')
-    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/\*([^*]+)\*/g, "<em>$1</em>")
-    .replace(/## (.+)/g, '<h4 class="sensei-md-h2">$1</h4>')
-    .replace(/### (.+)/g, '<h5 class="sensei-md-h3">$1</h5>')
-    .replace(/\n/g, "<br/>");
-}
+// ── Markdown des réponses (Phase D8) — constante de module (mémoïsation) ──
+const SENSEI_MD_CLASSES: SafeMarkdownClassNames = {
+  h2: "sensei-md-h2",
+  h3: "sensei-md-h3",
+  pre: "sensei-code-block",
+  code: "sensei-inline-code",
+};

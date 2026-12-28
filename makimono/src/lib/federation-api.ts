@@ -103,14 +103,14 @@ async function apFetch<T>(path: string): Promise<T> {
 }
 
 /**
- * Fetch for private REST endpoints requiring JWT.
+ * Fetch for private REST endpoints authenticated by HttpOnly cookie.
  */
-async function authFetch<T>(path: string, token: string): Promise<T> {
+async function authFetch<T>(path: string): Promise<T> {
   const url = `${getBaseUrl()}${path}`;
   const res = await fetch(url, {
+    credentials: "same-origin",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
     },
   });
 
@@ -157,12 +157,10 @@ export async function getFederationFollowers(
  */
 export async function getInboxActivities(
   handle: string,
-  token: string,
   limit = 50,
 ): Promise<InboxActivitiesResponse> {
   return authFetch<InboxActivitiesResponse>(
     `/api/v1/actors/${encodeURIComponent(handle)}/inbox/activities?limit=${limit}`,
-    token,
   );
 }
 

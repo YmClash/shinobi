@@ -5,7 +5,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { getBaseUrl, buildRepoPrefix } from "./api";
-import { authHeaders } from "./auth";
+import { apiRequestInit } from "./auth";
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -21,6 +21,8 @@ export interface SourceRepoRef {
 
 export interface MergeRequest {
   id: string;
+  /** UUID du dépôt cible où vit la MR (Phase P3). */
+  repository_id?: string;
   number: number;
   title: string;
   description: string | null;
@@ -37,14 +39,27 @@ export interface MergeRequest {
   source_repository_id?: string | null;
   /** True si la MR est cross-repo (fork → parent). */
   cross_repo?: boolean;
+  /** Owner du dépôt cible (Phase P3 ; null si parent privé inaccessible ou en corbeille). */
+  target_owner?: string | null;
+  /** Nom du dépôt cible (Phase P3 ; null si parent privé inaccessible ou en corbeille). */
+  target_repo?: string | null;
+  /** Owner du fork source (Phase P3 ; null si intra-repo ou fork privé inaccessible/supprimé). */
+  source_owner?: string | null;
+  /** Nom du fork source (Phase P3 ; null si intra-repo ou fork privé inaccessible/supprimé). */
+  source_repo?: string | null;
 }
 
 export interface MrReview {
   id: string;
   mr_id?: string;
   reviewer_id: string;
-  verdict: MrVerdict;
+  /** Handle lisible du reviewer (résolu côté backend). */
+  reviewer_handle?: string;
+  /** Phase 43 — `comment` est réservé aux juges du Swarm (mode advisory). */
+  verdict: MrVerdict | "comment";
   body: string | null;
+  /** Phase 43 — renseigné si la review est signée par un juge du Swarm. */
+  swarm_run_id?: string | null;
   created_at: string;
 }
 
@@ -68,6 +83,8 @@ export interface MrDetail extends MergeRequest {
 }
 
 export interface MrListResponse {
+  /** UUID du dépôt consulté (Phase P3 — distingue MR locale vs sortante). */
+  repository_id?: string;
   items: MergeRequest[];
   total: number;
 }
@@ -116,9 +133,7 @@ export async function listMergeRequests(
   params.set("limit", String(limit));
   params.set("offset", String(offset));
 
-  const res = await fetch(`${mrPrefix(owner, repo)}?${params}`, {
-    headers: authHeaders(),
-  });
+  const res = await fetch(`${mrPrefix(owner, repo)}?${params}`, apiRequestInit());
   return handleResponse(res);
 }
 
@@ -128,9 +143,7 @@ export async function getMergeRequest(
   repo: string,
   number: number
 ): Promise<MrDetail> {
-  const res = await fetch(`${mrPrefix(owner, repo)}/${number}`, {
-    headers: authHeaders(),
-  });
+  const res = await fetch(`${mrPrefix(owner, repo)}/${number}`, apiRequestInit());
   return handleResponse(res);
 }
 
@@ -153,11 +166,10 @@ export async function createMergeRequest(
     source_repo?: SourceRepoRef;
   }
 ): Promise<MergeRequest> {
-  const res = await fetch(mrPrefix(owner, repo), {
-    method: "POST",
-    headers: authHeaders(),
-    body: JSON.stringify(data),
-  });
+  const res = await fetch(
+    mrPrefix(owner, repo),
+    apiRequestInit({ method: "POST", body: JSON.stringify(data) }),
+  );
   return handleResponse(res);
 }
 
@@ -168,26 +180,29 @@ export async function reviewMergeRequest(
   number: number,
   data: { verdict: MrVerdict; body?: string }
 ): Promise<MrReview> {
-  const res = await fetch(`${mrPrefix(owner, repo)}/${number}/reviews`, {
-    method: "POST",
-    headers: authHeaders(),
-    body: JSON.stringify(data),
-  });
+  const res = await fetch(
+    `${mrPrefix(owner, repo)}/${number}/reviews`,
+    apiRequestInit({ method: "POST", body: JSON.stringify(data) }),
+  );
   return handleResponse(res);
 }
 
-/** POST /api/v1/repos/{o}/{r}/mrs/{n}/merge — Merge the MR. */
+/** POST /api/v1/repos/{o}/{r}/mrs/{n}/merge — Merge the MR.
+ *  Phase 43-D — `bypassGuards` : « Merger quand même » (owner, tracé). */
 export async function mergeMergeRequest(
   owner: string,
   repo: string,
   number: number,
-  strategy: MergeStrategy = "fast_forward"
+  strategy: MergeStrategy = "fast_forward",
+  bypassGuards = false
 ): Promise<MergeResult> {
-  const res = await fetch(`${mrPrefix(owner, repo)}/${number}/merge`, {
-    method: "POST",
-    headers: authHeaders(),
-    body: JSON.stringify({ strategy }),
-  });
+  const res = await fetch(
+    `${mrPrefix(owner, repo)}/${number}/merge`,
+    apiRequestInit({
+      method: "POST",
+      body: JSON.stringify({ strategy, bypass_guards: bypassGuards }),
+    }),
+  );
   return handleResponse(res);
 }
 
@@ -197,10 +212,10 @@ export async function closeMergeRequest(
   repo: string,
   number: number
 ): Promise<{ status: string }> {
-  const res = await fetch(`${mrPrefix(owner, repo)}/${number}/close`, {
-    method: "POST",
-    headers: authHeaders(),
-  });
+  const res = await fetch(
+    `${mrPrefix(owner, repo)}/${number}/close`,
+    apiRequestInit({ method: "POST" }),
+  );
   return handleResponse(res);
 }
 
@@ -210,9 +225,7 @@ export async function getMergeRequestDiff(
   repo: string,
   number: number
 ): Promise<MrDiffResponse> {
-  const res = await fetch(`${mrPrefix(owner, repo)}/${number}/diff`, {
-    headers: authHeaders(),
-  });
+  const res = await fetch(`${mrPrefix(owner, repo)}/${number}/diff`, apiRequestInit());
   return handleResponse(res);
 }
 
@@ -226,7 +239,7 @@ export async function getDiffBetween(
   const params = new URLSearchParams({ source, target });
   const res = await fetch(
     `${base()}${buildRepoPrefix(owner, repo)}/diff-between?${params}`,
-    { headers: authHeaders() }
+    apiRequestInit(),
   );
   return handleResponse(res);
 }

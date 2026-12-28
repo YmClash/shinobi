@@ -11,15 +11,20 @@ use uuid::Uuid;
 
 use domain::entities::issue::{IssueEvent, IssueEventType, IssueStatus};
 use domain::errors::DomainError;
+use domain::ports::actor_repository::ActorRepository;
 use domain::ports::issue_repository::IssueRepository;
 use domain::ports::repo_repository::RepoRepository;
 use domain::ports::event_publisher::EventPublisher;
 
+use crate::use_cases::manage_commit_statuses::{
+    check_repo_write_role, resolve_effective_repo_role,
+};
 use crate::use_cases::webhook_emit;
 
 pub struct CloseIssueUseCase {
     issue_repo: Arc<dyn IssueRepository>,
     repo_repo: Arc<dyn RepoRepository>,
+    actor_repo: Arc<dyn ActorRepository>,
     /// Phase 34-V2 — Émission webhook (optionnel si Chakra désactivé).
     event_publisher: Option<Arc<dyn EventPublisher>>,
 }
@@ -28,9 +33,36 @@ impl CloseIssueUseCase {
     pub fn new(
         issue_repo: Arc<dyn IssueRepository>,
         repo_repo: Arc<dyn RepoRepository>,
+        actor_repo: Arc<dyn ActorRepository>,
         event_publisher: Option<Arc<dyn EventPublisher>>,
     ) -> Self {
-        Self { issue_repo, repo_repo, event_publisher }
+        Self { issue_repo, repo_repo, actor_repo, event_publisher }
+    }
+
+    /// Vérifie que l'acteur détient un rôle écriture effectif sur le dépôt
+    /// (`owner | maintainer | contributor`, Service Account hérité plafonné, bloque `viewer`).
+    async fn require_write(
+        &self,
+        actor_id: &Uuid,
+        repo_id: &Uuid,
+        action: &str,
+    ) -> Result<(), DomainError> {
+        let repo_entity = self
+            .repo_repo
+            .find_by_id(repo_id)
+            .await?
+            .ok_or_else(|| DomainError::NotFound {
+                entity_type: "Repository",
+                id: *repo_id,
+            })?;
+        let role = resolve_effective_repo_role(
+            self.actor_repo.as_ref(),
+            self.repo_repo.as_ref(),
+            actor_id,
+            &repo_entity,
+        )
+        .await?;
+        check_repo_write_role(role.as_deref(), action)
     }
 
     /// Fermer une issue ouverte.
@@ -41,13 +73,8 @@ impl CloseIssueUseCase {
         repo_id: &Uuid,
         number: i32,
     ) -> Result<(), DomainError> {
-        // RBAC
-        let is_collab = self.repo_repo.is_collaborator(actor_id, repo_id).await?;
-        if !is_collab {
-            return Err(DomainError::Forbidden(
-                "Seuls les collaborateurs peuvent fermer une issue".to_string(),
-            ));
-        }
+        // RBAC — rôle écriture effectif requis (bloque viewer et non-collaborateurs)
+        self.require_write(actor_id, repo_id, "fermer une issue").await?;
 
         let issue = self
             .issue_repo
@@ -109,13 +136,8 @@ impl CloseIssueUseCase {
         repo_id: &Uuid,
         number: i32,
     ) -> Result<(), DomainError> {
-        // RBAC
-        let is_collab = self.repo_repo.is_collaborator(actor_id, repo_id).await?;
-        if !is_collab {
-            return Err(DomainError::Forbidden(
-                "Seuls les collaborateurs peuvent rouvrir une issue".to_string(),
-            ));
-        }
+        // RBAC — rôle écriture effectif requis (bloque viewer et non-collaborateurs)
+        self.require_write(actor_id, repo_id, "rouvrir une issue").await?;
 
         let issue = self
             .issue_repo

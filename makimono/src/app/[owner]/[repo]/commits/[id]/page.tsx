@@ -8,6 +8,7 @@ import {
   type Checkpoint,
 } from "@/lib/api";
 import { useOperation, useCommitDiff } from "@/hooks/use-api";
+import { CommitStatusBadge } from "@/components/infrastructure/commit-status-badge";
 import { UnifiedDiffViewer } from "@/components/operations/unified-diff-viewer";
 import {
   type Manifest,
@@ -42,12 +43,43 @@ export default function CommitDetailPage() {
 
   // ── Split-View Explorer State (Phase 28F) ───────────────────
   const [manifest, setManifest] = useState<Manifest | null>(null);
-  const [manifestLoading, setManifestLoading] = useState(false);
+  // Phase D3 — cid du manifeste chargé (succès ou échec) : `manifestLoading` dérivé.
+  const [manifestFor, setManifestFor] = useState<string | null>(null);
+  const manifestLoading = checkpoint !== null && manifestFor !== checkpoint.ipfs_cid;
   const [selectedArtifact, setSelectedArtifact] = useState<ManifestFile | null>(null);
   const [artifactLoading, setArtifactLoading] = useState(false);
 
-  // Cache mémoire — évite les refetch réseau (suggestion Lab)
+  // Cache mémoire — évite les refetch réseau (suggestion Lab).
+  // Phase D3 : le ref sert à dédoublonner (lu hors rendu) ; l'état `contents` sert au rendu.
   const contentCache = useRef<Record<string, string>>({});
+  const [contents, setContents] = useState<Record<string, string>>({});
+
+  // ── Open artifact with cache (déclaré avant les effets qui l'utilisent) ──
+  const openArtifact = useCallback((file: ManifestFile) => {
+    setSelectedArtifact(file);
+
+    if (isImageFile(file.path)) {
+      setArtifactLoading(false);
+      return;
+    }
+
+    // Check cache first
+    if (contentCache.current[file.cid] !== undefined) {
+      setArtifactLoading(false);
+      return;
+    }
+
+    setArtifactLoading(true);
+    const store = (text: string) => {
+      contentCache.current[file.cid] = text;
+      setContents((prev) => ({ ...prev, [file.cid]: text }));
+      setArtifactLoading(false);
+    };
+    fetch(`/api/ipfs/${file.cid}`)
+      .then((r) => r.text())
+      .then(store)
+      .catch(() => store("Failed to load file from IPFS."));
+  }, []);
 
   useEffect(() => {
     if (!op) return;
@@ -69,15 +101,17 @@ export default function CommitDetailPage() {
   // ── Fetch manifest when checkpoint is available ──────────────
   useEffect(() => {
     if (!checkpoint) return;
-    setManifestLoading(true);
-    fetch(`/api/ipfs/${checkpoint.ipfs_cid}`)
+    const cid = checkpoint.ipfs_cid;
+    let cancelled = false;
+    fetch(`/api/ipfs/${cid}`)
       .then((r) => {
         if (!r.ok) throw new Error(`IPFS ${r.status}`);
         return r.json();
       })
       .then((data: Manifest) => {
+        if (cancelled) return;
         setManifest(data);
-        setManifestLoading(false);
+        setManifestFor(cid);
 
         // Auto-select: prefer chat files, fallback to first
         if (data.files.length > 0) {
@@ -86,40 +120,16 @@ export default function CommitDetailPage() {
             return ext === "jsonl" || ext === "txt";
           });
           const autoFile = chatFile || data.files[0];
-          openArtifact(autoFile, data);
+          openArtifact(autoFile);
         }
       })
-      .catch(() => setManifestLoading(false));
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [checkpoint]);
-
-  // ── Open artifact with cache ─────────────────────────────────
-  const openArtifact = useCallback((file: ManifestFile, manifestRef?: Manifest) => {
-    setSelectedArtifact(file);
-
-    if (isImageFile(file.path)) {
-      setArtifactLoading(false);
-      return;
-    }
-
-    // Check cache first
-    if (contentCache.current[file.cid]) {
-      setArtifactLoading(false);
-      return;
-    }
-
-    setArtifactLoading(true);
-    fetch(`/api/ipfs/${file.cid}`)
-      .then((r) => r.text())
-      .then((text) => {
-        contentCache.current[file.cid] = text;
-        setArtifactLoading(false);
-      })
       .catch(() => {
-        contentCache.current[file.cid] = "Failed to load file from IPFS.";
-        setArtifactLoading(false);
+        if (!cancelled) setManifestFor(cid);
       });
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [checkpoint, openArtifact]);
 
   function shortHash(hash: string): string {
     return hash.substring(0, 7);
@@ -198,6 +208,14 @@ export default function CommitDetailPage() {
               <span className="commit-date">{formatDate(op.created_at)}</span>
             </div>
             <div className="commit-detail-meta-right">
+              {/* Phase 39 / D9 : badge CI/CD combiné avec label et détail par contexte */}
+              <CommitStatusBadge
+                owner={owner}
+                repo={repo}
+                commitId={op.content_id}
+                showLabel
+                size="md"
+              />
               <div className="commit-sha-group">
                 <span className="commit-sha-label">commit</span>
                 <code className="commit-sha-full">{op.content_id}</code>
@@ -370,7 +388,7 @@ export default function CommitDetailPage() {
                     ) : (
                       <FileRenderer
                         file={selectedArtifact}
-                        content={contentCache.current[selectedArtifact.cid] || ""}
+                        content={contents[selectedArtifact.cid] || ""}
                       />
                     )}
                   </main>

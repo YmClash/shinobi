@@ -76,8 +76,8 @@ pub struct SharedState {
     /// `None` si l'agent Sensei est désactivé (Ollama #2 non disponible).
     pub sensei_chat: Option<Arc<application::use_cases::sensei_chat::SenseiChatUseCase>>,
 
-    /// URL du serveur Ollama Sensei pour les appels directs (models, warmup).
-    pub sensei_ollama_url: Option<String>,
+    // Phase 42-pre : `sensei_ollama_url` supprimé — models/warmup passent par
+    // le port `LlmService` (agnostique du fournisseur).
 
     // ── Phase 17 — Diff Colorisé ─────────────────────────────────
     /// Moteur VCS abstrait pour le diff ligne par ligne (Phase 17).
@@ -89,6 +89,12 @@ pub struct SharedState {
     // ── Phase 19A — Auth & RBAC ──────────────────────────────────
     /// Service d'authentification (JWT + Argon2 + PAT).
     pub auth_service: Arc<dyn domain::ports::auth_service::AuthService>,
+
+    /// Durée de validité des JWT / `Max-Age` du cookie `shinobi_jwt` (secondes, Phase P6).
+    pub jwt_duration_secs: i64,
+
+    /// Politique de l'attribut `Secure` sur le cookie `shinobi_jwt` (Phase P6).
+    pub cookie_secure: crate::rest::auth_middleware::CookieSecure,
 
     /// Repository des acteurs (pour /me, PAT lookup, etc.).
     pub actor_repo: Arc<dyn domain::ports::actor_repository::ActorRepository>,
@@ -217,6 +223,25 @@ pub struct SharedState {
     /// Publication Kafka pour trigger manuel (Phase 40-E).
     /// Nécessaire pour que `POST /trigger` publie l'événement vers le JutsuConsumer.
     pub event_publisher: Option<Arc<dyn domain::ports::event_publisher::EventPublisher>>,
+
+    // ── Phase 43 — Swarm (Tribunal de Revue Multi-Agents) 🐝 ────────
+    /// Persistance des runs du Tribunal (lecture du verdict par l'UI).
+    pub swarm_repo: Arc<dyn domain::ports::swarm_repository::SwarmRepository>,
+    /// `true` si le Swarm est actif (SWARM_ENABLED + consumer démarré).
+    /// Sinon `POST …/swarm` répond 503.
+    pub swarm_enabled: bool,
+
+    // ── Phase 43-D — Merge Guards 🛡️ ─────────────────────────────────
+    /// Évaluation des protections du merge (panneau `GET …/merge-guard`).
+    pub merge_guard: Arc<application::use_cases::merge_guard::EvaluateMergeGuardsUseCase>,
+
+    // ── Phase 42-pre V2 — Routage LLM dynamique 🧠🔌 ──────────────────
+    /// Routeur LLM (fournisseurs configurés + routes par défaut du serveur).
+    pub llm_router: Option<Arc<dyn domain::ports::llm_router::LlmRouter>>,
+
+    // ── Session 8 Ch3 — Journal d'audit par dépôt 📒 ─────────────────
+    /// Lecture/écriture des événements d'audit (`repo_audit_events`, owner-only).
+    pub repo_audit_repo: Arc<dyn domain::ports::repo_audit::RepoAuditRepository>,
 }
 
 // ── Phase 12A — Git Bridge HTTP ──────────────────────────────────────
@@ -267,6 +292,14 @@ pub struct GitHttpState {
     // ── Phase 27-ter — Fédération ActivityPub ──────────────────────
     /// Service de fédération pour le fanout Push (optionnel).
     pub federation_service: Option<Arc<dyn domain::ports::federation_service::FederationService>>,
+
+    // ── Phase D2 — Protection de branche au push 🔒 ─────────────────
+    /// Décision (domaine) + traçabilité des contournements owner.
+    pub authorize_branch_push: Arc<application::use_cases::authorize_branch_push::AuthorizeBranchPushUseCase>,
+
+    // ── Session 8 Ch3 — Auto-fermeture des MR Kage Bunshin obsolètes ─
+    /// Repository des Merge Requests (best-effort dans le Sync Hook post-push).
+    pub mr_repo: Arc<dyn domain::ports::mr_repository::MrRepository>,
 
     /// Domaine fédéré de l'instance (ex: "forge.shinobi.dev").
     pub federation_domain: String,

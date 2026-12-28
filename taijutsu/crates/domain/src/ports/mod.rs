@@ -17,6 +17,7 @@ pub mod event_publisher;
 pub mod github_service;
 pub mod issue_repository;
 pub mod llm_service;
+pub mod llm_router; // Phase 42-pre V2 — Routage dynamique des LLM par dépôt
 pub mod mr_repository;
 pub mod notification_repository;
 pub mod repo_repository;
@@ -27,3 +28,5 @@ pub mod webhook_repository;
 pub mod commit_status_repository;
 pub mod pipeline_repository;
 pub mod container_runner;
+pub mod swarm_repository;
+pub mod repo_audit; // Phase D2 — journal d'audit générique par dépôt

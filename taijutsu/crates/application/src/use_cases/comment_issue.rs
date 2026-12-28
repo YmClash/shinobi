@@ -16,6 +16,9 @@ use domain::ports::notification_repository::NotificationRepository;
 use domain::ports::repo_repository::RepoRepository;
 use domain::ports::event_publisher::EventPublisher;
 
+use crate::use_cases::manage_commit_statuses::{
+    check_repo_write_role, resolve_effective_repo_role,
+};
 use crate::use_cases::mention_service;
 use crate::use_cases::webhook_emit;
 
@@ -67,10 +70,17 @@ impl CommentIssueUseCase {
                 id: cmd.repository_id,
             })?;
         if repo_entity.visibility == domain::entities::repository::Visibility::Private {
-            let is_collab = self.repo_repo.is_collaborator(&cmd.author_id, &cmd.repository_id).await?;
-            if !is_collab {
-                return Err(DomainError::Forbidden("Seuls les collaborateurs peuvent commenter sur un dépôt privé".to_string()));
-            }
+            let role = resolve_effective_repo_role(
+                self.actor_repo.as_ref(),
+                self.repo_repo.as_ref(),
+                &cmd.author_id,
+                &repo_entity,
+            )
+            .await?;
+            check_repo_write_role(
+                role.as_deref(),
+                "commenter sur un dépôt privé",
+            )?;
         }
         if cmd.body.trim().is_empty() {
             return Err(DomainError::BusinessRule("Le commentaire ne peut pas être vide".to_string()));

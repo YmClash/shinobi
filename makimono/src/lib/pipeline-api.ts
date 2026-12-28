@@ -4,7 +4,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { getBaseUrl, buildRepoPrefix } from "./api";
-import { authHeaders } from "./auth";
+import { apiRequestInit } from "./auth";
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -30,7 +30,10 @@ export type TriggerEvent =
   | "push"
   | "manual"
   | "mr_created"
-  | "mr_merged";
+  | "mr_merged"
+  | "tag"
+  /** Phase D1 — CI du commit de tête d'une MR auto-fix Kage Bunshin. */
+  | "kage_bunshin";
 
 export interface Pipeline {
   id: string;
@@ -43,6 +46,8 @@ export interface Pipeline {
   finished_at: string | null;
   duration_ms: number | null;
   creator_id: string | null;
+  /** Phase D1 — branche déclenchante (sans `refs/heads/`), null avant D1. */
+  ref_name?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -139,9 +144,7 @@ export async function listPipelines(
   owner: string,
   repo: string,
 ): Promise<PipelineListResponse> {
-  const res = await fetch(pipelinesPrefix(owner, repo), {
-    headers: authHeaders(),
-  });
+  const res = await fetch(pipelinesPrefix(owner, repo), apiRequestInit());
   return handleResponse(res);
 }
 
@@ -151,9 +154,7 @@ export async function getPipeline(
   repo: string,
   id: string,
 ): Promise<PipelineDetailResponse> {
-  const res = await fetch(`${pipelinesPrefix(owner, repo)}/${id}`, {
-    headers: authHeaders(),
-  });
+  const res = await fetch(`${pipelinesPrefix(owner, repo)}/${id}`, apiRequestInit());
   return handleResponse(res);
 }
 
@@ -165,7 +166,7 @@ export async function listPipelineStages(
 ): Promise<PipelineStage[]> {
   const res = await fetch(
     `${pipelinesPrefix(owner, repo)}/${pipelineId}/stages`,
-    { headers: authHeaders() },
+    apiRequestInit(),
   );
   return handleResponse(res);
 }
@@ -176,11 +177,10 @@ export async function triggerPipeline(
   repo: string,
   body: TriggerPipelineBody,
 ): Promise<TriggerPipelineResponse> {
-  const res = await fetch(`${pipelinesPrefix(owner, repo)}/trigger`, {
-    method: "POST",
-    headers: authHeaders(),
-    body: JSON.stringify(body),
-  });
+  const res = await fetch(
+    `${pipelinesPrefix(owner, repo)}/trigger`,
+    apiRequestInit({ method: "POST", body: JSON.stringify(body) }),
+  );
   return handleResponse(res);
 }
 
@@ -192,7 +192,7 @@ export async function listHealAttempts(
 ): Promise<HealAttempt[]> {
   const res = await fetch(
     `${pipelinesPrefix(owner, repo)}/${pipelineId}/heals`,
-    { headers: authHeaders() },
+    apiRequestInit(),
   );
   return handleResponse(res);
 }

@@ -1,0 +1,406 @@
+/* ═══════════════════════════════════════════════════════════════
+   SHINOBI — Swarm Council (Phase 43) 🐝⚖️
+   Tribunal de Revue Multi-Agents : Sannin · Oracle · Ronin
+   ═══════════════════════════════════════════════════════════════ */
+
+.swarm-panel {
+  --swarm-gold: oklch(0.8 0.15 80);
+  --swarm-approve: oklch(0.72 0.17 155);
+  --swarm-changes: oklch(0.63 0.22 25);
+  --swarm-comment: oklch(0.72 0.13 230);
+  --swarm-sannin: oklch(0.78 0.14 75);
+  --swarm-oracle: oklch(0.75 0.14 210);
+  --swarm-ronin: oklch(0.66 0.22 350);
+  --swarm-glass: color-mix(in oklch, var(--card) 82%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+/* ── En-tête ─────────────────────────────────────────── */
+.swarm-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+.swarm-head-title h3 {
+  font-size: 1.05rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  background: linear-gradient(90deg, var(--swarm-gold), var(--swarm-ronin) 60%, var(--swarm-oracle));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.swarm-head-title p {
+  margin-top: 0.2rem;
+  font-size: 0.78rem;
+  color: var(--muted-foreground);
+}
+.swarm-head-title code,
+.swarm-empty code {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  padding: 0.05rem 0.3rem;
+  border-radius: 4px;
+  background: var(--muted);
+}
+.swarm-chips { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.55rem; }
+.swarm-chip {
+  font-size: 0.68rem;
+  padding: 0.15rem 0.55rem;
+  border-radius: 9999px;
+  border: 1px solid var(--border);
+  background: var(--swarm-glass);
+  color: var(--muted-foreground);
+}
+.swarm-chip code { font-family: var(--font-mono); }
+
+/* ── Bouton Invoquer ─────────────────────────────────── */
+.swarm-invoke {
+  position: relative;
+  overflow: hidden;
+  padding: 0.55rem 1.1rem;
+  border-radius: 9999px;
+  border: 1px solid color-mix(in oklch, var(--swarm-gold) 55%, transparent);
+  background: linear-gradient(135deg,
+      color-mix(in oklch, var(--swarm-gold) 22%, var(--card)),
+      color-mix(in oklch, var(--swarm-ronin) 18%, var(--card)));
+  color: var(--foreground);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.2s ease, box-shadow 0.3s ease, opacity 0.2s ease;
+}
+.swarm-invoke:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 24px -6px color-mix(in oklch, var(--swarm-gold) 60%, transparent);
+}
+.swarm-invoke:disabled { opacity: 0.6; cursor: progress; }
+.swarm-invoke-glow {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(110deg, transparent 30%, color-mix(in oklch, white 22%, transparent) 50%, transparent 70%);
+  transform: translateX(-120%);
+  animation: swarm-sheen 3.2s ease-in-out infinite;
+  pointer-events: none;
+}
+@keyframes swarm-sheen { 60%, 100% { transform: translateX(120%); } }
+
+.swarm-inline-error {
+  font-size: 0.78rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 8px;
+  border: 1px solid color-mix(in oklch, var(--swarm-changes) 45%, transparent);
+  background: color-mix(in oklch, var(--swarm-changes) 10%, var(--card));
+}
+
+/* ── Bandeau de verdict ──────────────────────────────── */
+.swarm-banner {
+  --tone: var(--swarm-comment);
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+  padding: 0.9rem 1.1rem;
+  border-radius: 14px;
+  border: 1px solid color-mix(in oklch, var(--tone) 45%, transparent);
+  background:
+    radial-gradient(120% 140% at 0% 0%, color-mix(in oklch, var(--tone) 22%, transparent), transparent 60%),
+    var(--swarm-glass);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 10px 40px -18px color-mix(in oklch, var(--tone) 70%, transparent);
+  animation: swarm-rise 0.45s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.swarm-banner-approved { --tone: var(--swarm-approve); }
+.swarm-banner-changes_requested { --tone: var(--swarm-changes); }
+.swarm-banner-commented { --tone: var(--swarm-comment); }
+.swarm-banner-error { --tone: var(--swarm-changes); }
+.swarm-banner-skipped { --tone: var(--muted-foreground); }
+.swarm-banner-pending { --tone: var(--swarm-gold); }
+.swarm-banner-icon { font-size: 1.6rem; line-height: 1; }
+.swarm-banner-text { display: flex; flex-direction: column; gap: 0.15rem; flex: 1; min-width: 0; }
+.swarm-banner-text strong { font-size: 0.95rem; color: var(--foreground); }
+.swarm-banner-text span { font-size: 0.75rem; color: var(--muted-foreground); }
+.swarm-banner-changes_requested .swarm-banner-text strong { color: color-mix(in oklch, var(--swarm-changes) 75%, white); }
+
+/* Ruche animée (délibération) */
+.swarm-hive { display: flex; gap: 0.3rem; }
+.swarm-hive span {
+  width: 0.7rem;
+  height: 0.8rem;
+  clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%);
+  background: var(--swarm-gold);
+  animation: swarm-pulse 1.2s ease-in-out infinite;
+}
+.swarm-hive span:nth-child(2) { animation-delay: 0.2s; background: var(--swarm-oracle); }
+.swarm-hive span:nth-child(3) { animation-delay: 0.4s; background: var(--swarm-ronin); }
+@keyframes swarm-pulse {
+  0%, 100% { transform: scale(0.75); opacity: 0.45; }
+  50% { transform: scale(1.1); opacity: 1; }
+}
+
+/* ── Jauge /10 ───────────────────────────────────────── */
+.swarm-ring { position: relative; flex-shrink: 0; display: grid; place-items: center; }
+.swarm-ring svg { position: absolute; inset: 0; transform: rotate(-90deg); }
+.swarm-ring circle { fill: none; stroke-width: 4; }
+.swarm-ring-track { stroke: var(--muted); }
+.swarm-ring-value {
+  stroke: var(--ring-tone, var(--muted-foreground));
+  stroke-linecap: round;
+  transition: stroke-dashoffset 1s cubic-bezier(0.2, 0.8, 0.2, 1);
+  filter: drop-shadow(0 0 4px color-mix(in oklch, var(--ring-tone, transparent) 60%, transparent));
+}
+.swarm-ring-high { --ring-tone: var(--swarm-approve); }
+.swarm-ring-mid { --ring-tone: var(--swarm-gold); }
+.swarm-ring-low { --ring-tone: var(--swarm-changes); }
+.swarm-ring-label { position: relative; font-weight: 700; font-size: 0.95rem; font-variant-numeric: tabular-nums; }
+.swarm-ring-label small { font-size: 0.55rem; font-weight: 500; color: var(--muted-foreground); margin-left: 1px; }
+
+/* ── Grille des juges ────────────────────────────────── */
+.swarm-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 0.85rem; }
+.swarm-judge {
+  --accent-tone: var(--swarm-gold);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: 1rem;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background:
+    linear-gradient(180deg, color-mix(in oklch, var(--accent-tone) 9%, transparent), transparent 45%),
+    var(--swarm-glass);
+  backdrop-filter: blur(8px);
+  transition: transform 0.25s ease, border-color 0.25s ease, box-shadow 0.25s ease;
+  animation: swarm-rise 0.5s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.swarm-judge::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2px;
+  border-radius: 14px 14px 0 0;
+  background: linear-gradient(90deg, transparent, var(--accent-tone), transparent);
+  opacity: 0.8;
+}
+.swarm-judge:hover {
+  transform: translateY(-2px);
+  border-color: color-mix(in oklch, var(--accent-tone) 45%, var(--border));
+  box-shadow: 0 14px 38px -20px color-mix(in oklch, var(--accent-tone) 70%, transparent);
+}
+.swarm-judge-sannin { --accent-tone: var(--swarm-sannin); }
+.swarm-judge-oracle { --accent-tone: var(--swarm-oracle); }
+.swarm-judge-ronin { --accent-tone: var(--swarm-ronin); }
+.swarm-judge-state-failed, .swarm-judge-state-skipped, .swarm-judge-state-absent { opacity: 0.75; }
+.swarm-judge-skeleton { min-height: 220px; }
+@keyframes swarm-rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+.swarm-judge-head { display: flex; align-items: center; gap: 0.7rem; }
+.swarm-judge-avatar {
+  width: 2.6rem;
+  height: 2.6rem;
+  display: grid;
+  place-items: center;
+  font-size: 1.3rem;
+  border-radius: 12px;
+  background: color-mix(in oklch, var(--accent-tone) 18%, var(--muted));
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--accent-tone) 45%, transparent);
+}
+.swarm-judge-state-thinking .swarm-judge-avatar { animation: swarm-pulse 1.6s ease-in-out infinite; }
+.swarm-judge-id { flex: 1; min-width: 0; }
+.swarm-judge-id h4 { font-size: 0.9rem; font-weight: 700; }
+.swarm-judge-id span { font-size: 0.7rem; color: var(--muted-foreground); }
+
+.swarm-judge-pills { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.swarm-pill { font-size: 0.68rem; font-weight: 600; padding: 0.15rem 0.55rem; border-radius: 9999px; }
+.swarm-pill-approve { color: var(--swarm-approve); background: color-mix(in oklch, var(--swarm-approve) 14%, transparent); }
+.swarm-pill-changes { color: var(--swarm-changes); background: color-mix(in oklch, var(--swarm-changes) 14%, transparent); }
+.swarm-pill-comment { color: var(--swarm-comment); background: color-mix(in oklch, var(--swarm-comment) 14%, transparent); }
+.swarm-pill-neutral { color: var(--muted-foreground); background: var(--muted); }
+
+.swarm-judge-summary {
+  margin: 0;
+  padding: 0.45rem 0.7rem;
+  font-size: 0.78rem;
+  line-height: 1.5;
+  border-left: 2px solid var(--accent-tone);
+  border-radius: 0 6px 6px 0;
+  background: color-mix(in oklch, var(--accent-tone) 6%, transparent);
+  color: var(--foreground);
+}
+.swarm-judge-muted { font-size: 0.75rem; color: var(--muted-foreground); }
+.swarm-judge-error { font-size: 0.75rem; color: var(--swarm-changes); }
+
+.swarm-judge-thinking { display: flex; align-items: center; gap: 0.3rem; font-size: 0.75rem; color: var(--muted-foreground); padding: 1.5rem 0; }
+.swarm-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent-tone); animation: swarm-pulse 1s ease-in-out infinite; }
+.swarm-dot:nth-child(2) { animation-delay: 0.15s; }
+.swarm-dot:nth-child(3) { animation-delay: 0.3s; }
+.swarm-judge-thinking em { margin-left: 0.3rem; }
+
+/* ── Constats ────────────────────────────────────────── */
+.swarm-findings { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.4rem; }
+.swarm-finding {
+  display: flex;
+  gap: 0.5rem;
+  padding: 0.45rem 0.55rem;
+  border-radius: 8px;
+  background: color-mix(in oklch, var(--muted) 55%, transparent);
+  border: 1px solid transparent;
+  transition: border-color 0.2s ease, background 0.2s ease;
+}
+.swarm-finding:hover { border-color: var(--border); background: var(--muted); }
+.swarm-finding-critical { box-shadow: inset 2px 0 0 var(--swarm-changes); }
+.swarm-finding-warning { box-shadow: inset 2px 0 0 var(--swarm-gold); }
+.swarm-finding-suggestion { box-shadow: inset 2px 0 0 var(--swarm-comment); }
+.swarm-finding-icon { font-size: 0.7rem; line-height: 1.4rem; }
+.swarm-finding-body { flex: 1; min-width: 0; }
+.swarm-finding-body p { margin: 0.1rem 0 0; font-size: 0.75rem; line-height: 1.45; }
+.swarm-finding-loc {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  padding: 0;
+  background: none;
+  border: none;
+  color: var(--accent-tone);
+  cursor: pointer;
+  word-break: break-all;
+  text-align: left;
+}
+.swarm-finding-loc:hover { text-decoration: underline; }
+.swarm-finding-loc-static { color: var(--muted-foreground); cursor: default; }
+.swarm-finding-oos {
+  margin-left: 0.4rem;
+  font-size: 0.6rem;
+  padding: 0 0.35rem;
+  border-radius: 9999px;
+  border: 1px dashed var(--border);
+  color: var(--muted-foreground);
+}
+.swarm-more { align-self: flex-start; font-size: 0.72rem; color: var(--accent-tone); background: none; border: none; cursor: pointer; padding: 0; }
+.swarm-more:hover { text-decoration: underline; }
+
+.swarm-judge-foot {
+  margin-top: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--border);
+  font-size: 0.65rem;
+  color: var(--muted-foreground);
+}
+.swarm-privacy { padding: 0.1rem 0.45rem; border-radius: 9999px; font-weight: 600; }
+.swarm-privacy-local { color: var(--swarm-approve); background: color-mix(in oklch, var(--swarm-approve) 12%, transparent); }
+.swarm-privacy-external { color: var(--swarm-oracle); background: color-mix(in oklch, var(--swarm-oracle) 12%, transparent); }
+.swarm-model { font-family: var(--font-mono); }
+
+/* ── État vide ───────────────────────────────────────── */
+.swarm-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 0.5rem;
+  padding: 2rem 1rem;
+  border: 1px dashed var(--border);
+  border-radius: 14px;
+  background: var(--swarm-glass);
+}
+.swarm-empty-hex {
+  width: 3.2rem;
+  height: 3.6rem;
+  display: grid;
+  place-items: center;
+  font-size: 1.5rem;
+  clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%);
+  background: linear-gradient(135deg, var(--swarm-gold), var(--swarm-ronin));
+  animation: swarm-float 3s ease-in-out infinite;
+}
+@keyframes swarm-float { 50% { transform: translateY(-4px); } }
+.swarm-empty h4 { font-size: 0.95rem; font-weight: 700; }
+.swarm-empty p { font-size: 0.78rem; color: var(--muted-foreground); max-width: 34rem; }
+.swarm-yaml {
+  text-align: left;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  padding: 0.7rem 1rem;
+  border-radius: 8px;
+  background: var(--background);
+  border: 1px solid var(--border);
+  color: var(--swarm-gold);
+}
+
+/* ── Historique ──────────────────────────────────────── */
+.swarm-history-toggle { font-size: 0.75rem; color: var(--muted-foreground); background: none; border: none; cursor: pointer; padding: 0; }
+.swarm-history-toggle:hover { color: var(--foreground); }
+.swarm-history-list { list-style: none; margin: 0.5rem 0 0; padding: 0; display: flex; flex-direction: column; gap: 0.3rem; }
+.swarm-history-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  font-size: 0.72rem;
+  padding: 0.35rem 0.6rem;
+  border-radius: 8px;
+  background: color-mix(in oklch, var(--muted) 50%, transparent);
+}
+.swarm-history-item code { font-family: var(--font-mono); }
+.swarm-history-current { box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--swarm-gold) 50%, transparent); }
+.swarm-history-meta { margin-left: auto; color: var(--muted-foreground); }
+.swarm-history-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted-foreground); }
+.swarm-history-approved { background: var(--swarm-approve); }
+.swarm-history-changes_requested, .swarm-history-failed { background: var(--swarm-changes); }
+.swarm-history-commented { background: var(--swarm-comment); }
+.swarm-history-queued, .swarm-history-running { background: var(--swarm-gold); }
+
+/* ── Onglet & reviews des bots ───────────────────────── */
+.mr-tab-swarm-pending { width: 6px; height: 6px; border-radius: 50%; background: oklch(0.8 0.15 80); animation: swarm-pulse 1s ease-in-out infinite; }
+.mr-tab-swarm-verdict { font-size: 0.7rem; }
+
+.mr-verdict-comment { color: oklch(0.72 0.13 230); background: color-mix(in oklch, oklch(0.72 0.13 230) 14%, transparent); }
+.mr-review-bot { border-color: color-mix(in oklch, oklch(0.8 0.15 80) 30%, var(--border)); }
+.mr-review-bot-badge {
+  font-size: 0.6rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 0.05rem 0.4rem;
+  margin-left: 0.35rem;
+  border-radius: 4px;
+  color: oklch(0.8 0.15 80);
+  background: color-mix(in oklch, oklch(0.8 0.15 80) 14%, transparent);
+}
+.mr-review-markdown { font-size: 0.8rem; line-height: 1.55; }
+.mr-review-markdown h3 { font-size: 0.85rem; font-weight: 700; margin: 0 0 0.4rem; }
+.mr-review-markdown p { margin: 0.3rem 0; }
+.mr-review-markdown blockquote {
+  margin: 0.4rem 0;
+  padding: 0.35rem 0.7rem;
+  border-left: 2px solid oklch(0.8 0.15 80);
+  color: var(--muted-foreground);
+}
+.mr-review-markdown table { width: 100%; border-collapse: collapse; margin: 0.4rem 0; font-size: 0.74rem; }
+.mr-review-markdown th, .mr-review-markdown td { padding: 0.3rem 0.5rem; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+.mr-review-markdown code { font-family: var(--font-mono); font-size: 0.7rem; padding: 0 0.25rem; border-radius: 3px; background: var(--muted); }
+.mr-review-markdown hr { border: none; border-top: 1px solid var(--border); margin: 0.5rem 0; }
+.mr-review-markdown sub, .mr-review-markdown em { color: var(--muted-foreground); }
+
+/* ── Ancres de diff (clic sur un constat) ────────────── */
+.diff-line-target,
+.diff-split-cell.diff-line-target {
+  outline: 1px solid oklch(0.8 0.15 80);
+  outline-offset: -1px;
+  background: color-mix(in oklch, oklch(0.8 0.15 80) 18%, transparent) !important;
+  animation: swarm-target 2.4s ease-out both;
+}
+@keyframes swarm-target {
+  0% { box-shadow: 0 0 0 0 color-mix(in oklch, oklch(0.8 0.15 80) 60%, transparent); }
+  100% { box-shadow: 0 0 0 12px transparent; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .swarm-panel *, .diff-line-target { animation: none !important; transition: none !important; }
+}

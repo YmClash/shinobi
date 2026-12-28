@@ -6,10 +6,10 @@
 // Phase 5C: owner/repo extracted from FormData (URL params)
 // ═══════════════════════════════════════════════════════════════
 
-const TAIJUTSU_URL = process.env.TAIJUTSU_URL || "http://localhost:3000";
+import { cookies } from "next/headers";
+import { SHINOBI_JWT_KEY } from "@/lib/api";
 
-// Default author UUID — in production this would come from auth
-const DEFAULT_AUTHOR_ID = "a1a2a3a4-b1b2-c1c2-d1d2-e1e2e3e4e5e6";
+const TAIJUTSU_URL = process.env.TAIJUTSU_URL || "http://localhost:3000";
 
 export interface ForgeResult {
   success: boolean;
@@ -56,15 +56,23 @@ export async function forgeOperation(formData: FormData): Promise<ForgeResult> {
       return { success: false, error: "Aucun fichier valide trouvé." };
     }
 
+    // Phase P6 (4A) : relayer le cookie HttpOnly côté serveur (Next.js vérifie l'Origin CSRF).
+    const token = (await cookies()).get(SHINOBI_JWT_KEY)?.value ?? null;
+    if (!token) {
+      return { success: false, error: "Authentification requise pour créer une opération." };
+    }
+
     // Call Taijutsu backend directly (server-side, no proxy needed)
     // Phase 5C: Route fédérée dynamique (owner/repo from URL params)
     const response = await fetch(
       `${TAIJUTSU_URL}/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/operations`,
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
         body: JSON.stringify({
-          author_id: DEFAULT_AUTHOR_ID,
           description: description.trim(),
           parent_ids: [],
           files: encodedFiles,

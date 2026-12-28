@@ -9,6 +9,17 @@ use uuid::Uuid;
 
 use crate::entities::actor::ActorType;
 
+/// Préfixe unique des Personal Access Tokens SHINOBI (Phase 19A / D9).
+///
+/// Permet de distinguer sans ambiguïté un PAT (`shb_<64 hex>`) d'un JWT
+/// (`eyJ…`) dans les en-têtes `Authorization: Bearer <token>`.
+pub const PAT_PREFIX: &str = "shb_";
+
+/// Indique si un jeton brut suit le format d'un Personal Access Token SHINOBI.
+pub fn is_pat_token(token: &str) -> bool {
+    token.starts_with(PAT_PREFIX) && token.len() > PAT_PREFIX.len()
+}
+
 /// Claims encodés dans le JWT — identité authentifiée.
 ///
 /// ## Champs
@@ -100,5 +111,13 @@ mod tests {
         let deserialized: AuthClaims = serde_json::from_str(&json).unwrap();
         assert_eq!(claims.sub, deserialized.sub);
         assert_eq!(claims.handle, deserialized.handle);
+    }
+
+    #[test]
+    fn test_is_pat_token() {
+        assert!(is_pat_token("shb_0123456789abcdef"));
+        assert!(!is_pat_token("shb_"));
+        assert!(!is_pat_token("eyJhbGciOiJIUzI1NiJ9.payload.sig"));
+        assert!(!is_pat_token(""));
     }
 }

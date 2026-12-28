@@ -3,7 +3,7 @@
 // Interleaved comments + events in chronological order
 
 import type { IssueComment, IssueEvent } from "@/lib/issue-api";
-import { MentionRenderer } from "@/components/ui/mention-renderer";
+import { MarkdownWithMentions } from "@/components/ui/markdown-with-mentions";
 
 interface Props {
   comments: IssueComment[];
@@ -82,7 +82,7 @@ export function IssueTimeline({ comments, events, validatedMentions }: Props) {
                   })}
                 </span>
               </div>
-              <div className="issue-comment-body"><MentionRenderer text={c.body} validatedMentions={validatedMentions} /></div>
+              <div className="issue-comment-body"><MarkdownWithMentions text={c.body} validatedMentions={validatedMentions} /></div>
             </div>
           );
         } else {

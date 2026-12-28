@@ -76,6 +76,8 @@ fn row_to_review(row: sqlx::postgres::PgRow) -> Result<MrReview, DomainError> {
         reviewer_id: row.try_get("reviewer_id").map_err(|e| DomainError::Persistence(e.to_string()))?,
         verdict,
         body: row.try_get("body").map_err(|e| DomainError::Persistence(e.to_string()))?,
+        // Phase 43 — Swarm
+        swarm_run_id: row.try_get::<Option<Uuid>, _>("swarm_run_id").map_err(|e| DomainError::Persistence(e.to_string()))?,
         created_at: row.try_get::<DateTime<Utc>, _>("created_at").map_err(|e| DomainError::Persistence(e.to_string()))?,
     })
 }
@@ -335,14 +337,94 @@ impl MrRepository for PostgresMrRepository {
             .map_err(|e| DomainError::Persistence(e.to_string()))
     }
 
+    #[instrument(skip(self))]
+    async fn list_open_by_source(
+        &self,
+        repo_id: &Uuid,
+        source_branch: &str,
+    ) -> Result<Vec<MergeRequest>, DomainError> {
+        // Phase 43 — MR ouvertes dont la branche source vit dans `repo_id` :
+        // intra-repo (source_repository_id NULL) ou cross-repo depuis ce fork.
+        let rows = sqlx::query(
+            "SELECT id, repository_id, author_id, number, title, description, \
+             source_branch, target_branch, status::text, merged_by, merged_at, \
+             closed_at, created_at, updated_at, source_repository_id \
+             FROM merge_requests \
+             WHERE status = 'open' AND source_branch = $2 \
+               AND ((repository_id = $1 AND source_repository_id IS NULL) \
+                    OR source_repository_id = $1) \
+             ORDER BY number ASC",
+        )
+        .bind(repo_id)
+        .bind(source_branch)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::Persistence(e.to_string()))?;
+
+        rows.into_iter().map(row_to_mr).collect()
+    }
+
+    #[instrument(skip(self))]
+    async fn list_open_cross_repo_by_target(
+        &self,
+        target_repo_id: &Uuid,
+    ) -> Result<Vec<MergeRequest>, DomainError> {
+        // Phase D6 — MR cross-repo ouvertes entrant vers `target_repo_id`.
+        // Couvert par idx_mr_repo_status (013).
+        let rows = sqlx::query(
+            "SELECT id, repository_id, author_id, number, title, description, \
+             source_branch, target_branch, status::text, merged_by, merged_at, \
+             closed_at, created_at, updated_at, source_repository_id \
+             FROM merge_requests \
+             WHERE repository_id = $1 AND status = 'open' \
+               AND source_repository_id IS NOT NULL \
+             ORDER BY number ASC",
+        )
+        .bind(target_repo_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::Persistence(e.to_string()))?;
+
+        rows.into_iter().map(row_to_mr).collect()
+    }
+
+    #[instrument(skip(self))]
+    async fn list_open_shadow_mrs_by_target(
+        &self,
+        repo_id: &Uuid,
+        target_branch: &str,
+    ) -> Result<Vec<MergeRequest>, DomainError> {
+        // Session 8 Ch3 — MR auto-heal intra-repo ouvertes ciblant `target_branch`.
+        // Ne remonte jamais les MR humaines ni cross-repo (filtre strict `kage-bunshin/%`).
+        let rows = sqlx::query(
+            "SELECT id, repository_id, author_id, number, title, description, \
+             source_branch, target_branch, status::text, merged_by, merged_at, \
+             closed_at, created_at, updated_at, source_repository_id \
+             FROM merge_requests \
+             WHERE repository_id = $1 \
+               AND status = 'open' \
+               AND source_repository_id IS NULL \
+               AND target_branch = $2 \
+               AND source_branch LIKE 'kage-bunshin/%' \
+             ORDER BY number ASC",
+        )
+        .bind(repo_id)
+        .bind(target_branch)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::Persistence(e.to_string()))?;
+
+        rows.into_iter().map(row_to_mr).collect()
+    }
+
     // ── Reviews ─────────────────────────────────────────────────────────
 
     #[instrument(skip(self, review), fields(review_id = %review.id, mr_id = %review.mr_id))]
     async fn save_review(&self, review: &MrReview) -> Result<(), DomainError> {
         sqlx::query(
             r#"
-            INSERT INTO mr_reviews (id, mr_id, reviewer_id, verdict, body, created_at)
-            VALUES ($1, $2, $3, $4::mr_verdict, $5, $6)
+            INSERT INTO mr_reviews (id, mr_id, reviewer_id, verdict, body, created_at, swarm_run_id)
+            VALUES ($1, $2, $3, $4::mr_verdict, $5, $6, $7)
             "#,
         )
         .bind(review.id)
@@ -351,6 +433,7 @@ impl MrRepository for PostgresMrRepository {
         .bind(review.verdict.as_sql_str())
         .bind(&review.body)
         .bind(review.created_at)
+        .bind(review.swarm_run_id)
         .execute(&self.pool)
         .await
         .map_err(|e| DomainError::Persistence(e.to_string()))?;
@@ -361,7 +444,7 @@ impl MrRepository for PostgresMrRepository {
     #[instrument(skip(self))]
     async fn list_reviews(&self, mr_id: &Uuid) -> Result<Vec<MrReview>, DomainError> {
         let rows = sqlx::query(
-            "SELECT id, mr_id, reviewer_id, verdict::text, body, created_at \
+            "SELECT id, mr_id, reviewer_id, verdict::text, body, created_at, swarm_run_id \
              FROM mr_reviews WHERE mr_id = $1 ORDER BY created_at ASC",
         )
         .bind(mr_id)
@@ -370,6 +453,16 @@ impl MrRepository for PostgresMrRepository {
         .map_err(|e| DomainError::Persistence(e.to_string()))?;
 
         rows.into_iter().map(row_to_review).collect()
+    }
+
+    #[instrument(skip(self))]
+    async fn delete_reviews_by_swarm_run(&self, run_id: &Uuid) -> Result<u64, DomainError> {
+        let result = sqlx::query("DELETE FROM mr_reviews WHERE swarm_run_id = $1")
+            .bind(run_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| DomainError::Persistence(e.to_string()))?;
+        Ok(result.rows_affected())
     }
 
     // ── Events (Timeline) ───────────────────────────────────────────────

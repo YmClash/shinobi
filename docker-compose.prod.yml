@@ -99,12 +99,20 @@ services:
       dockerfile: Dockerfile
       args:
         TAIJUTSU_URL: http://taijutsu:3000
+        # Optionnel (défaut UI : https://api.jjshinobi.dev — Option 1B).
+        # Sur Hetzner avec reverse-proxy (Caddy/Nginx routant Git vers :3000),
+        # passer NEXT_PUBLIC_GIT_URL=https://jjshinobi.dev pour un domaine unique.
+        # Défaut dev/tunnel (Option 1B) : https://api.jjshinobi.dev.
+        # En prod Hetzner (Option 1A, Caddy/Nginx routant Git vers :3000 — zéro Next.js),
+        # basculer par simple variable d'env : NEXT_PUBLIC_GIT_URL=https://jjshinobi.dev
+        NEXT_PUBLIC_GIT_URL: ${NEXT_PUBLIC_GIT_URL:-https://api.jjshinobi.dev}
     container_name: shinobi-makimono
     ports:
       - "3001:3001"
     environment:
       NODE_ENV: production
       TAIJUTSU_URL: http://taijutsu:3000
+      NEXT_PUBLIC_GIT_URL: ${NEXT_PUBLIC_GIT_URL:-https://api.jjshinobi.dev}
     depends_on:
       taijutsu:
         condition: service_healthy

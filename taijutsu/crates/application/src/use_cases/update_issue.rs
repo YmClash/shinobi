@@ -9,8 +9,13 @@ use uuid::Uuid;
 
 use domain::entities::issue::{IssueEvent, IssueEventType};
 use domain::errors::DomainError;
+use domain::ports::actor_repository::ActorRepository;
 use domain::ports::issue_repository::IssueRepository;
 use domain::ports::repo_repository::RepoRepository;
+
+use crate::use_cases::manage_commit_statuses::{
+    check_repo_write_role, resolve_effective_repo_role,
+};
 
 /// Commande de mise à jour d'une issue.
 #[derive(Debug)]
@@ -30,28 +35,37 @@ pub struct UpdateIssueCommand {
 pub struct UpdateIssueUseCase {
     issue_repo: Arc<dyn IssueRepository>,
     repo_repo: Arc<dyn RepoRepository>,
+    actor_repo: Arc<dyn ActorRepository>,
 }
 
 impl UpdateIssueUseCase {
     pub fn new(
         issue_repo: Arc<dyn IssueRepository>,
         repo_repo: Arc<dyn RepoRepository>,
+        actor_repo: Arc<dyn ActorRepository>,
     ) -> Self {
-        Self { issue_repo, repo_repo }
+        Self { issue_repo, repo_repo, actor_repo }
     }
 
     #[instrument(skip(self), fields(actor = %cmd.actor_id, repo = %cmd.repository_id, number = cmd.issue_number))]
     pub async fn execute(&self, cmd: UpdateIssueCommand) -> Result<(), DomainError> {
-        // RBAC
-        let is_collab = self
+        // RBAC — rôle écriture effectif requis (bloque viewer et non-collaborateurs)
+        let repo_entity = self
             .repo_repo
-            .is_collaborator(&cmd.actor_id, &cmd.repository_id)
-            .await?;
-        if !is_collab {
-            return Err(DomainError::Forbidden(
-                "Seuls les collaborateurs peuvent modifier une issue".to_string(),
-            ));
-        }
+            .find_by_id(&cmd.repository_id)
+            .await?
+            .ok_or_else(|| DomainError::NotFound {
+                entity_type: "Repository",
+                id: cmd.repository_id,
+            })?;
+        let role = resolve_effective_repo_role(
+            self.actor_repo.as_ref(),
+            self.repo_repo.as_ref(),
+            &cmd.actor_id,
+            &repo_entity,
+        )
+        .await?;
+        check_repo_write_role(role.as_deref(), "modifier une issue")?;
 
         let issue = self
             .issue_repo

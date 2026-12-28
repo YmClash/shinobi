@@ -41,6 +41,9 @@ reqwest = { workspace = true }
 # — Git HTTP Basic Auth (Phase 19A-Git) —
 base64 = "0.22"
 
+# — Validation d'origine CSRF (Phase P6) —
+url = { workspace = true }
+
 [build-dependencies]
 tonic-build = { workspace = true }
 tonic-prost-build = { workspace = true }

@@ -11,11 +11,7 @@
   gap: 6px;
   cursor: pointer;
   position: relative;
-  transition: opacity 0.2s ease;
-}
-
-.commit-status-badge:hover {
-  opacity: 0.85;
+  padding: 2px 4px;
 }
 
 /* ── Status Dot (Indicateur circulaire) ───────────────────────── */
@@ -78,20 +74,30 @@
 .commit-status-tooltip {
   position: absolute;
   bottom: calc(100% + 8px);
-  left: 50%;
-  transform: translateX(-50%);
-  background: hsl(var(--popover));
-  border: 1px solid hsl(var(--border));
+  right: 0;
+  left: auto;
+  background: var(--popover);
+  border: 1px solid var(--border);
   border-radius: 8px;
   padding: 10px 14px;
-  min-width: 220px;
-  max-width: 320px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
+  min-width: 240px;
+  max-width: 360px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
   z-index: 50;
   opacity: 0;
   visibility: hidden;
-  transition: opacity 0.2s ease, visibility 0.2s ease;
+  transition: opacity 0.15s ease, visibility 0.15s ease;
   pointer-events: none;
+}
+
+/* Pont invisible de 8px entre le badge et le tooltip pour permettre le clic sur ↗ */
+.commit-status-tooltip::before {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  height: 10px;
 }
 
 .commit-status-badge:hover .commit-status-tooltip {
@@ -105,10 +111,9 @@
   content: "";
   position: absolute;
   top: 100%;
-  left: 50%;
-  transform: translateX(-50%);
+  right: 12px;
   border: 6px solid transparent;
-  border-top-color: hsl(var(--border));
+  border-top-color: var(--border);
 }
 
 /* Tooltip Header */
@@ -118,18 +123,24 @@
   color: var(--foreground);
   margin-bottom: 8px;
   padding-bottom: 6px;
-  border-bottom: 1px solid hsl(var(--border));
+  border-bottom: 1px solid var(--border);
 }
 
-/* Tooltip Row */
+/* Tooltip Item & Row */
+.commit-status-tooltip__item {
+  padding: 4px 0;
+}
+
+.commit-status-tooltip__item + .commit-status-tooltip__item {
+  border-top: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
+}
+
 .commit-status-tooltip__row {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 0;
   font-size: 0.75rem;
   color: var(--foreground);
-  opacity: 0.9;
 }
 
 .commit-status-tooltip__context {
@@ -144,6 +155,22 @@
   color: var(--muted-foreground);
   font-size: 0.7rem;
   margin-top: 2px;
+  padding-left: 16px;
+  white-space: normal;
+  word-break: break-word;
+}
+
+.commit-status-tooltip__link {
+  font-size: 0.75rem;
+  color: var(--primary);
+  text-decoration: none;
+  padding: 0 3px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.commit-status-tooltip__link:hover {
+  background: var(--muted);
 }
 
 /* Tooltip State Tag */
@@ -183,7 +210,7 @@
   font-size: 0.65rem;
   font-weight: 600;
   color: var(--muted-foreground);
-  background: hsl(var(--muted));
+  background: var(--muted);
   padding: 1px 5px;
   border-radius: 10px;
   line-height: 1.4;
@@ -228,7 +255,7 @@
   width: 10px;
   height: 10px;
   border-radius: 50%;
-  background: hsl(var(--muted));
+  background: var(--muted);
   animation: commit-status-skeleton-pulse 1.5s ease-in-out infinite;
 }
 

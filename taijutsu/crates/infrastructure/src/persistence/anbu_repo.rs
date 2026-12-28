@@ -68,7 +68,7 @@ fn row_to_checkpoint(row: sqlx::postgres::PgRow) -> Result<AnbuCheckpoint, Domai
 impl AnbuRepository for PostgresAnbuRepository {
     #[instrument(skip(self, checkpoint), fields(checkpoint_id = %checkpoint.id))]
     async fn save_checkpoint(&self, checkpoint: &AnbuCheckpoint) -> Result<(), DomainError> {
-        sqlx::query(
+        let result = sqlx::query(
             r#"
             INSERT INTO anbu_checkpoints
                 (id, repository_id, actor_id, agent, session_id, message,
@@ -78,6 +78,7 @@ impl AnbuRepository for PostgresAnbuRepository {
                 ipfs_cid = EXCLUDED.ipfs_cid,
                 artifact_count = EXCLUDED.artifact_count,
                 total_size = EXCLUDED.total_size
+            WHERE anbu_checkpoints.repository_id = EXCLUDED.repository_id
             "#,
         )
         .bind(checkpoint.id)
@@ -94,6 +95,15 @@ impl AnbuRepository for PostgresAnbuRepository {
         .execute(&self.pool)
         .await
         .map_err(|e| DomainError::Persistence(e.to_string()))?;
+
+        // Garde-fou #1 (Session 8) : un `ON CONFLICT ... WHERE` faux renvoie
+        // silencieusement `rows_affected() == 0` sans erreur SQL → verrouiller
+        // l'écrasement cross-repo même sous concurrence.
+        if result.rows_affected() == 0 {
+            return Err(DomainError::Forbidden(
+                "Ce checkpoint appartient à un autre dépôt".to_string(),
+            ));
+        }
 
         Ok(())
     }

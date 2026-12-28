@@ -47,7 +47,10 @@ export function HealPanel({
   owner,
   repo,
 }: HealPanelProps) {
-  const [showLogs, setShowLogs] = useState(false);
+  // Phase D3 — les logs sont dépliés POUR un heal donné : changer de heal
+  // les replie automatiquement (plus d'effet « reset »).
+  const [logsOpenFor, setLogsOpenFor] = useState<string | null>(null);
+  const showLogs = heal !== null && heal !== undefined && logsOpenFor === heal.id;
   const panelRef = useRef<HTMLDivElement>(null);
 
   // VP-18: Close on Escape
@@ -71,10 +74,7 @@ export function HealPanel({
     [onClose],
   );
 
-  // Reset logs expansion when heal changes
-  useEffect(() => {
-    setShowLogs(false);
-  }, [heal?.id]);
+  // Reset logs expansion when heal changes : dérivé de `logsOpenFor` (voir plus haut).
 
   if (!open || !heal) return null;
 
@@ -226,7 +226,7 @@ export function HealPanel({
             <div className="pl-heal-section">
               <button
                 className="pl-heal-logs-toggle"
-                onClick={() => setShowLogs(!showLogs)}
+                onClick={() => setLogsOpenFor(showLogs ? null : heal.id)}
               >
                 📜 Shadow Logs {showLogs ? "▾" : "▸"}
               </button>

@@ -117,13 +117,13 @@ pub(crate) async fn create_commit_status_handler(
 
 /// GET /api/v1/repos/:owner/:repo/statuses/:commit_id — Lister les statuts d'un commit
 pub(crate) async fn list_commit_statuses_handler(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<SharedState>,
     Path((owner, repo, commit_id)): Path<(String, String, String)>,
 ) -> Result<Json<Vec<CommitStatusResponse>>, AppError> {
     let statuses = state
         .manage_commit_statuses
-        .list_statuses(&owner, &repo, &commit_id)
+        .list_statuses(auth.0.actor_id(), &owner, &repo, &commit_id)
         .await?;
 
     let response: Vec<CommitStatusResponse> = statuses
@@ -136,13 +136,13 @@ pub(crate) async fn list_commit_statuses_handler(
 
 /// GET /api/v1/repos/:owner/:repo/statuses/:commit_id/combined — Statut combiné
 pub(crate) async fn combined_commit_status_handler(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<SharedState>,
     Path((owner, repo, commit_id)): Path<(String, String, String)>,
 ) -> Result<Json<CombinedStatusResponse>, AppError> {
     let combined = state
         .manage_commit_statuses
-        .combined_status(&owner, &repo, &commit_id)
+        .combined_status(auth.0.actor_id(), &owner, &repo, &commit_id)
         .await?;
 
     Ok(Json(CombinedStatusResponse::from_combined(&combined)))

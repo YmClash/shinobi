@@ -36,9 +36,13 @@ use serde::Deserialize;
 use tracing::{info, warn};
 
 use domain::entities::actor::Actor;
+use domain::entities::branch_protection::{PushDecision, RefRejection, RefUpdate, RefUpdateKind};
 use domain::entities::operation::Operation;
 use domain::ports::vcs_engine::VcsEngine as _;
 
+use crate::rest::git_receive_report::{
+    ClientCapabilities, RefStatus, build_rejection_report, parse_capabilities,
+};
 use crate::state::GitHttpState;
 
 // ── Types ────────────────────────────────────────────────────────────
@@ -70,7 +74,6 @@ struct InfoRefsQuery {
 #[derive(Debug, Clone)]
 struct PushedRef {
     /// SHA-1 hex de l'ancien commit (0x40 zeros si nouvelle branche)
-    #[allow(dead_code)]
     old_sha: String,
     /// SHA-1 hex du nouveau commit
     new_sha: String,
@@ -583,6 +586,41 @@ async fn git_receive_pack(
         "Git HTTP: refs pushees extraites du pkt-line"
     );
 
+    // 4b. Phase D2 — Protection de branche : décision AVANT toute écriture.
+    let updates: Vec<RefUpdate> = pushed_refs
+        .iter()
+        .map(|r| RefUpdate::new(r.ref_name.clone(), r.old_sha.clone(), r.new_sha.clone()))
+        .collect();
+    if repository.branch_protection.is_active() {
+        // Fail-closed : protections actives mais refs illisibles (corps
+        // compressé — git ne gzippe pas receive-pack en pratique — ou flux
+        // tronqué) → on refuse plutôt que de laisser passer à l'aveugle.
+        let gzip = headers
+            .get(axum::http::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("gzip"));
+        if updates.is_empty() || gzip {
+            warn!(repo = %repo_name, gzip, "🛡️ Push refusé : refs illisibles alors que des branches sont protégées");
+            drain_push_body(remaining_stream).await;
+            return (
+                StatusCode::FORBIDDEN,
+                "🛡️ SHINOBI — push refusé : refs illisibles (corps compressé ou tronqué) alors que des branches sont protégées.\n",
+            )
+                .into_response();
+        }
+    }
+    let bypassed = match state
+        .authorize_branch_push
+        .decide(&actor, &repository, &updates)
+    {
+        PushDecision::Rejected { rejections } => {
+            drain_push_body(remaining_stream).await;
+            return reject_push_response(&updates, &rejections, parse_capabilities(&prefix));
+        }
+        PushDecision::AllowedWithBypass { bypassed } => bypassed,
+        PushDecision::Allowed => Vec::new(),
+    };
+
     // 5. Executer le CGI receive-pack en streaming (zero copie RAM pour le PACK)
     let cgi_response = match state
         .git_cgi
@@ -605,8 +643,36 @@ async fn git_receive_pack(
 
     // 6. Sync Hook — combler le vide PostgreSQL si le CGI a reussi
     if cgi_response.status == 200 || cgi_response.status == 0 {
+        // Session 8 Ch1 (Garde-fou #2) : invalider SYNCHRONEMENT le cooldown
+        // `fetch_fork_refs` dès le succès du push Git, avant même le `reload_repo`
+        // en tâche de fond, afin qu'une MR cross-repo voie immédiatement le push.
+        state.vcs_engine.invalidate_fork_fetches_for_source(&repository.id);
+
         // Le status 0 signifie que le CGI n'a pas emis de header Status
         // (comportement normal pour receive-pack reussi)
+
+        // 6a. Phase D2 — trace des contournements owner APRÈS succès du CGI
+        //     (jamais avant : pas de trace fantôme si Git refuse lui-même).
+        //     Le use case vérifie en plus que chaque ref a réellement bougé.
+        if !bypassed.is_empty() {
+            let state_audit = state.clone();
+            let (actor_id, repo_id) = (actor.id, repository.id);
+            tokio::spawn(async move {
+                if let Err(e) = state_audit.vcs_engine.reload_repo(&repo_id).await {
+                    warn!(error = %e, "🛡️ reload avant trace du contournement impossible");
+                }
+                state_audit
+                    .authorize_branch_push
+                    .record_bypasses(
+                        state_audit.vcs_engine.as_ref(),
+                        actor_id,
+                        repo_id,
+                        &bypassed,
+                    )
+                    .await;
+            });
+        }
+
         let state_clone = state.clone();
         let repo_clone = repository.clone();
 
@@ -693,15 +759,21 @@ async fn git_upload_pack(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/x-git-upload-pack-request");
 
+    // 4b. Phase 42-pre-Fix — Content-Encoding (git gzip les bodies > 1024 o)
+    let content_encoding = headers
+        .get(axum::http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok());
+
     // 5. Executer le CGI upload-pack
     match state
         .git_cgi
-        .execute_cgi(
+        .execute_cgi_with_encoding(
             &repo_git_path,
             "POST",
             "/git-upload-pack",
             "",
             content_type,
+            content_encoding,
             &body,
         )
         .await
@@ -800,6 +872,82 @@ async fn extract_pushed_refs_from_body(
     }));
 
     (refs, buf, remaining)
+}
+
+// ── Phase D2 — Refus d'une poussée (protection de branche) ────────────
+
+/// Plafond de lecture du corps restant avant de répondre un refus.
+const MAX_DRAIN_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// Délai maximal de drainage.
+const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Consomme (sans le stocker) le reste du corps de la requête avant de
+/// répondre : sans cela, le client Git peut échouer en « broken pipe /
+/// RPC failed » au lieu d'afficher le motif du refus. Borné en taille et en temps.
+async fn drain_push_body(
+    mut stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Vec<u8>, String>> + Send>>,
+) {
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, async move {
+        let mut total = 0usize;
+        while let Some(Ok(chunk)) = stream.next().await {
+            total += chunk.len();
+            if total > MAX_DRAIN_BYTES {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+/// Statuts `ng` (un **par ref du lot**, push atomique) et messages humains.
+fn rejection_statuses(
+    updates: &[RefUpdate],
+    rejections: &[RefRejection],
+) -> (Vec<RefStatus>, Vec<String>) {
+    let statuses = updates
+        .iter()
+        .map(|u| {
+            let refused = rejections.iter().any(|r| r.ref_name == u.ref_name);
+            let reason = match (refused, u.kind()) {
+                (true, RefUpdateKind::Delete) => "🛡️ suppression interdite (branche protégée)",
+                (true, _) => "🛡️ branche protégée",
+                (false, _) => "annulé : la poussée contient une branche protégée",
+            };
+            RefStatus {
+                ref_name: u.ref_name.clone(),
+                reason: reason.to_string(),
+            }
+        })
+        .collect();
+
+    let mut messages = vec!["🛡️ SHINOBI — push refusé (protection de branche)".to_string()];
+    messages.extend(rejections.iter().map(|r| format!("   • {}", r.reason)));
+    messages.push(
+        "   Poussez une autre branche puis ouvrez une Merge Request (Merge Guards + Swarm)."
+            .to_string(),
+    );
+    (statuses, messages)
+}
+
+/// Réponse de refus : `report-status` natif si négocié, sinon `403` texte.
+fn reject_push_response(
+    updates: &[RefUpdate],
+    rejections: &[RefRejection],
+    caps: ClientCapabilities,
+) -> Response {
+    let (statuses, messages) = rejection_statuses(updates, rejections);
+    match build_rejection_report(&statuses, &messages, caps) {
+        Some(body) => Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                "application/x-git-receive-pack-result",
+            )
+            .header(axum::http::header::CACHE_CONTROL, "no-cache")
+            .body(Body::from(body))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        None => (StatusCode::FORBIDDEN, format!("{}\n", messages.join("\n"))).into_response(),
+    }
 }
 
 /// Parse les lignes pkt-line d'un buffer brut et extrait les `PushedRef`.
@@ -918,6 +1066,40 @@ async fn sync_hook_post_push(
         .filter(|r| !r.is_delete() && r.ref_name.starts_with("refs/heads/"))
         .collect();
 
+    // 2b. Session 8 Ch3 (Garde-fou #3) — Branches supprimées (`new_oid` nul) :
+    //     auto-fermer en best-effort les MR Kage Bunshin ciblant ces branches.
+    let deleted_branches: Vec<&PushedRef> = pushed_refs
+        .iter()
+        .filter(|r| r.is_delete() && r.ref_name.starts_with("refs/heads/"))
+        .collect();
+    for deleted_ref in &deleted_branches {
+        let branch_name = domain::entities::pipeline::normalize_branch(&deleted_ref.ref_name);
+        if !branch_name.is_empty() && !domain::entities::pipeline::is_shadow_branch(branch_name) {
+            application::use_cases::shadow_branch_cleanup::close_obsolete_shadow_mrs(
+                state.mr_repo.as_ref(),
+                state.vcs_engine.as_ref(),
+                &repo_id,
+                branch_name,
+                None,
+                domain::entities::actor::SYSTEM_ACTOR_ID,
+                None,
+                "target_branch_deleted",
+            )
+            .await;
+        }
+    }
+
+    // Si le push ne contenait que des suppressions de branches (aucune création/MAJ),
+    // ne pas déclencher le fallback `resolve_git_head()` qui créerait une opération fantôme.
+    if refs_to_process.is_empty() && !deleted_branches.is_empty() {
+        info!(
+            repo_id = %repo_id,
+            deleted_count = deleted_branches.len(),
+            "Sync Hook: suppression de branche(s) traitée proprement"
+        );
+        return Ok(());
+    }
+
     // 3. Fallback : si aucune ref extractible, utiliser resolve_git_head()
     //    (ne devrait pas arriver, mais securite pour les cas limites)
     if refs_to_process.is_empty() {
@@ -938,9 +1120,7 @@ async fn sync_hook_post_push(
     //    (sequentiel pour maintenir la lignee parentale en PG)
     for pushed_ref in &refs_to_process {
         let branch_name = pushed_ref.branch_name().unwrap_or("unknown");
-        let content_id = domain::entities::content_id::ContentId::new(
-            pushed_ref.new_sha.clone(),
-        );
+        let content_id = domain::entities::content_id::ContentId::new(pushed_ref.new_sha.clone());
 
         info!(
             repo_id = %repo_id,
@@ -949,9 +1129,9 @@ async fn sync_hook_post_push(
             "Sync Hook: traitement ref pushee"
         );
 
-        if let Err(e) = sync_hook_process_single_ref(
-            state, repository, &content_id, branch_name,
-        ).await {
+        if let Err(e) =
+            sync_hook_process_single_ref(state, repository, &content_id, branch_name).await
+        {
             warn!(
                 error = %e,
                 repo_id = %repo_id,
@@ -1177,7 +1357,11 @@ async fn sync_hook_process_single_ref(
             &[commit_info],
         );
 
-        let scheme = if state.federation_domain.contains("localhost") { "http" } else { "https" };
+        let scheme = if state.federation_domain.contains("localhost") {
+            "http"
+        } else {
+            "https"
+        };
         let repo_uri = format!(
             "{}://{}/repos/{}/{}",
             scheme, state.federation_domain, owner_handle, repository.name
@@ -1237,6 +1421,24 @@ async fn sync_hook_process_single_ref(
         });
     }
 
+    // 8b. Session 8 Ch3 (Garde-fou #3) — Best-effort : auto-fermer les MR
+    //     Kage Bunshin ouvertes ciblant `branch_name` (désormais obsolètes)
+    //     et purger leurs branches shadow. Ne fait jamais échouer le Sync Hook.
+    let normalized_branch = domain::entities::pipeline::normalize_branch(branch_name);
+    if !normalized_branch.is_empty() && !domain::entities::pipeline::is_shadow_branch(normalized_branch) {
+        application::use_cases::shadow_branch_cleanup::close_obsolete_shadow_mrs(
+            state.mr_repo.as_ref(),
+            state.vcs_engine.as_ref(),
+            &repo_id,
+            normalized_branch,
+            None,
+            domain::entities::actor::SYSTEM_ACTOR_ID,
+            None,
+            "target_branch_updated",
+        )
+        .await;
+    }
+
     // 9. Phase 40 — Jutsu Runner : Trigger pipeline si jutsu.yml present 🥷⚡
     //
     // Detection de jutsu.yml via read_blob : si le fichier existe dans le commit,
@@ -1247,13 +1449,24 @@ async fn sync_hook_process_single_ref(
         let vcs_jutsu = state.vcs_engine.clone();
         let repo_id_jutsu = repo_id;
         let commit_sha = content_id.as_str().to_string();
+        // Phase D1 — branche poussée, transmise pour la garde anti-boucle.
+        let ref_jutsu = branch_name.to_string();
 
         tokio::spawn(async move {
-            match vcs_jutsu.read_blob(&repo_id_jutsu, &commit_sha, "jutsu.yml").await {
+            match vcs_jutsu
+                .read_blob(&repo_id_jutsu, &commit_sha, "jutsu.yml")
+                .await
+            {
                 Ok(_) => {
                     // jutsu.yml detecte : declencher le pipeline CI/CD
                     if let Err(e) = publisher_jutsu
-                        .publish_pipeline_requested(repo_id_jutsu, &commit_sha, "push", None)
+                        .publish_pipeline_requested_with_ref(
+                            repo_id_jutsu,
+                            &commit_sha,
+                            "push",
+                            None,
+                            Some(&ref_jutsu),
+                        )
                         .await
                     {
                         warn!(
@@ -1276,11 +1489,28 @@ async fn sync_hook_process_single_ref(
         });
     }
 
+    // 10. Phase 43 — Swarm : un push sur la branche source d'une MR ouverte
+    // convoque le Tribunal. Le consumer résout les MR et lit jutsu.yml sur
+    // leur branche CIBLE (Q2) — rien n'est jugé si le Swarm n'y est pas activé.
+    if branch_name != "unknown" {
+        application::use_cases::swarm_review::request_swarm_fire_and_forget(
+            &state.event_publisher,
+            domain::entities::swarm::SwarmRequest {
+                repository_id: repo_id,
+                mr_id: None,
+                commit_sha: Some(content_id.as_str().to_string()),
+                source_branch: Some(branch_name.to_string()),
+                trigger: domain::entities::swarm::SwarmTrigger::Push,
+                force: false,
+            },
+        );
+    }
+
     info!(
         repo_id = %repo_id,
         branch = %branch_name,
         operation_id = %operation.id,
-        "Sync Hook: ref complete (PG + IPFS + Kafka + Federation + Webhook + Jutsu)"
+        "Sync Hook: ref complete (PG + IPFS + Kafka + Federation + Webhook + Jutsu + Swarm)"
     );
 
     Ok(())
@@ -1337,9 +1567,7 @@ mod tests_pktline {
         let old = "1111111111111111111111111111111111111111";
         let new = "2222222222222222222222222222222222222222";
         // Premiere ligne contient les capabilities apres \0
-        let content = format!(
-            "{old} {new} refs/heads/main\0 report-status side-band-64k\n"
-        );
+        let content = format!("{old} {new} refs/heads/main\0 report-status side-band-64k\n");
         let mut buf = make_pktline(&content);
         buf.extend_from_slice(b"0000");
 
@@ -1399,5 +1627,71 @@ mod tests_pktline {
             ref_name: "refs/tags/v1.0".to_string(),
         };
         assert_eq!(r.branch_name(), None); // tags ne sont pas des branches
+    }
+}
+
+// ── Phase D2 — Refus atomique au format Git natif ─────────────────────
+
+#[cfg(test)]
+mod tests_branch_protection {
+    use super::*;
+    use domain::entities::branch_protection::ZERO_SHA;
+
+    const A: &str = "1111111111111111111111111111111111111111";
+    const B: &str = "2222222222222222222222222222222222222222";
+
+    #[test]
+    fn atomic_batch_gets_one_ng_per_ref() {
+        // Push de `main` (protégée) et `feat/x` d'un coup : les deux en `ng`.
+        let updates = vec![
+            RefUpdate::new("refs/heads/main", A, B),
+            RefUpdate::new("refs/heads/feat/x", ZERO_SHA, B),
+        ];
+        let rejections = vec![RefRejection {
+            ref_name: "refs/heads/main".into(),
+            reason: "`main` est protégée".into(),
+        }];
+        let (statuses, messages) = rejection_statuses(&updates, &rejections);
+
+        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses[0].reason, "🛡️ branche protégée");
+        assert!(statuses[1].reason.starts_with("annulé"));
+        assert!(messages[0].contains("SHINOBI"));
+        assert!(messages.iter().any(|m| m.contains("`main` est protégée")));
+    }
+
+    #[test]
+    fn delete_rejection_has_specific_reason() {
+        let updates = vec![RefUpdate::new("refs/heads/main", A, ZERO_SHA)];
+        let rejections = vec![RefRejection {
+            ref_name: "refs/heads/main".into(),
+            reason: "suppression".into(),
+        }];
+        let (statuses, _) = rejection_statuses(&updates, &rejections);
+        assert!(statuses[0].reason.contains("suppression interdite"));
+    }
+
+    #[test]
+    fn response_is_native_report_when_negotiated_else_403() {
+        let updates = vec![RefUpdate::new("refs/heads/main", A, B)];
+        let rejections = vec![RefRejection {
+            ref_name: "refs/heads/main".into(),
+            reason: "x".into(),
+        }];
+
+        let caps = ClientCapabilities {
+            report_status: true,
+            side_band_64k: true,
+            side_band: false,
+        };
+        let ok = reject_push_response(&updates, &rejections, caps);
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(
+            ok.headers().get(axum::http::header::CONTENT_TYPE).unwrap(),
+            "application/x-git-receive-pack-result"
+        );
+
+        let legacy = reject_push_response(&updates, &rejections, ClientCapabilities::default());
+        assert_eq!(legacy.status(), StatusCode::FORBIDDEN);
     }
 }

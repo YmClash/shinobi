@@ -27,6 +27,12 @@ impl IntoResponse for AppError {
             DomainError::Forbidden(_) => (StatusCode::FORBIDDEN, self.0.to_string()),
             DomainError::Duplicate(_) => (StatusCode::CONFLICT, self.0.to_string()),
             DomainError::MergeConflict { .. } => (StatusCode::CONFLICT, self.0.to_string()),
+            // Phase 43-D — Merge Guards 🛡️ (motifs lisibles pour le toast Makimono)
+            DomainError::MergeBlocked { .. } => (StatusCode::CONFLICT, self.0.to_string()),
+            // Phase P5 — Plafond de lecture brute (route raw)
+            DomainError::PayloadTooLarge { .. } => {
+                (StatusCode::PAYLOAD_TOO_LARGE, self.0.to_string())
+            }
             DomainError::IsFile { .. } => {
                 // Ne devrait pas arriver : le handler gère IsFile avant d'appeler From<DomainError>
                 (StatusCode::UNPROCESSABLE_ENTITY, self.0.to_string())
@@ -37,10 +43,14 @@ impl IntoResponse for AppError {
             DomainError::Persistence(_)
             | DomainError::VcsError(_)
             | DomainError::StorageError(_)
-            | DomainError::Internal(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Erreur interne du serveur".to_string(),
-            ),
+            | DomainError::Internal(_) => {
+                // Phase D6-fix : ne jamais avaler une 500 silencieusement dans les logs serveur.
+                tracing::error!(error = %self.0, "❌ Erreur interne HTTP 500");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Erreur interne du serveur".to_string(),
+                )
+            }
         };
 
         let body = serde_json::json!({
@@ -76,11 +86,16 @@ pub fn domain_error_to_status(err: DomainError) -> tonic::Status {
         DomainError::Forbidden(_) => tonic::Status::permission_denied(err.to_string()),
         DomainError::Duplicate(_) => tonic::Status::already_exists(err.to_string()),
         DomainError::MergeConflict { .. } => tonic::Status::failed_precondition(err.to_string()),
+        DomainError::MergeBlocked { .. } => tonic::Status::failed_precondition(err.to_string()),
+        DomainError::PayloadTooLarge { .. } => tonic::Status::resource_exhausted(err.to_string()),
         DomainError::IsFile { .. } => tonic::Status::invalid_argument(err.to_string()),
         DomainError::External(_) => tonic::Status::unavailable(err.to_string()),
         DomainError::Persistence(_)
         | DomainError::VcsError(_)
         | DomainError::StorageError(_)
-        | DomainError::Internal(_) => tonic::Status::internal("Erreur interne du serveur"),
+        | DomainError::Internal(_) => {
+            tracing::error!(error = %err, "❌ Erreur interne gRPC");
+            tonic::Status::internal("Erreur interne du serveur")
+        }
     }
 }

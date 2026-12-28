@@ -111,6 +111,17 @@ pub trait ChunkRepository: Send + Sync {
         name: &str,
     ) -> Result<Vec<StoredChunk>, DomainError>;
 
+    /// Phase 42-pre V2 (3A) — Recherche par nom de symbole filtrée aux dépôts
+    /// accessibles par `actor_ids` (dépôts publics ou dépôts privés dont l'acteur
+    /// ou son parent humain est owner/collaborateur). Défaut **Fail-Closed**.
+    async fn find_by_name_visible(
+        &self,
+        _name: &str,
+        _actor_ids: &[Uuid],
+    ) -> Result<Vec<StoredChunk>, DomainError> {
+        Ok(Vec::new())
+    }
+
     /// Compte le nombre total de chunks pour une opération.
     async fn count_by_operation(
         &self,
@@ -132,6 +143,36 @@ pub trait ChunkRepository: Send + Sync {
         limit: usize,
         threshold: f32,
     ) -> Result<Vec<SimilarChunk>, DomainError>;
+
+    /// Phase 42-pre V2 (3A) — Recherche sémantique filtrée aux dépôts accessibles
+    /// par `actor_ids` (publics + privés dont l'acteur/parent est membre).
+    /// Défaut **Fail-Closed**.
+    async fn search_similar_visible(
+        &self,
+        _embedding: &[f32],
+        _limit: usize,
+        _threshold: f32,
+        _actor_ids: &[Uuid],
+    ) -> Result<Vec<SimilarChunk>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    /// Recherche par similarité **limitée à un dépôt** (Phase 42 — Privacy Shield).
+    ///
+    /// Utilisée par Sensei : seuls les fragments du dépôt courant peuvent
+    /// être injectés dans un prompt (aucune fuite inter-dépôts vers un LLM).
+    ///
+    /// Implémentation par défaut **Fail-Closed** : aucun fragment plutôt
+    /// qu'un repli silencieux sur la recherche globale.
+    async fn search_similar_in_repository(
+        &self,
+        _repository_id: &Uuid,
+        _embedding: &[f32],
+        _limit: usize,
+        _threshold: f32,
+    ) -> Result<Vec<SimilarChunk>, DomainError> {
+        Ok(Vec::new())
+    }
 
     /// Supprime tous les chunks d'une opération.
     ///

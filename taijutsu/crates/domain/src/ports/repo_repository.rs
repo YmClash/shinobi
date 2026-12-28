@@ -93,4 +93,58 @@ pub trait RepoRepository: Send + Sync {
         owner_id: &Uuid,
         source_repo_id: &Uuid,
     ) -> Result<Option<Repository>, DomainError>;
+
+    // ── Phase 42-pre-Fix — Confidentialité IA ───────────────────
+
+    /// Active/désactive l'envoi du code à un LLM externe pour ce dépôt.
+    /// Retourne `true` si le dépôt existe. Défaut : non supporté (mocks).
+    async fn update_llm_policy(&self, _repo_id: &Uuid, _allow: bool) -> Result<bool, DomainError> {
+        Err(DomainError::Internal("update_llm_policy non implémenté".into()))
+    }
+
+    /// Phase 42-pre V2 — Remplace les surcharges de routage LLM du dépôt (`llm_routes` JSONB).
+    /// Retourne `true` si le dépôt existe. Défaut : non supporté (mocks).
+    async fn update_llm_routes(
+        &self,
+        _repo_id: &Uuid,
+        _routes: &crate::entities::llm_routing::RepoLlmRoutes,
+    ) -> Result<bool, DomainError> {
+        Err(DomainError::Internal("update_llm_routes non implémenté".into()))
+    }
+
+    // ── Phase 43-D — Merge Guards 🛡️ ──
+
+    /// Met à jour les protections du merge du dépôt.
+    /// Retourne `true` si le dépôt existe. Défaut : non supporté (mocks).
+    async fn update_merge_guards(
+        &self,
+        _repo_id: &Uuid,
+        _rules: crate::entities::merge_guard::MergeGuardRules,
+    ) -> Result<bool, DomainError> {
+        Err(DomainError::Internal("update_merge_guards non implémenté".into()))
+    }
+
+    // ── Phase D2 — Protection de branche au push 🔒 ──
+
+    /// Met à jour les branches protégées du dépôt.
+    /// Retourne `true` si le dépôt existe. Défaut : non supporté (mocks).
+    async fn update_branch_protection(
+        &self,
+        _repo_id: &Uuid,
+        _rules: &crate::entities::branch_protection::BranchProtectionRules,
+    ) -> Result<bool, DomainError> {
+        Err(DomainError::Internal("update_branch_protection non implémenté".into()))
+    }
+
+    // ── Phase 42-pre V2 — Visibilité du dépôt (public ↔ private) 👁️ ──
+
+    /// Met à jour la visibilité d'un dépôt (`public` ↔ `private`).
+    /// Retourne `true` si le dépôt existe. Défaut : non supporté (mocks).
+    async fn update_visibility(
+        &self,
+        _repo_id: &Uuid,
+        _visibility: crate::entities::repository::Visibility,
+    ) -> Result<bool, DomainError> {
+        Err(DomainError::Internal("update_visibility non implémenté".into()))
+    }
 }

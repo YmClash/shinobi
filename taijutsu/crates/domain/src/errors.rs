@@ -71,4 +71,13 @@ pub enum DomainError {
     /// Phase 26A — Le Katana Croisé.
     #[error("Merge conflict: {source_branch} cannot be fast-forwarded into {target_branch}")]
     MergeConflict { source_branch: String, target_branch: String },
+
+    /// Merge refusé par les protections du dépôt (CI rouge, veto du Swarm…).
+    /// Phase 43-D — Merge Guards 🛡️
+    #[error("🛡️ Merge bloqué : {reasons}")]
+    MergeBlocked { reasons: String },
+
+    /// Contenu dépassant le plafond de taille autorisé (ex. route `raw` 10 Mio — Phase P5).
+    #[error("Fichier trop volumineux (limite : {max_bytes} octets)")]
+    PayloadTooLarge { max_bytes: u64 },
 }

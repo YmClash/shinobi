@@ -1,6 +1,9 @@
 pub mod analyze_operation;
 pub mod bulk_import_github;
 pub mod close_mr;
+pub mod shadow_branch_cleanup;
+pub mod merged_operations;
+pub mod update_repo_settings;
 pub mod close_issue;
 pub mod comment_issue;
 pub mod create_checkpoint;
@@ -36,6 +39,7 @@ pub mod manage_labels;
 pub mod manage_webhooks;
 pub mod mention_service;
 pub mod merge_mr;
+pub mod merge_guard; // Phase 43-D — Merge Guards 🛡️
 pub mod mr_diff;
 pub mod oauth_github;
 pub mod purge_trash;
@@ -52,6 +56,14 @@ pub mod manage_commit_statuses;
 pub mod parse_jutsu_config;
 pub mod run_pipeline;
 pub mod kage_bunshin;
+pub mod finalize_pipeline; // Phase 42-pre-Fix — Kage Bunshin V2
+pub mod llm_privacy; // Phase 42 — Privacy Shield Global
+pub mod llm_json; // Phase 43 — Parseur JSON LLM (Swarm + Kage Bunshin)
+pub mod text_budget; // Phase 42 — troncature UTF-8 sûre + budget par provider
+pub mod swarm_prompts; // Phase 43 — Prompts, contexte et Markdown du Tribunal
+pub mod related_context; // Phase D5 — Fichiers liés partagés (Swarm + Oracle)
+pub mod authorize_branch_push; // Phase D2 — Protection de branche au push
+pub mod swarm_review; // Phase 43 — Swarm : Tribunal de Revue Multi-Agents
 
 
 #[cfg(test)]
@@ -60,4 +72,6 @@ mod analyze_operation_test;
 mod create_operation_test;
 #[cfg(test)]
 mod get_score_history_test;
+#[cfg(test)]
+pub(crate) mod pipeline_test_support;
 

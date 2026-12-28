@@ -24,11 +24,18 @@
 //! - 1 worker par défaut (inférence LLM séquentielle)
 //! - Workspace éphémère via `tempfile::TempDir`
 //! - Graceful shutdown via `CancellationToken`
+//!
+//! ## Kage Bunshin V2 — Fiabilisation (Phase 42-pre-Fix)
+//! - `auto.offset.reset = earliest` : le topic est auto-créé au 1er publish,
+//!   `latest` faisait sauter les premières demandes (pipeline bloqué à vie).
+//! - **Claim atomique** (`Healing → Healing`) avant tout travail : ignore les
+//!   replays / heals déjà traités ou expirés, et sert de heartbeat watchdog.
+//! - Toute issue (succès, échec, abandon) passe par
+//!   `FinalizePipelineUseCase::resolve_heal` → commit status + webhook.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chrono::Utc;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
 use rdkafka::message::Message;
@@ -36,16 +43,26 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+use application::use_cases::finalize_pipeline::{FinalizePipelineUseCase, FinalizedBy};
 use application::use_cases::kage_bunshin::KageBunshinUseCase;
 use domain::entities::actor::{Actor, SENSEI_ACTOR_HANDLE, SYSTEM_ACTOR_ID};
 use domain::entities::kage_bunshin::HealResult;
 use domain::entities::merge_request::{MergeRequest, MrEvent, MrEventType};
 use domain::ports::actor_repository::ActorRepository;
 use domain::ports::mr_repository::MrRepository;
+use domain::ports::notification_repository::NotificationRepository;
+use domain::entities::notification::{Notification, NotificationType, TargetType};
 use domain::ports::pipeline_repository::PipelineRepository;
 use domain::ports::vcs_engine::VcsEngine;
 use domain::ports::repo_repository::RepoRepository;
-use domain::entities::pipeline::{PipelineStageStatus, PipelineStatus};
+use domain::ports::event_publisher::EventPublisher;
+use domain::entities::pipeline::PipelineStageStatus;
+// Phase D1 — CI du commit shadow + anti-boucle.
+use domain::entities::pipeline::{Pipeline, PipelineStatus, TriggerEvent};
+use domain::entities::poll_interval::{
+    channel_buffer_size, clamp_poll_interval_ms, effective_worker_count,
+    DEFAULT_SESSION_TIMEOUT_MS,
+};
 
 /// Message reçu depuis Kafka pour déclencher un Kage Bunshin.
 #[derive(Debug, Clone)]
@@ -66,6 +83,11 @@ struct KageBunshinRequest {
 pub struct KageBunshinConsumer {
     consumer: StreamConsumer,
     cancel_token: CancellationToken,
+    /// Phase 43 — publication de la demande de jugement Swarm (MR auto-fix).
+    swarm_publisher: Option<Arc<dyn EventPublisher>>,
+    /// Phase D1 — publication de la demande de pipeline sur le commit shadow
+    /// (CI de la MR auto-fix, indépendante de l'activation du Swarm).
+    pipeline_publisher: Option<Arc<dyn EventPublisher>>,
 }
 
 impl KageBunshinConsumer {
@@ -74,13 +96,22 @@ impl KageBunshinConsumer {
         brokers: &str,
         topic: &str,
         group: &str,
+        max_poll_interval_ms: u64,
         cancel_token: CancellationToken,
     ) -> Result<Self, domain::errors::DomainError> {
+        let max_poll_interval_ms = clamp_poll_interval_ms(max_poll_interval_ms);
         let consumer: StreamConsumer = ClientConfig::new()
             .set("bootstrap.servers", brokers)
             .set("group.id", group)
-            .set("auto.offset.reset", "latest")
+            // Phase 42-pre-Fix : `earliest` (ne s'applique que sans offset commité).
+            // Le topic étant auto-créé au 1er publish, `latest` sautait les
+            // premières demandes de heal. Les replays sont neutralisés par le
+            // claim atomique dans `process_request`.
+            .set("auto.offset.reset", "earliest")
             .set("enable.auto.commit", "false")
+            // Phase D7 — éviter PollExceeded (300 s par défaut) sur les heals longs.
+            .set("session.timeout.ms", DEFAULT_SESSION_TIMEOUT_MS.to_string())
+            .set("max.poll.interval.ms", max_poll_interval_ms.to_string())
             .create()
             .map_err(|e| {
                 domain::errors::DomainError::Internal(format!(
@@ -100,40 +131,67 @@ impl KageBunshinConsumer {
             brokers = %brokers,
             topic = %topic,
             group = %group,
+            max_poll_interval_ms,
             "🥷 KageBunshinConsumer initialisé (file dédiée)"
         );
 
         Ok(Self {
             consumer,
             cancel_token,
+            swarm_publisher: None,
+            pipeline_publisher: None,
         })
     }
 
+    /// Phase D1 — Publisher utilisé pour lancer la CI sur le commit de tête
+    /// de la branche shadow (statut `jutsu/<pipeline>` sur la tête de la MR).
+    pub fn with_pipeline_publisher(mut self, publisher: Option<Arc<dyn EventPublisher>>) -> Self {
+        self.pipeline_publisher = publisher;
+        self
+    }
+
+    /// Phase 43 (Q4) — « Les clones passent devant le Tribunal » : chaque MR
+    /// auto-fix convoque le Swarm. Sens unique : le Swarm ne déclenche jamais
+    /// le Kage Bunshin (Tweak 2).
+    pub fn with_swarm_publisher(mut self, publisher: Option<Arc<dyn EventPublisher>>) -> Self {
+        self.swarm_publisher = publisher;
+        self
+    }
+
     /// Lance la boucle de consommation avec un pool de workers.
+    #[allow(clippy::too_many_arguments)]
     pub async fn run(
         self,
         kage_bunshin_uc: Arc<KageBunshinUseCase>,
+        finalizer: Arc<FinalizePipelineUseCase>,
         pipeline_repo: Arc<dyn PipelineRepository>,
         vcs_engine: Arc<dyn VcsEngine>,
         repo_repo: Arc<dyn RepoRepository>,
         mr_repo: Arc<dyn MrRepository>,
         actor_repo: Arc<dyn ActorRepository>,
+        notification_repo: Arc<dyn NotificationRepository>,
         workspace_root: PathBuf,
         worker_count: usize,
     ) {
-        let (tx, rx) = tokio::sync::mpsc::channel::<KageBunshinRequest>(8);
+        let workers = effective_worker_count(worker_count);
+        let buffer_size = channel_buffer_size(8, workers);
+        let (tx, rx) = tokio::sync::mpsc::channel::<KageBunshinRequest>(buffer_size);
         let rx = Arc::new(tokio::sync::Mutex::new(rx));
 
         // Spawner les workers
-        for worker_id in 0..worker_count {
+        for worker_id in 0..workers {
             let rx = rx.clone();
             let kage_bunshin_uc = kage_bunshin_uc.clone();
+            let finalizer = finalizer.clone();
             let pipeline_repo = pipeline_repo.clone();
             let vcs_engine = vcs_engine.clone();
             let repo_repo = repo_repo.clone();
             let mr_repo = mr_repo.clone();
             let actor_repo = actor_repo.clone();
+            let notification_repo = notification_repo.clone();
             let workspace_root = workspace_root.clone();
+            let swarm_publisher = self.swarm_publisher.clone();
+            let pipeline_publisher = self.pipeline_publisher.clone();
 
             tokio::spawn(async move {
                 loop {
@@ -154,19 +212,23 @@ impl KageBunshinConsumer {
                         worker_id,
                         &request,
                         &kage_bunshin_uc,
+                        &finalizer,
                         &*pipeline_repo,
                         &*vcs_engine,
                         &*repo_repo,
                         &*mr_repo,
                         &*actor_repo,
+                        &*notification_repo,
                         &workspace_root,
+                        &swarm_publisher,
+                        &pipeline_publisher,
                     )
                     .await;
                 }
             });
         }
 
-        info!(workers = worker_count, "🥷 KageBunshin Worker Pool démarré");
+        info!(workers, buffer_size, "🥷 KageBunshin Worker Pool démarré");
 
         // Boucle de consommation Kafka
         use futures::StreamExt;
@@ -253,20 +315,27 @@ impl KageBunshinConsumer {
     /// Traite une demande Kage Bunshin individuelle.
     ///
     /// Flow :
+    /// 0. **Claim atomique** du stage (`Healing → Healing`) — sinon ignorer
     /// 1. Résoudre le repository depuis la BDD
     /// 2. Checkout le code dans un workspace éphémère
     /// 3. Appeler KageBunshinUseCase::attempt_heal()
-    /// 4. Nettoyer le workspace (Tweak #9)
+    /// 4. Résoudre le heal via `FinalizePipelineUseCase` (CAS + annonce)
+    /// 5. Nettoyer le workspace (Tweak #9)
+    #[allow(clippy::too_many_arguments)]
     async fn process_request(
         worker_id: usize,
         request: &KageBunshinRequest,
         kage_bunshin_uc: &KageBunshinUseCase,
+        finalizer: &FinalizePipelineUseCase,
         pipeline_repo: &dyn PipelineRepository,
         vcs_engine: &dyn VcsEngine,
         repo_repo: &dyn RepoRepository,
         mr_repo: &dyn MrRepository,
         actor_repo: &dyn ActorRepository,
+        notification_repo: &dyn NotificationRepository,
         workspace_root: &PathBuf,
+        swarm_publisher: &Option<Arc<dyn EventPublisher>>,
+        pipeline_publisher: &Option<Arc<dyn EventPublisher>>,
     ) {
         info!(
             worker_id,
@@ -274,6 +343,46 @@ impl KageBunshinConsumer {
             stage = %request.stage_name,
             "🥷 KageBunshin Worker — traitement heal"
         );
+
+        // ── Phase D1 — Anti-boucle, garde de défense en profondeur ──
+        // Le runner refuse déjà l'auto-heal (garde 1 + 2) ; on revérifie ici
+        // au cas où une demande arriverait par un autre chemin (replay, outil).
+        // Session 8 Ch3 : conserver `parent.ref_name` pour cibler la branche réelle
+        // qui a échoué (au lieu d'une cible figée sur `default_branch`).
+        let mut parent_ref_name: Option<String> = None;
+        if let Ok(Some(parent)) = pipeline_repo.find_by_id(&request.pipeline_id).await {
+            if !parent.auto_heal_allowed() {
+                warn!(
+                    pipeline_id = %request.pipeline_id,
+                    trigger = %parent.trigger_event,
+                    ref_name = ?parent.ref_name,
+                    "🛑 Auto-heal refusé (anti-boucle Kage Bunshin)"
+                );
+                if matches!(finalizer.claim_heal(&request.stage_id).await, Ok(true)) {
+                    Self::abandon_heal(finalizer, request, "auto-heal refusé (anti-boucle Kage Bunshin)").await;
+                }
+                return;
+            }
+            parent_ref_name = parent.ref_name;
+        }
+
+        // ── Phase 42-pre-Fix — Garde d'idempotence (claim atomique) ──
+        match finalizer.claim_heal(&request.stage_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                info!(
+                    worker_id,
+                    pipeline_id = %request.pipeline_id,
+                    stage = %request.stage_name,
+                    "🥷⏭️ Demande ignorée — stage plus en guérison (replay, déjà traité ou expiré)"
+                );
+                return;
+            }
+            Err(e) => {
+                warn!(error = %e, "⚠️ Claim du heal impossible — le watchdog prendra le relais");
+                return;
+            }
+        }
 
         // 0. Résoudre le repository
         let repository = match repo_repo.find_by_id(&request.repository_id).await {
@@ -283,7 +392,7 @@ impl KageBunshinConsumer {
                     repo_id = %request.repository_id,
                     "⚠️ Repository introuvable — heal abandonné"
                 );
-                Self::mark_stage_failed(pipeline_repo, &request.stage_id, "Repository not found").await;
+                Self::abandon_heal(finalizer, request, "Repository not found").await;
                 return;
             }
             Err(e) => {
@@ -292,7 +401,7 @@ impl KageBunshinConsumer {
                     error = %e,
                     "⚠️ Erreur BDD — heal abandonné"
                 );
-                Self::mark_stage_failed(pipeline_repo, &request.stage_id, &format!("DB error: {e}")).await;
+                Self::abandon_heal(finalizer, request, &format!("DB error: {e}")).await;
                 return;
             }
         };
@@ -303,7 +412,7 @@ impl KageBunshinConsumer {
                 error = %e,
                 "⚠️ Impossible d'initialiser le workspace VCS — heal abandonné"
             );
-            Self::mark_stage_failed(pipeline_repo, &request.stage_id, &format!("VCS init failed: {e}")).await;
+            Self::abandon_heal(finalizer, request, &format!("VCS init failed: {e}")).await;
             return;
         }
 
@@ -312,7 +421,7 @@ impl KageBunshinConsumer {
             Ok(d) => d,
             Err(e) => {
                 error!(error = %e, "❌ Impossible de créer le répertoire temporaire shadow");
-                Self::mark_stage_failed(pipeline_repo, &request.stage_id, &format!("TempDir failed: {e}")).await;
+                Self::abandon_heal(finalizer, request, &format!("TempDir failed: {e}")).await;
                 return;
             }
         };
@@ -326,13 +435,13 @@ impl KageBunshinConsumer {
                 error = %e,
                 "❌ Impossible de matérialiser le code dans le shadow workspace"
             );
-            Self::mark_stage_failed(pipeline_repo, &request.stage_id, &format!("Checkout failed: {e}")).await;
+            Self::abandon_heal(finalizer, request, &format!("Checkout failed: {e}")).await;
             return;
         }
 
         // 4. Exécuter le heal
         match kage_bunshin_uc
-            .attempt_heal(
+            .attempt_heal_with_route(
                 request.pipeline_id,
                 request.stage_id,
                 &request.stage_name,
@@ -342,6 +451,10 @@ impl KageBunshinConsumer {
                 request.repository_id,
                 &request.commit_id,
                 &temp_path,
+                repository.allow_external_llm, // Phase 42-pre-Fix : opt-in confidentialité
+                repository
+                    .llm_routes
+                    .for_task(domain::entities::llm_routing::LlmTask::KageBunshin), // Phase 42-pre V2
             )
             .await
         {
@@ -355,50 +468,156 @@ impl KageBunshinConsumer {
                     "🥷✅ Kage Bunshin SUCCESS — heal réussi"
                 );
 
-                // Mettre à jour le stage → Healed
-                if let Err(e) = pipeline_repo
-                    .update_stage_status(
-                        &request.stage_id,
-                        domain::entities::pipeline::PipelineStageStatus::Healed,
-                        None,
-                        Some(chrono::Utc::now()),
-                        None,
+                // Phase 42-pre-Fix : re-claim (heartbeat) juste avant la MR —
+                // si le watchdog a expiré le heal entre-temps, on n'ouvre pas
+                // de MR pour un pipeline déjà finalisé.
+                if !matches!(finalizer.claim_heal(&request.stage_id).await, Ok(true)) {
+                    warn!(
+                        pipeline_id = %request.pipeline_id,
+                        stage = %request.stage_name,
+                        "⏰ Heal terminé après expiration (watchdog) — MR non créée"
+                    );
+                } else {
+                    // Phase 42-pre-Fix : publier RÉELLEMENT la branche shadow
+                    // (commit du patch + push dans le store Git + import jj).
+                    // Avant ce fix, seul le NOM de branche existait → MR
+                    // fantôme (merge 500, « Files Changed » vide).
+                    let published = Self::publish_shadow_branch(
+                        request,
+                        &shadow_branch,
+                        &diagnosis,
+                        &temp_path,
+                        vcs_engine,
+                        pipeline_repo,
                     )
-                    .await
-                {
-                    warn!(error = %e, "⚠️ Impossible de mettre à jour le stage status → Healed");
-                }
+                    .await;
 
-                // Phase 41-A4 : Créer la MR auto (Vegapunk Tweak #11)
-                match Self::create_heal_mr(
-                    request,
-                    &shadow_branch,
-                    &diagnosis,
-                    mr_repo,
-                    actor_repo,
-                    pipeline_repo,
-                ).await {
-                    Ok(mr) => {
-                        info!(
-                            mr_id = %mr.id,
-                            mr_number = mr.number,
-                            source = %mr.source_branch,
-                            target = %mr.target_branch,
-                            author = %SENSEI_ACTOR_HANDLE,
-                            "🥷✨ MR auto-heal #{} créée par Sensei (Phase 41-A4)",
-                            mr.number
-                        );
-                    }
-                    Err(e) => {
-                        warn!(
-                            error = %e,
-                            "⚠️ MR auto-heal non créée (le heal a quand même réussi)"
-                        );
-                    }
-                }
+                    let note = match published {
+                        Err(e) => {
+                            warn!(
+                                error = %e,
+                                branch = %shadow_branch,
+                                "⚠️ Branche shadow non publiée — MR non créée"
+                            );
+                            format!(
+                                "[kage-bunshin] ✅ Heal réussi — branche {shadow_branch} non publiée, MR non créée : {e}"
+                            )
+                        }
+                        Ok(sha) => {
+                            info!(
+                                branch = %shadow_branch,
+                                sha = %sha,
+                                "🌿 Branche shadow publiée dans le dépôt"
+                            );
+                            // Phase D1 — CI du commit shadow AVANT la MR : le
+                            // statut `pending` existe dès l'ouverture de la MR
+                            // (pas de fenêtre « mergeable » en green_if_present).
+                            Self::trigger_shadow_pipeline(
+                                request,
+                                &shadow_branch,
+                                &sha,
+                                pipeline_repo,
+                                finalizer,
+                                pipeline_publisher,
+                            )
+                            .await;
+                            // Phase 41-A4 + Session 8 Ch3 (Garde-fou #2) :
+                            // Cible = `parent.ref_name` vérifiée dans `list_refs`,
+                            // avec repli sur `repository.default_branch` (jamais tag/SHA/shadow).
+                            let target_branch = application::use_cases::shadow_branch_cleanup::resolve_existing_heal_target_branch(
+                                vcs_engine,
+                                &request.repository_id,
+                                parent_ref_name.as_deref(),
+                                &repository.default_branch,
+                            )
+                            .await;
+                            match Self::create_heal_mr(
+                                request,
+                                &shadow_branch,
+                                &target_branch,
+                                &diagnosis,
+                                mr_repo,
+                                actor_repo,
+                                pipeline_repo,
+                            ).await {
+                                Ok(mr) => {
+                                    info!(
+                                        mr_id = %mr.id,
+                                        mr_number = mr.number,
+                                        source = %mr.source_branch,
+                                        target = %mr.target_branch,
+                                        author = %SENSEI_ACTOR_HANDLE,
+                                        "🥷✨ MR auto-heal #{} créée par Sensei (Phase 41-A4)",
+                                        mr.number
+                                    );
+                                    // Session 8 Ch3 — Auto-fermer les anciennes MR Kage Bunshin
+                                    // ouvertes sur la même branche cible et purger leurs branches shadow.
+                                    application::use_cases::shadow_branch_cleanup::close_obsolete_shadow_mrs(
+                                        mr_repo,
+                                        vcs_engine,
+                                        &request.repository_id,
+                                        &mr.target_branch,
+                                        Some(mr.id),
+                                        mr.author_id,
+                                        Some(i64::from(mr.number)),
+                                        "superseded_by_new_heal",
+                                    )
+                                    .await;
+                                    // Phase 42-pre-Fix : notifier les humains concernés (cloche Makimono)
+                                    Self::notify_heal_mr(
+                                        request,
+                                        &mr,
+                                        repository.owner_id,
+                                        &repository.name,
+                                        actor_repo,
+                                        pipeline_repo,
+                                        notification_repo,
+                                    )
+                                    .await;
+                                    // Phase 43 (Q4) — la MR auto-fix passe devant le Tribunal.
+                                    application::use_cases::swarm_review::request_swarm_fire_and_forget(
+                                        swarm_publisher,
+                                        domain::entities::swarm::SwarmRequest::for_mr(
+                                            mr.repository_id,
+                                            mr.id,
+                                            domain::entities::swarm::SwarmTrigger::MrOpened,
+                                        ),
+                                    );
+                                    format!(
+                                        "[kage-bunshin] ✅ Correctif proposé par Sensei : MR #{} (branche {})",
+                                        mr.number, shadow_branch
+                                    )
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        error = %e,
+                                        branch = %shadow_branch,
+                                        "⚠️ MR auto-heal non créée — purge de la branche shadow orpheline"
+                                    );
+                                    // Session 8 Ch3 : ne jamais laisser une branche shadow orpheline sans MR.
+                                    application::use_cases::shadow_branch_cleanup::cleanup_orphan_shadow_branch(
+                                        vcs_engine,
+                                        &request.repository_id,
+                                        &shadow_branch,
+                                    )
+                                    .await;
+                                    format!(
+                                        "[kage-bunshin] ✅ Heal réussi (branche {shadow_branch}) — MR non créée : {e}"
+                                    )
+                                }
+                            }
+                        }
+                    };
 
-                // VP-13: Finaliser le statut du pipeline après le heal
-                Self::finalize_pipeline_after_heal(pipeline_repo, &request.pipeline_id).await;
+                    // Stage → Healed + finalisation (commit status + webhook)
+                    Self::resolve(
+                        finalizer,
+                        request,
+                        PipelineStageStatus::Healed,
+                        &note,
+                    )
+                    .await;
+                }
             }
             Ok(HealResult::Failed { diagnosis, reason }) => {
                 warn!(
@@ -411,10 +630,7 @@ impl KageBunshinConsumer {
                 );
 
                 // Remettre le stage → Failure (le heal n'a pas marché)
-                Self::mark_stage_failed(pipeline_repo, &request.stage_id, &reason).await;
-
-                // VP-13: Finaliser le statut du pipeline après le heal
-                Self::finalize_pipeline_after_heal(pipeline_repo, &request.pipeline_id).await;
+                Self::abandon_heal(finalizer, request, &format!("heal échoué — {reason}")).await;
             }
             Err(e) => {
                 error!(
@@ -423,10 +639,7 @@ impl KageBunshinConsumer {
                     error = %e,
                     "❌ KageBunshin — erreur inattendue"
                 );
-                Self::mark_stage_failed(pipeline_repo, &request.stage_id, &format!("Internal error: {e}")).await;
-
-                // VP-13: Finaliser le statut du pipeline apr\u{00e8}s le heal
-                Self::finalize_pipeline_after_heal(pipeline_repo, &request.pipeline_id).await;
+                Self::abandon_heal(finalizer, request, &format!("Internal error: {e}")).await;
             }
             Ok(HealResult::Skipped) => {
                 info!(
@@ -435,10 +648,7 @@ impl KageBunshinConsumer {
                     stage = %request.stage_name,
                     "🥷⏭️ Kage Bunshin SKIPPED — kage_bunshin non actif pour ce stage"
                 );
-                Self::mark_stage_failed(pipeline_repo, &request.stage_id, "Kage Bunshin skipped").await;
-
-                // VP-13: Finaliser le statut du pipeline apr\u{00e8}s le heal
-                Self::finalize_pipeline_after_heal(pipeline_repo, &request.pipeline_id).await;
+                Self::abandon_heal(finalizer, request, "Kage Bunshin skipped").await;
             }
         }
 
@@ -465,100 +675,303 @@ impl KageBunshinConsumer {
         );
     }
 
-    /// Marque un stage comme Failure après l'échec du heal.
-    async fn mark_stage_failed(
-        pipeline_repo: &dyn PipelineRepository,
-        stage_id: &Uuid,
-        _reason: &str,
-    ) {
-        if let Err(e) = pipeline_repo
-            .update_stage_status(
-                stage_id,
-                PipelineStageStatus::Failure,
-                None,
-                Some(Utc::now()),
-                None,
-            )
-            .await
-        {
-            warn!(error = %e, "⚠️ Impossible de mettre à jour le stage → Failure après heal échoué");
-        }
-    }
+    // ── Phase 42-pre-Fix : résolution unifiée du heal ────────────────────
 
-    // ── VP-13 : Finalisation du pipeline après heal ──────────────────────
-
-    /// Recalcule le statut du pipeline après la fin d'un heal.
+    /// Phase D1 — Lance la CI sur le commit de tête de la branche shadow.
     ///
-    /// Le pipeline avait été maintenu en "running" par VP-13 tant que
-    /// des stages étaient en `Healing`. Cette méthode vérifie si
-    /// tous les stages ont atteint un état terminal et calcule le
-    /// statut final du pipeline.
-    ///
-    /// États terminaux : success, failure, error, skipped, healed
-    /// États non-terminaux : pending, running, healing
-    async fn finalize_pipeline_after_heal(
+    /// - Pipeline pré-créé `trigger = kage_bunshin`, `ref_name = kage-bunshin/…`
+    ///   → son échec ne relancera **jamais** d'auto-heal (anti-boucle).
+    /// - Nom = celui du pipeline parent : le contexte `jutsu/<nom>` du `pending`
+    ///   publié ici est exactement celui que le runner mettra à jour
+    ///   (`set_pipeline_name` ne remplace pas un nom existant).
+    /// - `pending` publié **avant** la création de la MR (pas de fenêtre où la
+    ///   MR paraîtrait mergeable en mode `green_if_present`).
+    /// - Retry du consumer : l'index unique `(repo, commit, trigger)` renvoie
+    ///   `Duplicate` → déjà déclenché, on n'insiste pas (partition saine).
+    /// - Non fatal : la MR est créée même si la CI n'a pas pu être lancée
+    ///   (en `green_required`, l'absence de statut bloquera alors le merge).
+    async fn trigger_shadow_pipeline(
+        request: &KageBunshinRequest,
+        shadow_branch: &str,
+        sha: &str,
         pipeline_repo: &dyn PipelineRepository,
-        pipeline_id: &Uuid,
+        finalizer: &FinalizePipelineUseCase,
+        publisher: &Option<Arc<dyn EventPublisher>>,
     ) {
-        // Récupérer tous les stages du pipeline
-        let stages = match pipeline_repo.list_stages(pipeline_id).await {
-            Ok(s) => s,
+        let Some(publisher) = publisher else {
+            warn!(branch = %shadow_branch, "⚠️ Pas de publisher Kafka — CI du commit shadow non déclenchée");
+            return;
+        };
+
+        let parent_name = match pipeline_repo.find_by_id(&request.pipeline_id).await {
+            Ok(Some(p)) => p.pipeline_name,
+            _ => None,
+        };
+
+        let pipeline = Pipeline::new(
+            request.repository_id,
+            sha.to_string(),
+            TriggerEvent::KageBunshin,
+            parent_name,
+            None,
+        )
+        .with_ref_name(Some(shadow_branch));
+
+        let pipeline = match pipeline_repo.create(&pipeline).await {
+            Ok(p) => p,
+            Err(domain::errors::DomainError::Duplicate(msg)) => {
+                info!(sha = %sha, reason = %msg, "⏭️ CI du commit shadow déjà déclenchée (retry) — ignoré");
+                return;
+            }
             Err(e) => {
-                warn!(error = %e, "VP-13: Impossible de lister les stages pour finaliser le pipeline");
+                warn!(sha = %sha, error = %e, "⚠️ Pipeline du commit shadow non créé (non fatal)");
                 return;
             }
         };
 
-        // Vérifier s'il reste des stages non-terminaux
-        let has_healing = stages.iter().any(|s| s.status == PipelineStageStatus::Healing);
-        let has_running = stages.iter().any(|s| {
-            s.status == PipelineStageStatus::Running || s.status == PipelineStageStatus::Pending
-        });
-
-        if has_healing || has_running {
-            // Il reste des stages en cours — ne pas finaliser encore
-            info!(
-                pipeline_id = %pipeline_id,
-                healing = has_healing,
-                running = has_running,
-                "🥷 Pipeline pas encore finalisé — stages en cours"
-            );
-            return;
+        // `pending` immédiat, seulement si le contexte est déjà définitif.
+        if pipeline.pipeline_name.is_some() {
+            finalizer
+                .report_commit_status(
+                    &pipeline,
+                    "pending",
+                    "🥷 CI du correctif Kage Bunshin en file d'attente".to_string(),
+                )
+                .await;
         }
 
-        // Tous les stages sont terminés — calculer le statut final
-        let has_failure = stages.iter().any(|s| {
-            s.status == PipelineStageStatus::Failure || s.status == PipelineStageStatus::Error
-        });
-        let has_error = stages.iter().any(|s| s.status == PipelineStageStatus::Error);
-
-        let final_status = if has_error {
-            PipelineStatus::Error
-        } else if has_failure {
-            PipelineStatus::Failure
-        } else {
-            // Tous les stages sont success/healed/skipped
-            PipelineStatus::Success
-        };
-
-        info!(
-            pipeline_id = %pipeline_id,
-            final_status = ?final_status,
-            "🥷 VP-13: Pipeline finalisé après heal → {:?}",
-            final_status
-        );
-
-        if let Err(e) = pipeline_repo
-            .update_status(
-                pipeline_id,
-                final_status,
-                None,
-                Some(Utc::now()),
-                None,
+        match publisher
+            .publish_pipeline_requested_with_ref(
+                request.repository_id,
+                sha,
+                TriggerEvent::KageBunshin.as_sql_str(),
+                Some(pipeline.id),
+                pipeline.ref_name.as_deref(),
             )
             .await
         {
-            warn!(error = %e, "VP-13: Impossible de finaliser le statut du pipeline");
+            Ok(()) => info!(
+                pipeline_id = %pipeline.id,
+                sha = %sha,
+                branch = %shadow_branch,
+                "🥷🧪 CI du commit shadow déclenchée (trigger kage_bunshin)"
+            ),
+            Err(e) => {
+                // Ne jamais laisser un `pending` orphelin bloquer la MR.
+                warn!(pipeline_id = %pipeline.id, error = %e, "⚠️ Publication Kafka échouée — pipeline shadow → error");
+                if let Err(e) = finalizer
+                    .complete(&pipeline.id, PipelineStatus::Error, FinalizedBy::KageBunshin)
+                    .await
+                {
+                    warn!(pipeline_id = %pipeline.id, error = %e, "⚠️ Finalisation du pipeline shadow impossible");
+                }
+            }
+        }
+    }
+
+    /// Heal abandonné/échoué → stage `failure` + finalisation du pipeline.
+    ///
+    /// Remplace l'ancien `mark_stage_failed` qui ne finalisait pas le
+    /// pipeline sur les chemins d'abandon (pipeline bloqué « running »).
+    async fn abandon_heal(
+        finalizer: &FinalizePipelineUseCase,
+        request: &KageBunshinRequest,
+        reason: &str,
+    ) {
+        let note = format!("[kage-bunshin] ❌ {reason}");
+        Self::resolve(finalizer, request, PipelineStageStatus::Failure, &note).await;
+    }
+
+    /// Résout le heal via le finaliseur (CAS `Healing → outcome` + annonce).
+    async fn resolve(
+        finalizer: &FinalizePipelineUseCase,
+        request: &KageBunshinRequest,
+        outcome: PipelineStageStatus,
+        note: &str,
+    ) {
+        match finalizer
+            .resolve_heal(
+                &request.pipeline_id,
+                &request.stage_id,
+                outcome,
+                Some(note),
+                FinalizedBy::KageBunshin,
+            )
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => info!(
+                pipeline_id = %request.pipeline_id,
+                stage = %request.stage_name,
+                "🥷 Heal déjà résolu (watchdog) — résultat ignoré"
+            ),
+            Err(e) => warn!(
+                pipeline_id = %request.pipeline_id,
+                error = %e,
+                "⚠️ Résolution du heal échouée — le watchdog prendra le relais"
+            ),
+        }
+    }
+
+    // ── Phase 42-pre-Fix : publication de la branche shadow ──────────────
+
+    /// Commit le patch du shadow workspace et le pousse dans le store Git
+    /// du dépôt sous `refs/heads/<shadow_branch>`, puis importe les refs
+    /// dans jj. Retourne le SHA du commit publié.
+    ///
+    /// Seuls les fichiers touchés par les hunks sont indexés : le shadow
+    /// re-run Docker peut avoir modifié d'autres fichiers suivis
+    /// (ex : `Cargo.lock`) qui ne font pas partie du correctif.
+    async fn publish_shadow_branch(
+        request: &KageBunshinRequest,
+        shadow_branch: &str,
+        diagnosis: &str,
+        workspace: &std::path::Path,
+        vcs_engine: &dyn VcsEngine,
+        pipeline_repo: &dyn PipelineRepository,
+    ) -> Result<String, String> {
+        // Chemins des hunks (tentative la plus récente pour ce stage — Tri Temporel)
+        let mut paths: Vec<String> = pipeline_repo
+            .list_heal_attempts(&request.pipeline_id)
+            .await
+            .ok()
+            .and_then(|attempts| {
+                attempts
+                    .into_iter()
+                    .find(|a| a.stage_name == request.stage_name)
+                    .map(|a| a.hunks.into_iter().map(|h| h.path).collect())
+            })
+            .unwrap_or_default();
+        paths.sort();
+        paths.dedup();
+
+        let first_line = diagnosis.lines().next().unwrap_or("").chars().take(120).collect::<String>();
+        let message = format!(
+            "fix({}): auto-heal Kage Bunshin\n\n{}\n\nPipeline: {}\nCo-authored-by: {} <{}@jjshinobi.dev>",
+            request.stage_name, first_line, request.pipeline_id, SENSEI_ACTOR_HANDLE, SENSEI_ACTOR_HANDLE
+        );
+        let refspec = format!("HEAD:refs/heads/{shadow_branch}");
+        let workspace = workspace.to_path_buf();
+
+        let sha = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let git = |args: &[&str]| -> Result<String, String> {
+                let out = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&workspace)
+                    .output()
+                    .map_err(|e| format!("git {}: {e}", args.first().unwrap_or(&"")))?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "git {} a échoué : {}",
+                        args.first().unwrap_or(&""),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            };
+
+            // 1. Indexer le correctif
+            if paths.is_empty() {
+                git(&["add", "-u"])?;
+            } else {
+                let mut args = vec!["add", "--"];
+                args.extend(paths.iter().map(String::as_str));
+                git(&args)?;
+            }
+
+            // 2. Commit (identité Sensei, sans hooks ni signature)
+            let author = format!("user.email={SENSEI_ACTOR_HANDLE}@jjshinobi.dev");
+            let name = format!("user.name={SENSEI_ACTOR_HANDLE}");
+            git(&[
+                "-c", &name,
+                "-c", &author,
+                "-c", "commit.gpgsign=false",
+                "commit", "--no-verify", "-m", &message,
+            ])?;
+
+            // 3. Push vers le store Git du dépôt (origin = clone --shared)
+            git(&["push", "--no-verify", "origin", &refspec])?;
+
+            git(&["rev-parse", "HEAD"])
+        })
+        .await
+        .map_err(|e| format!("spawn_blocking join error: {e}"))??;
+
+        // 4. Rendre la branche visible pour jj (MR diff / merge)
+        vcs_engine
+            .import_git_refs(&request.repository_id)
+            .await
+            .map_err(|e| format!("import des refs jj échoué : {e}"))?;
+
+        Ok(sha)
+    }
+
+    // ── Phase 42-pre-Fix : notification « MR auto-fix » ─────────────────────
+
+    /// Notifie (in-app, cloche Makimono) le propriétaire du dépôt et
+    /// l'auteur du push qui a déclenché le pipeline qu'une MR de
+    /// correctif Sensei est prête. Non bloquant : un échec est seulement logué.
+    async fn notify_heal_mr(
+        request: &KageBunshinRequest,
+        mr: &MergeRequest,
+        owner_id: Uuid,
+        repo_name: &str,
+        actor_repo: &dyn ActorRepository,
+        pipeline_repo: &dyn PipelineRepository,
+        notification_repo: &dyn NotificationRepository,
+    ) {
+        let owner_handle = match actor_repo.find_by_id(&owner_id).await {
+            Ok(Some(a)) => a.handle,
+            _ => {
+                warn!(owner_id = %owner_id, "⚠️ Notification auto-heal : owner introuvable (non bloquant)");
+                return;
+            }
+        };
+
+        // Destinataires : owner + auteur du pipeline (dédupliqués, jamais
+        // un compte système ni le bot lui-même).
+        let mut recipients = vec![owner_id];
+        if let Ok(Some(p)) = pipeline_repo.find_by_id(&request.pipeline_id).await {
+            if let Some(creator) = p.creator_id {
+                recipients.push(creator);
+            }
+        }
+        recipients.sort();
+        recipients.dedup();
+        recipients.retain(|id| *id != SYSTEM_ACTOR_ID && *id != mr.author_id);
+
+        let message = format!(
+            "⚔️ Sensei a ouvert la MR auto-fix #{} pour le stage {} (pipeline {})",
+            mr.number,
+            request.stage_name,
+            &request.pipeline_id.to_string()[..8]
+        );
+
+        for recipient in recipients {
+            let notif = Notification::new(
+                recipient,
+                mr.author_id,
+                NotificationType::AutoHealMr,
+                TargetType::MergeRequest,
+                mr.id,
+                Some(mr.number),
+                mr.repository_id,
+                owner_handle.clone(),
+                repo_name.to_string(),
+                message.clone(),
+            );
+            match notification_repo.save(&notif).await {
+                Ok(()) => info!(
+                    mr_number = mr.number,
+                    recipient = %recipient,
+                    "🔔 Notification MR auto-fix envoyée"
+                ),
+                Err(e) => warn!(
+                    recipient = %recipient,
+                    error = %e,
+                    "⚠️ Notification MR auto-fix échouée (non bloquant)"
+                ),
+            }
         }
     }
 
@@ -578,6 +991,7 @@ impl KageBunshinConsumer {
     async fn create_heal_mr(
         request: &KageBunshinRequest,
         shadow_branch: &str,
+        target_branch: &str,
         diagnosis: &str,
         mr_repo: &dyn MrRepository,
         actor_repo: &dyn ActorRepository,
@@ -594,9 +1008,9 @@ impl KageBunshinConsumer {
         );
         let description = Some(format!(
             "## 🥷 Kage Bunshin — Auto-Healing\n\n\
-            **Stage échoué** : `{}`\n\
-            **Pipeline** : `{}`\n\
-            **Image** : `{}`\n\n\
+            - **Stage échoué** : `{}`\n\
+            - **Pipeline** : `{}`\n\
+            - **Image** : `{}`\n\n\
             ### Diagnostic Sensei\n\
             {}\n\n\
             ---\n\
@@ -609,9 +1023,13 @@ impl KageBunshinConsumer {
         ));
 
         // Branche source = shadow_branch (créée par le heal)
-        // Branche cible = main (ou la branche par défaut)
+        // Branche cible = `parent.ref_name` vérifiée (Session 8 Ch3), repli "main" si vide.
         let source_branch = shadow_branch.to_string();
-        let target_branch = "main".to_string();
+        let target_branch = if target_branch.trim().is_empty() {
+            "main".to_string()
+        } else {
+            target_branch.to_string()
+        };
 
         // 3. Numéro atomique
         let number = mr_repo.next_number(&request.repository_id).await?;

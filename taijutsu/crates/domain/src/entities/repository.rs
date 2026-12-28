@@ -20,6 +20,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::entities::merge_guard::MergeGuardRules;
+
 // ── Visibilité ────────────────────────────────────────────────────────
 
 /// Visibilité d'un dépôt dans la Forge Sociale.
@@ -109,6 +111,32 @@ pub struct Repository {
     /// FK vers `repositories(id)` avec `ON DELETE SET NULL` — si le parent
     /// est supprimé, le fork survit en tant que repo autonome.
     pub forked_from_id: Option<Uuid>,
+
+    // ── Phase 42-pre-Fix — Confidentialité IA (Privacy by Design) ─
+
+    /// Autorise l'envoi du code/logs à un fournisseur LLM externe
+    /// (Gemini, OpenAI, DeepSeek, vLLM…). `false` = LLM local uniquement.
+    /// Phase 42 — appliqué à tous les agents : Kage Bunshin, Oracle, Sensei, Swarm.
+    #[serde(default)]
+    pub allow_external_llm: bool,
+
+    /// Phase 42-pre V2 — Surcharges de routage LLM par dépôt (défaut : `{}` = routes serveur).
+    /// Le Privacy Shield (`allow_external_llm`) prime toujours sur ce routage.
+    #[serde(default)]
+    pub llm_routes: crate::entities::llm_routing::RepoLlmRoutes,
+
+    // ── Phase 43-D — Merge Guards 🛡️ ────────────────────────────────────────
+
+    /// Protections du merge (CI verte requise, veto Swarm bloquant).
+    /// Désactivées par défaut, modifiables par l'owner uniquement.
+    #[serde(default)]
+    pub merge_guards: MergeGuardRules,
+
+    // ── Phase D2 — Protection de branche au push 🔒 ─────────────────────────
+
+    /// Branches protégées contre le push direct (owner-only, défaut : aucune).
+    #[serde(default)]
+    pub branch_protection: crate::entities::branch_protection::BranchProtectionRules,
 }
 
 impl Repository {
@@ -131,6 +159,10 @@ impl Repository {
             mirror_synced_at: None,
             deleted_at: None,
             forked_from_id: None,
+            allow_external_llm: false,
+            llm_routes: Default::default(),
+            merge_guards: MergeGuardRules::default(),
+            branch_protection: Default::default(),
         }
     }
 

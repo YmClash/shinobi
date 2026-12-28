@@ -65,9 +65,24 @@ export function GitHubReposList({ onImported }: GitHubReposListProps) {
     }
   }, []);
 
+  // Chargement initial — setState uniquement dans les callbacks asynchrones (Phase D3).
   useEffect(() => {
-    loadRepos();
-  }, [loadRepos]);
+    let cancelled = false;
+    fetchGitHubRepos()
+      .then((data) => {
+        if (cancelled) return;
+        setRepos(data.repos);
+        setPhase("list");
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : "Erreur inattendue");
+        setPhase("error");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // ── Toggle selection ───────────────────────────────────
   const toggleRepo = useCallback((cloneUrl: string) => {

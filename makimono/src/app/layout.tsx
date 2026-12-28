@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
+import Script from "next/script";
 import { Inter, JetBrains_Mono } from "next/font/google";
 import { AppShell } from "@/components/layout/app-shell";
+import { DEFAULT_THEME, THEME_INIT_SCRIPT } from "@/lib/theme";
 import "./globals.css";
 import "@/styles/issues.css";
 
@@ -31,11 +33,16 @@ export default function RootLayout({
   return (
     <html
       lang="fr"
-      data-theme="ninja"
+      data-theme={DEFAULT_THEME}
       className={`${inter.variable} ${jetbrainsMono.variable} h-full antialiased`}
+      // data-theme est réécrit avant hydratation par THEME_INIT_SCRIPT (Phase D3)
       suppressHydrationWarning
     >
       <body className="min-h-full flex">
+        {/* Script CONSTANT (aucun contenu utilisateur/LLM) — évite le flash de thème. */}
+        <Script id="shinobi-theme-init" strategy="beforeInteractive">
+          {THEME_INIT_SCRIPT}
+        </Script>
         <AppShell>{children}</AppShell>
       </body>
     </html>

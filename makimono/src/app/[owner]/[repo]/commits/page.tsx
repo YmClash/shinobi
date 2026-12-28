@@ -10,6 +10,7 @@ import {
   type OperationsResponse,
   type Checkpoint,
 } from "@/lib/api";
+import { CommitStatusBadge } from "@/components/infrastructure/commit-status-badge";
 
 // ── Page des Commits — Style GitHub ────────────────────────────────
 // Route: /[owner]/[repo]/commits
@@ -220,6 +221,12 @@ export default function CommitsPage() {
                       </div>
                     </div>
                     <div className="commit-row-right">
+                      {/* Phase 39 / D9 : badge CI/CD combiné (Jutsu + CI externes) */}
+                      <CommitStatusBadge
+                        owner={owner}
+                        repo={repo}
+                        commitId={op.content_id}
+                      />
                       <code className="commit-sha">{shortHash(op.content_id)}</code>
                       <button
                         className="commit-copy-btn"

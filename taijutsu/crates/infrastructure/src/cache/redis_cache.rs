@@ -60,6 +60,17 @@ impl RedisCache {
         Ok(result)
     }
 
+    /// Lit et supprime atomiquement une clé (`GETDEL` Redis 6.2+ — one-time use).
+    #[instrument(skip(self))]
+    pub async fn get_del(&self, key: &str) -> Result<Option<String>, redis::RedisError> {
+        let mut conn = self.connection.clone();
+        let result: Option<String> = redis::cmd("GETDEL")
+            .arg(key)
+            .query_async(&mut conn)
+            .await?;
+        Ok(result)
+    }
+
     /// Acquiert un verrou distribué (SET NX avec TTL).
     /// Retourne `true` si le verrou est acquis, `false` sinon.
     #[instrument(skip(self))]

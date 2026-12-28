@@ -39,13 +39,13 @@ impl PipelineRepository for PostgresPipelineRepo {
             INSERT INTO pipelines (
                 id, repository_id, commit_id, trigger_event, status,
                 pipeline_name, started_at, finished_at, duration_ms,
-                creator_id, created_at, updated_at
+                creator_id, ref_name, created_at, updated_at
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
             )
             RETURNING id, repository_id, commit_id, trigger_event, status,
                       pipeline_name, started_at, finished_at, duration_ms,
-                      creator_id, created_at, updated_at
+                      creator_id, ref_name, created_at, updated_at
             "#,
         )
         .bind(pipeline.id)
@@ -58,11 +58,24 @@ impl PipelineRepository for PostgresPipelineRepo {
         .bind(pipeline.finished_at)
         .bind(pipeline.duration_ms)
         .bind(pipeline.creator_id)
+        .bind(&pipeline.ref_name)
         .bind(pipeline.created_at)
         .bind(pipeline.updated_at)
         .fetch_one(&self.pool)
         .await
-        .map_err(|e| DomainError::Persistence(format!("pipeline create: {e}")))?;
+        .map_err(|e| {
+            // Phase 42-pre-Fix : l'index unique partiel (migration 032) rejette
+            // un 2e pipeline auto pour le même (repo, commit, trigger).
+            if let sqlx::Error::Database(db) = &e {
+                if db.is_unique_violation() {
+                    return DomainError::Duplicate(format!(
+                        "pipeline déjà existant pour commit {} (trigger {})",
+                        pipeline.commit_id, pipeline.trigger_event
+                    ));
+                }
+            }
+            DomainError::Persistence(format!("pipeline create: {e}"))
+        })?;
 
         Ok(row.into_domain())
     }
@@ -98,12 +111,29 @@ impl PipelineRepository for PostgresPipelineRepo {
         Ok(())
     }
 
+    async fn set_pipeline_name(&self, id: &Uuid, name: &str) -> Result<(), DomainError> {
+        sqlx::query(
+            r#"
+            UPDATE pipelines
+            SET pipeline_name = $2, updated_at = NOW()
+            WHERE id = $1 AND pipeline_name IS NULL
+            "#,
+        )
+        .bind(id)
+        .bind(name)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Persistence(format!("pipeline set_pipeline_name: {e}")))?;
+
+        Ok(())
+    }
+
     async fn find_by_id(&self, id: &Uuid) -> Result<Option<Pipeline>, DomainError> {
         let row = sqlx::query_as::<_, PipelineRow>(
             r#"
             SELECT id, repository_id, commit_id, trigger_event, status,
                    pipeline_name, started_at, finished_at, duration_ms,
-                   creator_id, created_at, updated_at
+                   creator_id, ref_name, created_at, updated_at
             FROM pipelines
             WHERE id = $1
             "#,
@@ -125,7 +155,7 @@ impl PipelineRepository for PostgresPipelineRepo {
             r#"
             SELECT id, repository_id, commit_id, trigger_event, status,
                    pipeline_name, started_at, finished_at, duration_ms,
-                   creator_id, created_at, updated_at
+                   creator_id, ref_name, created_at, updated_at
             FROM pipelines
             WHERE repository_id = $1
             ORDER BY created_at DESC
@@ -391,6 +421,135 @@ impl PipelineRepository for PostgresPipelineRepo {
 
         Ok(())
     }
+
+    // ── Phase 42-pre-Fix — Kage Bunshin V2 ──────────────────────────────
+
+    async fn exists_for_commit(
+        &self,
+        repository_id: &Uuid,
+        commit_id: &str,
+        trigger_event: &TriggerEvent,
+    ) -> Result<bool, DomainError> {
+        // Couvert par idx_pipelines_repo_commit (029) — pas de LIMIT ni de fenêtre.
+        let exists: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (
+                SELECT 1 FROM pipelines
+                WHERE repository_id = $1 AND commit_id = $2 AND trigger_event = $3
+            )
+            "#,
+        )
+        .bind(repository_id)
+        .bind(commit_id)
+        .bind(trigger_event.as_sql_str())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| DomainError::Persistence(format!("pipeline exists_for_commit: {e}")))?;
+
+        Ok(exists)
+    }
+
+    async fn transition_stage_status(
+        &self,
+        id: &Uuid,
+        from: PipelineStageStatus,
+        to: PipelineStageStatus,
+        finished_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, DomainError> {
+        let result = sqlx::query(
+            r#"
+            UPDATE pipeline_stages
+            SET status = $3,
+                finished_at = COALESCE($4, finished_at),
+                updated_at = NOW()
+            WHERE id = $1 AND status = $2
+            "#,
+        )
+        .bind(id)
+        .bind(from.as_sql_str())
+        .bind(to.as_sql_str())
+        .bind(finished_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Persistence(format!("pipeline_stage transition: {e}")))?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn list_stale_healing_stages(
+        &self,
+        cutoff: DateTime<Utc>,
+    ) -> Result<Vec<PipelineStage>, DomainError> {
+        let rows = sqlx::query_as::<_, PipelineStageRow>(
+            r#"
+            SELECT id, pipeline_id, name, image, status, sort_order,
+                   started_at, finished_at, duration_ms, logs, exit_code,
+                   created_at, updated_at
+            FROM pipeline_stages
+            WHERE status = 'healing' AND updated_at < $1
+            ORDER BY updated_at ASC
+            "#,
+        )
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::Persistence(format!("pipeline_stage list_stale_healing: {e}")))?;
+
+        Ok(rows.into_iter().map(|r| r.into_domain()).collect())
+    }
+
+    async fn complete_pipeline(
+        &self,
+        id: &Uuid,
+        status: PipelineStatus,
+        finished_at: DateTime<Utc>,
+        duration_ms: Option<i32>,
+    ) -> Result<bool, DomainError> {
+        let result = sqlx::query(
+            r#"
+            UPDATE pipelines
+            SET status = $2,
+                finished_at = $3,
+                duration_ms = COALESCE($4, duration_ms),
+                updated_at = NOW()
+            WHERE id = $1 AND status IN ('queued', 'running')
+            "#,
+        )
+        .bind(id)
+        .bind(status.as_sql_str())
+        .bind(finished_at)
+        .bind(duration_ms)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Persistence(format!("pipeline complete: {e}")))?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
+    // ── Phase D6 — Rattrapage Swarm `after_stages` ──────────────────────
+
+    async fn has_successful_pipeline(
+        &self,
+        repository_id: &Uuid,
+        commit_id: &str,
+    ) -> Result<bool, DomainError> {
+        // Couvert par idx_pipelines_repo_commit (029).
+        let exists: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (
+                SELECT 1 FROM pipelines
+                WHERE repository_id = $1 AND commit_id = $2 AND status = 'success'
+            )
+            "#,
+        )
+        .bind(repository_id)
+        .bind(commit_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| DomainError::Persistence(format!("pipeline has_successful_pipeline: {e}")))?;
+
+        Ok(exists)
+    }
 }
 
 // ── Row Mappers ───────────────────────────────────────────────────────
@@ -407,6 +566,8 @@ struct PipelineRow {
     finished_at: Option<DateTime<Utc>>,
     duration_ms: Option<i32>,
     creator_id: Option<Uuid>,
+    /// Phase D1 — branche déclenchante.
+    ref_name: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -426,6 +587,7 @@ impl PipelineRow {
             finished_at: self.finished_at,
             duration_ms: self.duration_ms,
             creator_id: self.creator_id,
+            ref_name: self.ref_name,
             created_at: self.created_at,
             updated_at: self.updated_at,
         }

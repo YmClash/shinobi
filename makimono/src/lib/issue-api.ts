@@ -4,7 +4,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { getBaseUrl, buildRepoPrefix } from "./api";
-import { authHeaders } from "./auth";
+import { apiRequestInit } from "./auth";
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -96,7 +96,7 @@ export async function listIssues(
   if (status) params.set("status", status);
   params.set("limit", String(limit));
   params.set("offset", String(offset));
-  const res = await fetch(`${issuePrefix(owner, repo)}?${params}`, { headers: authHeaders() });
+  const res = await fetch(`${issuePrefix(owner, repo)}?${params}`, apiRequestInit());
   return handleResponse(res);
 }
 
@@ -104,7 +104,7 @@ export async function listIssues(
 export async function getIssue(
   owner: string, repo: string, number: number
 ): Promise<IssueDetail> {
-  const res = await fetch(`${issuePrefix(owner, repo)}/${number}`, { headers: authHeaders() });
+  const res = await fetch(`${issuePrefix(owner, repo)}/${number}`, apiRequestInit());
   return handleResponse(res);
 }
 
@@ -113,9 +113,10 @@ export async function createIssue(
   owner: string, repo: string,
   data: { title: string; body?: string; label_ids?: string[] }
 ): Promise<Issue> {
-  const res = await fetch(issuePrefix(owner, repo), {
-    method: "POST", headers: authHeaders(), body: JSON.stringify(data),
-  });
+  const res = await fetch(
+    issuePrefix(owner, repo),
+    apiRequestInit({ method: "POST", body: JSON.stringify(data) }),
+  );
   return handleResponse(res);
 }
 
@@ -123,9 +124,10 @@ export async function createIssue(
 export async function closeIssue(
   owner: string, repo: string, number: number
 ): Promise<{ status: string }> {
-  const res = await fetch(`${issuePrefix(owner, repo)}/${number}/close`, {
-    method: "POST", headers: authHeaders(),
-  });
+  const res = await fetch(
+    `${issuePrefix(owner, repo)}/${number}/close`,
+    apiRequestInit({ method: "POST" }),
+  );
   return handleResponse(res);
 }
 
@@ -133,9 +135,10 @@ export async function closeIssue(
 export async function reopenIssue(
   owner: string, repo: string, number: number
 ): Promise<{ status: string }> {
-  const res = await fetch(`${issuePrefix(owner, repo)}/${number}/reopen`, {
-    method: "POST", headers: authHeaders(),
-  });
+  const res = await fetch(
+    `${issuePrefix(owner, repo)}/${number}/reopen`,
+    apiRequestInit({ method: "POST" }),
+  );
   return handleResponse(res);
 }
 
@@ -144,9 +147,10 @@ export async function commentIssue(
   owner: string, repo: string, number: number,
   data: { body: string }
 ): Promise<IssueComment> {
-  const res = await fetch(`${issuePrefix(owner, repo)}/${number}/comments`, {
-    method: "POST", headers: authHeaders(), body: JSON.stringify(data),
-  });
+  const res = await fetch(
+    `${issuePrefix(owner, repo)}/${number}/comments`,
+    apiRequestInit({ method: "POST", body: JSON.stringify(data) }),
+  );
   return handleResponse(res);
 }
 
@@ -155,9 +159,10 @@ export async function updateIssue(
   owner: string, repo: string, number: number,
   data: { title?: string; body?: string | null }
 ): Promise<{ status: string }> {
-  const res = await fetch(`${issuePrefix(owner, repo)}/${number}/update`, {
-    method: "POST", headers: authHeaders(), body: JSON.stringify(data),
-  });
+  const res = await fetch(
+    `${issuePrefix(owner, repo)}/${number}/update`,
+    apiRequestInit({ method: "POST", body: JSON.stringify(data) }),
+  );
   return handleResponse(res);
 }
 
@@ -167,7 +172,7 @@ export async function updateIssue(
 export async function listLabels(
   owner: string, repo: string
 ): Promise<{ labels: IssueLabel[] }> {
-  const res = await fetch(labelPrefix(owner, repo), { headers: authHeaders() });
+  const res = await fetch(labelPrefix(owner, repo), apiRequestInit());
   return handleResponse(res);
 }
 
@@ -176,9 +181,10 @@ export async function createLabel(
   owner: string, repo: string,
   data: { name: string; color: string; description?: string }
 ): Promise<IssueLabel> {
-  const res = await fetch(labelPrefix(owner, repo), {
-    method: "POST", headers: authHeaders(), body: JSON.stringify(data),
-  });
+  const res = await fetch(
+    labelPrefix(owner, repo),
+    apiRequestInit({ method: "POST", body: JSON.stringify(data) }),
+  );
   return handleResponse(res);
 }
 
@@ -186,9 +192,10 @@ export async function createLabel(
 export async function addLabelToIssue(
   owner: string, repo: string, number: number, labelId: string
 ): Promise<{ status: string }> {
-  const res = await fetch(`${issuePrefix(owner, repo)}/${number}/labels`, {
-    method: "POST", headers: authHeaders(), body: JSON.stringify({ label_id: labelId }),
-  });
+  const res = await fetch(
+    `${issuePrefix(owner, repo)}/${number}/labels`,
+    apiRequestInit({ method: "POST", body: JSON.stringify({ label_id: labelId }) }),
+  );
   return handleResponse(res);
 }
 
@@ -196,8 +203,9 @@ export async function addLabelToIssue(
 export async function removeLabelFromIssue(
   owner: string, repo: string, number: number, labelId: string
 ): Promise<{ status: string }> {
-  const res = await fetch(`${issuePrefix(owner, repo)}/${number}/labels/${labelId}`, {
-    method: "DELETE", headers: authHeaders(),
-  });
+  const res = await fetch(
+    `${issuePrefix(owner, repo)}/${number}/labels/${labelId}`,
+    apiRequestInit({ method: "DELETE" }),
+  );
   return handleResponse(res);
 }

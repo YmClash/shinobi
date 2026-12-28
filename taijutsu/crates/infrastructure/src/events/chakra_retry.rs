@@ -6,6 +6,8 @@
 //! ## Fonctionnement
 //! - Poll le ZSET toutes les 10 secondes
 //! - Prend les entrées dont le score (timestamp) est ≤ maintenant
+//! - Phase D4 : relit le webhook en base (`find_by_id`) — abandon si supprimé,
+//!   désactivé ou désabonné ; sinon URL et secret **actuels**
 //! - Re-dispatch via `ChakraDispatcher::dispatch_to_webhook()`
 //! - Si 5ème échec → DLQ (le dispatcher le gère)
 //!
@@ -21,7 +23,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-use domain::entities::webhook::{Webhook, WebhookRetryPayload};
+use domain::entities::webhook::{RetryDecision, WebhookRetryPayload};
 
 use super::chakra_dispatcher::{ChakraDispatcher, CHAKRA_RETRY_ZSET_KEY};
 use crate::cache::redis_cache::RedisCache;
@@ -139,19 +141,34 @@ impl ChakraRetryWorker {
                 .query_async(&mut conn)
                 .await;
 
-            // Reconstruire le webhook minimal pour le dispatch
-            let webhook = Webhook {
-                id: retry.webhook_id,
-                repository_id: retry.event.repository_id,
-                creator_id: uuid::Uuid::nil(), // Non utilisé pour le dispatch
-                url: retry.url,
-                secret: retry.secret,
-                events: vec![retry.event.event_type],
-                active: true,
-                last_delivery_at: None,
-                failure_count: 0,
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
+            // Phase D4 — Relire le webhook en base avant de relancer.
+            // L'instantané Redis peut être périmé (webhook supprimé, désactivé,
+            // désabonné, ou secret/URL modifiés depuis l'échec).
+            let webhook = match self.webhook_repo.find_by_id(&retry.webhook_id).await {
+                Ok(current) => match retry.decide(current) {
+                    RetryDecision::Dispatch(fresh) => fresh,
+                    RetryDecision::Skip(reason) => {
+                        info!(
+                            webhook_id = %retry.webhook_id,
+                            event_id = %retry.event.id,
+                            attempt = retry.next_attempt,
+                            reason = reason.as_str(),
+                            "🚫 Chakra Retry — Relance abandonnée ({})",
+                            reason.as_str()
+                        );
+                        continue;
+                    }
+                },
+                Err(e) => {
+                    // PostgreSQL indisponible : repli sur l'instantané Redis
+                    // (comportement historique) plutôt que de perdre le retry.
+                    error!(
+                        webhook_id = %retry.webhook_id,
+                        error = %e,
+                        "❌ Chakra Retry — Relecture du webhook impossible, repli sur l'instantané"
+                    );
+                    retry.snapshot_webhook()
+                }
             };
 
             info!(

@@ -35,6 +35,8 @@ const TRIGGER_LABELS: Record<TriggerEvent, string> = {
   manual: "👆 manual",
   mr_created: "⚔️ MR créé",
   mr_merged: "🔀 MR mergé",
+  tag: "🏷️ tag",
+  kage_bunshin: "🥷 auto-fix (Kage Bunshin)",
 };
 
 // ── Drawer state — Isolation Visuelle (mutuellement exclusif) ──
@@ -166,6 +168,14 @@ export function PipelineDetail({ owner, repo, id }: PipelineDetailProps) {
 
           <span className="pl-detail-label">Trigger</span>
           <span className="pl-detail-value">{triggerStr}</span>
+
+          {/* Phase D1 — branche déclenchante */}
+          {detail.ref_name && (
+            <>
+              <span className="pl-detail-label">Branche</span>
+              <span className="pl-detail-value">{detail.ref_name}</span>
+            </>
+          )}
 
           <span className="pl-detail-label">Durée</span>
           <span className="pl-detail-value">{formatDuration(detail.duration_ms)}</span>

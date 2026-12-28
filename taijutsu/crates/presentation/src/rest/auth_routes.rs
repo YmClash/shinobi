@@ -1,20 +1,46 @@
-//! Routes d'authentification — Register, Login, Me, Tokens (Phase 19A).
+//! Routes d'authentification — Register, Login, Logout, Me, Tokens (Phase 19A / P6).
 //!
-//! Routes publiques (register, login) et protégées (me, tokens).
+//! Routes publiques (register, login, logout idempotent) et protégées (me, tokens).
+//! Phase P6 : register, login et github/callback posent le cookie `HttpOnly`
+//! `shinobi_jwt` tout en conservant `token` dans le JSON (CLI/API).
 
 use axum::extract::State;
+use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
+use tracing::{info, warn};
 
 use application::use_cases::register_actor::RegisterCommand;
 use application::use_cases::login_actor::LoginCommand;
 use application::use_cases::create_pat::CreatePatCommand;
 
 use crate::errors::AppError;
-use crate::rest::auth_middleware::AuthUser;
+use crate::rest::auth_middleware::{
+    AuthUser, build_clear_cookie, build_session_cookie, csrf_forbidden_response,
+    should_set_secure_cookie, verify_csrf_origin,
+};
 use crate::state::SharedState;
+
+/// Construit les en-têtes `Set-Cookie` (`HttpOnly`) + `Cache-Control: no-store` (Phase P6).
+fn session_cookie_headers(
+    req_headers: &HeaderMap,
+    state: &SharedState,
+    token: &str,
+) -> Result<HeaderMap, AppError> {
+    let secure = should_set_secure_cookie(req_headers, state.cookie_secure);
+    let cookie = build_session_cookie(token, state.jwt_duration_secs, secure);
+    let cookie_val = HeaderValue::from_str(&cookie).map_err(|e| {
+        AppError::from(domain::errors::DomainError::Internal(format!(
+            "Invalid Set-Cookie header: {e}"
+        )))
+    })?;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::SET_COOKIE, cookie_val);
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(headers)
+}
 
 // ── DTOs ──────────────────────────────────────────────────────────────
 
@@ -42,6 +68,7 @@ pub struct CreatePatRequest {
 /// POST /api/v1/auth/register — Inscription ouverte.
 pub async fn register_handler(
     State(state): State<SharedState>,
+    req_headers: HeaderMap,
     Json(body): Json<RegisterRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     let result = state
@@ -54,8 +81,10 @@ pub async fn register_handler(
         })
         .await?;
 
+    let resp_headers = session_cookie_headers(&req_headers, &state, &result.token)?;
     Ok((
         StatusCode::CREATED,
+        resp_headers,
         Json(serde_json::json!({
             "token": result.token,
             "actor": {
@@ -74,6 +103,7 @@ pub async fn register_handler(
 /// POST /api/v1/auth/login — Connexion.
 pub async fn login_handler(
     State(state): State<SharedState>,
+    req_headers: HeaderMap,
     Json(body): Json<LoginRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     let result = state
@@ -84,18 +114,58 @@ pub async fn login_handler(
         })
         .await?;
 
-    Ok(Json(serde_json::json!({
-        "token": result.token,
-        "actor": {
-            "id": result.actor.id,
-            "handle": result.actor.handle,
-            "display_name": result.actor.display_name,
-            "actor_type": result.actor.actor_type.as_sql_str(),
-            "email": result.actor.email,
-            "avatar_url": result.actor.avatar_url,
-            "created_at": result.actor.created_at,
+    let resp_headers = session_cookie_headers(&req_headers, &state, &result.token)?;
+    Ok((
+        resp_headers,
+        Json(serde_json::json!({
+            "token": result.token,
+            "actor": {
+                "id": result.actor.id,
+                "handle": result.actor.handle,
+                "display_name": result.actor.display_name,
+                "actor_type": result.actor.actor_type.as_sql_str(),
+                "email": result.actor.email,
+                "avatar_url": result.actor.avatar_url,
+                "created_at": result.actor.created_at,
+            }
+        })),
+    ))
+}
+
+/// POST /api/v1/auth/logout — Déconnexion idempotente (Phase P6).
+///
+/// Efface le cookie `shinobi_jwt` (`Max-Age=0`, attributs strictement symétriques)
+/// même si la session est expirée ou absente. Protégé CSRF contre le logout forcé
+/// dès qu'aucun en-tête `Authorization` n'est présent.
+pub async fn logout_handler(
+    State(state): State<SharedState>,
+    req_headers: HeaderMap,
+) -> Result<Response, Response> {
+    if !req_headers.contains_key(header::AUTHORIZATION) {
+        if let Err(reason) = verify_csrf_origin(&req_headers, state.frontend_url.as_deref()) {
+            warn!(reason = %reason, "🛡️ Phase P6: POST /auth/logout bloqué (CSRF)");
+            return Err(csrf_forbidden_response(reason));
         }
-    })))
+    }
+
+    let secure = should_set_secure_cookie(&req_headers, state.cookie_secure);
+    let mut resp_headers = HeaderMap::new();
+    let clear_cookie = HeaderValue::from_str(&build_clear_cookie(secure)).map_err(|e| {
+        AppError::from(domain::errors::DomainError::Internal(format!(
+            "Invalid clear Set-Cookie header: {e}"
+        )))
+        .into_response()
+    })?;
+    resp_headers.insert(header::SET_COOKIE, clear_cookie);
+    resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
+    info!(secure = secure, "🚪 Phase P6: déconnexion — cookie shinobi_jwt effacé");
+    Ok((
+        StatusCode::OK,
+        resp_headers,
+        Json(serde_json::json!({ "logged_out": true })),
+    )
+        .into_response())
 }
 
 /// GET /api/v1/auth/me — Profil de l'acteur authentifié.
@@ -112,17 +182,30 @@ pub async fn me_handler(
             id: auth.0.actor_id(),
         })?;
 
-    Ok(Json(serde_json::json!({
-        "id": actor.id,
-        "handle": actor.handle,
-        "display_name": actor.display_name,
-        "actor_type": actor.actor_type.as_sql_str(),
-        "email": actor.email,
-        "avatar_url": actor.avatar_url,
-        "bio": actor.bio,
-        "github_id": actor.github_id,
-        "created_at": actor.created_at,
-    })))
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    resp_headers.insert(
+        header::VARY,
+        HeaderValue::from_static("Cookie, Authorization"),
+    );
+
+    Ok((
+        resp_headers,
+        Json(serde_json::json!({
+            "id": actor.id,
+            "handle": actor.handle,
+            "display_name": actor.display_name,
+            "actor_type": actor.actor_type.as_sql_str(),
+            "email": actor.email,
+            "avatar_url": actor.avatar_url,
+            "bio": actor.bio,
+            "github_id": actor.github_id,
+            "created_at": actor.created_at,
+        })),
+    ))
 }
 
 /// POST /api/v1/auth/tokens — Créer un Personal Access Token.
@@ -198,6 +281,7 @@ pub struct GitHubCallbackRequest {
 
 pub async fn github_callback_handler(
     State(state): State<SharedState>,
+    req_headers: HeaderMap,
     Json(body): Json<GitHubCallbackRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     let oauth = state.oauth_github.as_ref().ok_or_else(|| {
@@ -221,8 +305,10 @@ pub async fn github_callback_handler(
         StatusCode::OK
     };
 
+    let resp_headers = session_cookie_headers(&req_headers, &state, &result.token)?;
     Ok((
         status,
+        resp_headers,
         Json(serde_json::json!({
             "token": result.token,
             "actor": {

@@ -9,12 +9,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type Notification,
   type NotificationsResponse,
-  type UnreadCountResponse,
   fetchNotifications,
   fetchUnreadCount,
   markNotificationRead,
   markAllNotificationsRead,
 } from "@/lib/notification-api";
+import { CacheTTL } from "@/lib/cache";
+import { useCachedResource } from "@/hooks/use-cached-resource";
 
 // ── Unread Count Hook (polling 30s) ──────────────────────────
 
@@ -27,36 +28,16 @@ interface UseUnreadCount {
 /**
  * Polls the unread notification count every 30s.
  * Lightweight endpoint — no payload, just a counter.
+ * Phase D3 : délègue à useCachedResource (pas de cache, erreurs silencieuses
+ * — l'utilisateur peut ne pas être connecté).
  */
 export function useUnreadCount(): UseUnreadCount {
-  const [count, setCount] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const mountedRef = useRef(true);
-
-  const execute = useCallback(async () => {
-    try {
-      const result = await fetchUnreadCount();
-      if (mountedRef.current) {
-        setCount(result.unread_count);
-        setLoading(false);
-      }
-    } catch {
-      // Silently fail (user might not be logged in)
-      if (mountedRef.current) setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    execute();
-    const interval = setInterval(execute, 30_000); // Poll every 30s
-    return () => {
-      mountedRef.current = false;
-      clearInterval(interval);
-    };
-  }, [execute]);
-
-  return { count, loading, refetch: execute };
+  const { data, loading, refetch } = useCachedResource(
+    "notifications:unread-count",
+    () => fetchUnreadCount(),
+    { ttlMs: CacheTTL.NONE, autoRefreshMs: 30_000 }, // Poll every 30s
+  );
+  return { count: data?.unread_count ?? 0, loading, refetch };
 }
 
 // ── Notification List Hook ──────────────────────────────────
@@ -73,38 +54,12 @@ export function useNotifications(
   limit = 20,
   offset = 0
 ): UseNotifications {
-  const [data, setData] = useState<NotificationsResponse | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
-  const mountedRef = useRef(true);
-
-  const execute = useCallback(async () => {
-    setError(null);
-    try {
-      const result = await fetchNotifications(limit, offset);
-      if (mountedRef.current) {
-        setData(result);
-        setLoading(false);
-      }
-    } catch (err) {
-      if (mountedRef.current) {
-        setError(err instanceof Error ? err.message : "Unknown error");
-        setLoading(false);
-      }
-    }
-  }, [limit, offset]);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    execute();
-    return () => {
-      mountedRef.current = false;
-    };
-  }, [execute]);
-
-  return { data, error, loading, refetch: execute };
+  return useCachedResource(
+    `notifications:list:${limit}:${offset}`,
+    () => fetchNotifications(limit, offset),
+    { ttlMs: CacheTTL.NONE },
+  );
 }
-
 // ── Paginated Notifications Hook (Page /notifications) ──────
 
 type NotifFilter = "all" | "unread";
@@ -174,11 +129,35 @@ export function useNotificationsPage(): UseNotificationsPage {
 
   useEffect(() => {
     mountedRef.current = true;
-    fetchPage(0, false);
     return () => {
       mountedRef.current = false;
     };
-  }, [fetchPage]);
+  }, []);
+
+  // Première page (montage + refetch) — setState uniquement dans les callbacks
+  // asynchrones ; `cancelled` ignore une réponse arrivée après un refetch plus récent.
+  const [reloadTick, setReloadTick] = useState(0);
+  useEffect(() => {
+    let cancelled = false;
+    fetchNotifications(PAGE_SIZE, 0)
+      .then((result) => {
+        if (cancelled) return;
+        setAll(result.notifications);
+        setTotal(result.total);
+        setUnreadCount(result.unread_count);
+        setHasMore(PAGE_SIZE < result.total);
+        setError(null);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : "Unknown error");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [reloadTick]);
 
   const loadMore = useCallback(() => {
     const nextOffset = offset + PAGE_SIZE;
@@ -188,8 +167,9 @@ export function useNotificationsPage(): UseNotificationsPage {
 
   const refetch = useCallback(() => {
     setOffset(0);
-    fetchPage(0, false);
-  }, [fetchPage]);
+    setLoading(true);
+    setReloadTick((t) => t + 1);
+  }, []);
 
   // Client-side unread filter (applied on already-fetched data)
   const filtered =

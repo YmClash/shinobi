@@ -42,10 +42,12 @@ pub struct HealthResponse {
     pub version: String,
 }
 
-/// Corps de la requête POST /api/v1/operations.
+/// Corps de la requête POST /api/v1/repos/{owner}/{repo}/operations.
+///
+/// Phase S8-Ch1 : `author_id` est toujours dérivé de `AuthUser` côté serveur
+/// (tout champ `author_id` legacy envoyé par un ancien client est ignoré).
 #[derive(Debug, Deserialize)]
 pub struct CreateOperationBody {
-    pub author_id: Uuid,
     /// Identifiant du dépôt cible (Phase 10B — multi-tenant).
     /// Défaut: DEFAULT_REPO_ID pour la rétro-compatibilité MVP.
     #[serde(default)]
@@ -75,6 +77,8 @@ pub struct ListOperationsQuery {
     /// Identifiant du dépôt (Phase 10B — multi-tenant).
     /// Défaut: DEFAULT_REPO_ID pour la rétro-compatibilité MVP.
     pub repository_id: Option<Uuid>,
+    /// Phase D6-fix2 — Filtrer par SHA exact de commit (résolution tête de branche).
+    pub content_id: Option<String>,
 }
 
 /// Paramètres de query pour GET /api/v1/operations/:id/chunks.
@@ -261,9 +265,10 @@ pub fn create_router(state: SharedState) -> Router {
         // Health & status
         .route("/health", get(health_check))
         .route("/api/v1/status", get(status))
-        // Auth (pré-authentification)
+        // Auth (pré-authentification + déconnexion idempotente protégée CSRF)
         .route("/api/v1/auth/register", post(crate::rest::auth_routes::register_handler))
         .route("/api/v1/auth/login", post(crate::rest::auth_routes::login_handler))
+        .route("/api/v1/auth/logout", post(crate::rest::auth_routes::logout_handler))
         // GitHub OAuth (pré-authentification)
         .route("/api/v1/auth/github", get(crate::rest::auth_routes::github_auth_url_handler))
         .route("/api/v1/auth/github/callback", post(crate::rest::auth_routes::github_callback_handler))
@@ -344,10 +349,15 @@ pub fn create_router(state: SharedState) -> Router {
             "/api/v1/repos/{owner}/{repo}/operations/{id}/diff-content",
             get(federated_get_diff_content),
         )
-        // Explorateur de Code (lecture seule)
+        // Explorateur de Code (lecture seule — {*revision} accepte les branches avec `/`, ex. feat/d6-test)
         .route(
-            "/api/v1/repos/{owner}/{repo}/tree/{revision}",
+            "/api/v1/repos/{owner}/{repo}/tree/{*revision}",
             get(explorer_tree_handler),
+        )
+        // Phase P5 — Contenu brut sécurisé (images relatives README, anti-XSS SVG/HTML)
+        .route(
+            "/api/v1/repos/{owner}/{repo}/raw/{*revision}",
+            get(explorer_raw_handler),
         )
         .route(
             "/api/v1/repos/{owner}/{repo}/refs",
@@ -368,6 +378,21 @@ pub fn create_router(state: SharedState) -> Router {
             "/api/v1/repos/{owner}/{repo}/mrs/{number}/diff",
             get(mr_diff_handler),
         )
+        // ── Phase 43 — Swarm (GET=MaybeAuth, POST=AuthUser) 🐝⚖️ ──
+        .route(
+            "/api/v1/repos/{owner}/{repo}/mrs/{number}/swarm",
+            get(crate::rest::swarm_routes::get_swarm_handler)
+                .post(crate::rest::swarm_routes::invoke_swarm_handler.layer(auth_layer())),
+        )
+        .route(
+            "/api/v1/repos/{owner}/{repo}/mrs/{number}/swarm/runs",
+            get(crate::rest::swarm_routes::list_swarm_runs_handler),
+        )
+        // ── Phase 43-D — Merge Guards 🛡️ (MaybeAuth : can_bypass si owner) ──
+        .route(
+            "/api/v1/repos/{owner}/{repo}/mrs/{number}/merge-guard",
+            get(crate::rest::merge_guard_routes::get_merge_guard_handler),
+        )
         // Pré-diff entre branches (formulaire New MR)
         .route(
             "/api/v1/repos/{owner}/{repo}/diff-between",
@@ -377,7 +402,7 @@ pub fn create_router(state: SharedState) -> Router {
         .route(
             "/api/v1/repos/{owner}/{repo}/checkpoints",
             get(list_checkpoints_handler)
-                .post(create_checkpoint_handler)
+                .post(create_checkpoint_handler.layer(auth_layer()))
                 .layer(DefaultBodyLimit::max(250 * 1024 * 1024)), // 250 MB
         )
         .route(
@@ -543,6 +568,21 @@ pub fn create_router(state: SharedState) -> Router {
             "/api/v1/repos/{owner}/{repo}/pipelines/{pipeline_id}/stages",
             get(crate::rest::pipeline_routes::list_pipeline_stages_handler),
         )
+        // Phase 42-pre-Fix — Réglages du dépôt (confidentialité IA, owner only) 🔒
+        .route(
+            "/api/v1/repos/{owner}/{repo}/settings",
+            patch(crate::rest::repo_settings_routes::update_repo_settings_handler),
+        )
+        // Session 8 Ch3 — Journal d'audit du dépôt (owner humain uniquement) 📒
+        .route(
+            "/api/v1/repos/{owner}/{repo}/audit-events",
+            get(crate::rest::repo_settings_routes::list_repo_audit_events_handler),
+        )
+        // Phase 42-pre V2 — Catalogue des fournisseurs LLM actifs (identifiants logiques) 🧠
+        .route(
+            "/api/v1/llm/providers",
+            get(crate::rest::repo_settings_routes::list_llm_providers_handler),
+        )
         // Phase 41-B — Kage Bunshin (Auto-Healing) 🥷⚡
         .route(
             "/api/v1/repos/{owner}/{repo}/pipelines/{pipeline_id}/heals",
@@ -614,20 +654,25 @@ async fn status() -> Json<serde_json::Value> {
 // ─── Handlers Globaux (cross-repo) ────────────────
 
 /// Rechercher des symboles par nom — `GET /api/v1/chunks/search?name=User`
+///
+/// Phase 42-pre V2 (3A) : filtré par visibilité (dépôts publics ou dépôts
+/// privés accessibles à l'acteur connecté / son parent humain).
 async fn search_chunks_handler(
+    auth: AuthUser,
     State(state): State<SharedState>,
     Query(params): Query<SearchChunksQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     info!(
         name = %params.name,
+        actor_id = %auth.0.actor_id(),
         "REST: SearchChunks reçu (Tensai)"
     );
 
-    let filter = ChunkSearchFilter::ByName {
-        name: params.name.clone(),
-    };
-
-    let result = state.search_chunks.execute(filter).await?;
+    let actor_ids = effective_actor_ids(&state, auth.0.actor_id()).await;
+    let result = state
+        .search_chunks
+        .execute_by_name_visible(&params.name, &actor_ids)
+        .await?;
     let chunks_json: Vec<ChunkJson> = result.chunks.into_iter().map(ChunkJson::from).collect();
 
     Ok(Json(serde_json::json!({
@@ -641,7 +686,9 @@ async fn search_chunks_handler(
 ///
 /// Transforme la requête en langage naturel en embedding vectoriel,
 /// puis exécute une recherche par similarité cosinus via pgvector.
+/// Phase 42-pre V2 (3A) : filtrée par visibilité des dépôts.
 async fn semantic_search_handler(
+    auth: AuthUser,
     State(state): State<SharedState>,
     Json(body): Json<SemanticSearchBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
@@ -649,12 +696,14 @@ async fn semantic_search_handler(
         query = %body.query,
         limit = body.limit,
         threshold = body.threshold,
+        actor_id = %auth.0.actor_id(),
         "REST: SemanticSearch reçu (Tensai RAG)"
     );
 
+    let actor_ids = effective_actor_ids(&state, auth.0.actor_id()).await;
     let result = state
         .search_chunks
-        .execute_semantic(&body.query, body.limit, body.threshold)
+        .execute_semantic_visible(&body.query, body.limit, body.threshold, &actor_ids)
         .await?;
 
     let chunks_json: Vec<SemanticChunkJson> = result
@@ -685,16 +734,24 @@ fn default_score_limit() -> usize {
 }
 
 /// Récupérer l'historique des scores Oracle — `GET /api/v1/reviews/scores?limit=10`
+///
+/// Phase 42-pre V2 (3A) : limité aux dépôts visibles par l'utilisateur connecté.
 async fn get_score_history_handler(
+    auth: AuthUser,
     State(state): State<SharedState>,
     Query(params): Query<ScoreHistoryQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     info!(
         limit = params.limit,
+        actor_id = %auth.0.actor_id(),
         "REST: GetScoreHistory reçu (Sparkline)"
     );
 
-    let result = state.get_score_history.execute(params.limit).await?;
+    let actor_ids = effective_actor_ids(&state, auth.0.actor_id()).await;
+    let result = state
+        .get_score_history
+        .execute_visible(params.limit, &actor_ids)
+        .await?;
 
     Ok(Json(serde_json::json!({
         "scores": result.scores,
@@ -807,6 +864,21 @@ pub struct RepositoryJson {
     /// Nom (slug) du repo parent (Phase 37B). Peuplé on-the-fly.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub forked_from_name: Option<String>,
+    /// Opt-in confidentialité IA : envoi du code à un LLM externe autorisé ?
+    pub allow_external_llm: bool,
+    /// Phase 43-D — Merge Guards : protection CI active.
+    /// **Déprécié** (Phase D1) : `= ci_guard_mode != "off"`.
+    pub require_ci_green: bool,
+    /// Phase D1 — Mode de la protection CI (`off` | `green_if_present` | `green_required`).
+    pub ci_guard_mode: domain::entities::merge_guard::CiGuardMode,
+    /// Phase 43-D — Merge Guards : veto du Swarm bloquant.
+    pub swarm_veto_blocks: bool,
+    /// Phase D2 — Branches protégées contre le push direct.
+    pub protected_branches: Vec<String>,
+    /// Phase D2 — L'owner peut pousser directement (contournement tracé).
+    pub protected_owner_can_push: bool,
+    /// Phase 42-pre V2 — Surcharges de routage LLM par tâche (`{}` = routes serveur).
+    pub llm_routes: domain::entities::llm_routing::RepoLlmRoutes,
 }
 
 impl From<domain::entities::repository::Repository> for RepositoryJson {
@@ -826,6 +898,13 @@ impl From<domain::entities::repository::Repository> for RepositoryJson {
             fork_count: None,
             forked_from_owner: None,
             forked_from_name: None,
+            allow_external_llm: repo.allow_external_llm,
+            require_ci_green: repo.merge_guards.require_ci_green(),
+            ci_guard_mode: repo.merge_guards.ci_mode,
+            swarm_veto_blocks: repo.merge_guards.swarm_veto_blocks,
+            protected_branches: repo.branch_protection.patterns.clone(),
+            protected_owner_can_push: repo.branch_protection.owner_can_push,
+            llm_routes: repo.llm_routes,
         }
     }
 }
@@ -903,10 +982,13 @@ async fn list_repositories_handler(
                     repos.first().map_or(false, |r| r.owner_id == pid)
                 });
                 if is_parent_owner {
+                    let repos_json: Vec<RepositoryJson> =
+                        repos.into_iter().map(RepositoryJson::from).collect();
+                    let count = repos_json.len();
                     return Ok(Json(serde_json::json!({
                         "owner": handle,
-                        "repositories": repos.into_iter().map(RepositoryJson::from).collect::<Vec<_>>(),
-                        "count": 0, // will be overridden
+                        "repositories": repos_json,
+                        "count": count,
                     })));
                 }
 
@@ -1025,12 +1107,80 @@ struct RepoOperationPath {
 
 // ── Phase 23 : Garde de visibilité centralisé ─────────────────────────
 
+/// Retourne les UUID d'acteurs dont l'appelant hérite les droits de lecture
+/// (lui-même + `parent_id` humain si c'est un Service Account IA — Phase 25).
+async fn effective_actor_ids(state: &SharedState, actor_id: Uuid) -> Vec<Uuid> {
+    let mut ids = vec![actor_id];
+    if let Ok(Some(actor)) = state.actor_repo.find_by_id(&actor_id).await {
+        if actor.is_ai() {
+            if let Some(parent_id) = actor.parent_id {
+                ids.push(parent_id);
+            }
+        }
+    }
+    ids
+}
+
+/// Vérifie si l'appelant (`MaybeAuth`) a le droit de lecture sur un dépôt donné.
+///
+/// - Dépôt public → `true`
+/// - Dépôt privé → `owner`, collaborateur direct, ou agent IA héritant de son `parent_id` (Phase 25)
+pub(crate) async fn can_read_repository(
+    repo_repo: &dyn domain::ports::repo_repository::RepoRepository,
+    actor_repo: &dyn domain::ports::actor_repository::ActorRepository,
+    repository: &domain::entities::repository::Repository,
+    auth: &MaybeAuth,
+) -> bool {
+    // Repo public : accès libre
+    if repository.is_public() {
+        return true;
+    }
+
+    // Repo privé : vérifier l'identité
+    let Some(claims) = &auth.0 else {
+        return false;
+    };
+
+    let actor_id = claims.actor_id();
+    if actor_id == repository.owner_id {
+        return true; // Propriétaire
+    }
+    if repo_repo
+        .is_collaborator(&actor_id, &repository.id)
+        .await
+        .unwrap_or(false)
+    {
+        return true; // Collaborateur
+    }
+
+    // Phase 25 : Héritage RBAC — si l'acteur est un AI agent,
+    // vérifier les droits de son parent humain.
+    if let Ok(Some(actor)) = actor_repo.find_by_id(&actor_id).await {
+        if actor.is_ai() {
+            if let Some(parent_id) = actor.parent_id {
+                if parent_id == repository.owner_id {
+                    return true; // Parent est owner
+                }
+                if repo_repo
+                    .is_collaborator(&parent_id, &repository.id)
+                    .await
+                    .unwrap_or(false)
+                {
+                    return true; // Parent est collaborateur
+                }
+            }
+        }
+    }
+
+    false
+}
+
 /// Résout un repo et vérifie l'accès en lecture.
 ///
 /// - Repo public → OK pour tous (même anonyme)
 /// - Repo privé → nécessite JWT valide + owner/collaborateur
 /// - Non autorisé → 404 (pas 403, pour ne pas révéler l'existence)
-async fn resolve_repo_with_access_check(
+pub(crate) async fn resolve_repo_with_access_check(
     state: &SharedState,
     owner: &str,
     repo: &str,
@@ -1038,50 +1188,60 @@ async fn resolve_repo_with_access_check(
 ) -> Result<domain::entities::repository::Repository, AppError> {
     let repository = state.resolve_repo.execute(owner, repo).await?;
 
-    // Repo public : accès libre
-    if repository.is_public() {
-        return Ok(repository);
+    if can_read_repository(
+        state.repo_repo.as_ref(),
+        state.actor_repo.as_ref(),
+        &repository,
+        auth,
+    )
+    .await
+    {
+        Ok(repository)
+    } else {
+        // Non autorisé ou anonyme sur repo privé → 404 (ne pas révéler l'existence)
+        Err(AppError::from(DomainError::NotFound {
+            entity_type: "Repository",
+            id: uuid::Uuid::nil(),
+        }))
     }
+}
 
-    // Repo privé : vérifier l'identité
-    match &auth.0 {
-        Some(claims) => {
-            let actor_id = claims.actor_id();
-            if actor_id == repository.owner_id {
-                return Ok(repository); // Propriétaire
-            }
-            if state.repo_repo.is_collaborator(&actor_id, &repository.id).await.unwrap_or(false) {
-                return Ok(repository); // Collaborateur
-            }
+/// Phase S8-Ch1 — Vérifie que l'acteur authentifié détient un rôle écriture
+/// effectif sur le dépôt (`owner | maintainer | contributor`, y compris
+/// Service Account IA hérité plafonné ; bloque `viewer` et non-collaborateurs).
+pub(crate) async fn require_repo_write_access(
+    state: &SharedState,
+    auth: &AuthUser,
+    repository: &domain::entities::repository::Repository,
+    action: &str,
+) -> Result<(), AppError> {
+    let role = application::use_cases::manage_commit_statuses::resolve_effective_repo_role(
+        state.actor_repo.as_ref(),
+        state.repo_repo.as_ref(),
+        &auth.0.actor_id(),
+        repository,
+    )
+    .await?;
+    application::use_cases::manage_commit_statuses::check_repo_write_role(
+        role.as_deref(),
+        action,
+    )?;
+    Ok(())
+}
 
-            // Phase 25 : Héritage RBAC — si l'acteur est un AI agent,
-            // vérifier les droits de son parent humain.
-            if let Ok(Some(actor)) = state.actor_repo.find_by_id(&actor_id).await {
-                if actor.is_ai() {
-                    if let Some(parent_id) = actor.parent_id {
-                        if parent_id == repository.owner_id {
-                            return Ok(repository); // Parent est owner
-                        }
-                        if state.repo_repo.is_collaborator(&parent_id, &repository.id).await.unwrap_or(false) {
-                            return Ok(repository); // Parent est collaborateur
-                        }
-                    }
-                }
-            }
-
-            // Auth OK mais pas autorisé → 404 (ne pas révéler l'existence)
-            Err(AppError::from(DomainError::NotFound {
-                entity_type: "Repository",
-                id: uuid::Uuid::nil(),
-            }))
-        }
-        None => {
-            // Anonyme sur repo privé → 404
-            Err(AppError::from(DomainError::NotFound {
-                entity_type: "Repository",
-                id: uuid::Uuid::nil(),
-            }))
-        }
+/// Phase S8-Ch1 — Garde anti-IDOR cross-repo sur un checkpoint ANBU :
+/// retourne `NotFound` si le checkpoint est absent ou appartient à un autre dépôt.
+pub(crate) fn filter_checkpoint_for_repo(
+    checkpoint: Option<domain::entities::anbu_checkpoint::AnbuCheckpoint>,
+    repo_id: &Uuid,
+    checkpoint_id: &Uuid,
+) -> Result<domain::entities::anbu_checkpoint::AnbuCheckpoint, DomainError> {
+    match checkpoint {
+        Some(cp) if cp.repository_id == *repo_id => Ok(cp),
+        _ => Err(DomainError::NotFound {
+            entity_type: "Checkpoint",
+            id: *checkpoint_id,
+        }),
     }
 }
 
@@ -1089,17 +1249,20 @@ async fn resolve_repo_with_access_check(
 async fn federated_create_operation(
     State(state): State<SharedState>,
     Path(path): Path<RepoPath>,
-    auth: MaybeAuth,
+    auth: AuthUser,
     Json(body): Json<CreateOperationBody>,
 ) -> Result<(axum::http::StatusCode, Json<OperationJson>), AppError> {
+    let author_id = auth.0.actor_id();
     info!(
         owner = %path.owner,
         repo = %path.repo,
-        author_id = %body.author_id,
+        author_id = %author_id,
         "REST Fédéré: CreateOperation"
     );
 
-    let repository = resolve_repo_with_access_check(&state, &path.owner, &path.repo, &auth).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repository = resolve_repo_with_access_check(&state, &path.owner, &path.repo, &maybe_auth).await?;
+    require_repo_write_access(&state, &auth, &repository, "créer une opération").await?;
 
     let files: Vec<(String, Vec<u8>)> = body
         .files
@@ -1114,7 +1277,7 @@ async fn federated_create_operation(
         .collect();
 
     let cmd = CreateOperationCommand {
-        author_id: body.author_id,
+        author_id,
         repository_id: repository.id,
         description: body.description,
         parent_ids: body.parent_ids,
@@ -1143,16 +1306,29 @@ async fn federated_list_operations(
 
     let repository = resolve_repo_with_access_check(&state, &path.owner, &path.repo, &auth).await?;
 
-    let filter = if let Some(author_id) = params.author_id {
-        ListFilter::ByAuthor { author_id }
+    let operations = if let Some(sha) = params
+        .content_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        state
+            .operation_repo
+            .find_by_content_id(&repository.id, sha)
+            .await?
+            .into_iter()
+            .collect()
     } else {
-        ListFilter::Recent {
-            repo_id: repository.id,
-            limit: params.limit.unwrap_or(50),
-        }
+        let filter = if let Some(author_id) = params.author_id {
+            ListFilter::ByAuthor { author_id }
+        } else {
+            ListFilter::Recent {
+                repo_id: repository.id,
+                limit: params.limit.unwrap_or(50),
+            }
+        };
+        state.list_operations.execute(filter).await?
     };
-
-    let operations = state.list_operations.execute(filter).await?;
 
     // Phase 17 : total_count absolu via COUNT(*) — indépendant du limit
     let total_count = state.operation_repo.count_by_repo(&repository.id).await.unwrap_or(operations.len() as i64);
@@ -1365,7 +1541,7 @@ fn encode_base64(input: &[u8]) -> String {
     result
 }
 
-/// Explorateur unifié — `GET /api/v1/repos/{owner}/{repo}/tree/{revision}?path=`
+/// Explorateur unifié — `GET /api/v1/repos/{owner}/{repo}/tree/{*revision}?path=`
 ///
 /// Retourne une réponse JSON discriminante :
 /// - `kind: "directory"` → liste des entrées (dossiers + fichiers)
@@ -1378,23 +1554,24 @@ async fn explorer_tree_handler(
     Query(params): Query<ExplorerPathQuery>,
     auth: MaybeAuth,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    let revision = path.revision.trim_start_matches('/');
     info!(
         owner = %path.owner,
         repo = %path.repo,
-        revision = %path.revision,
+        revision = %revision,
         query_path = %params.path,
         "Phase 6: explorer_tree"
     );
 
     // Phase 23 : check visibilité
-    let _repository = resolve_repo_with_access_check(&state, &path.owner, &path.repo, &auth).await?;
+    let repository = resolve_repo_with_access_check(&state, &path.owner, &path.repo, &auth).await?;
 
     let file_path = params.path.trim_matches('/').to_string();
 
     // 1. Tenter le listing de répertoire
     match state
         .get_tree
-        .execute(&path.owner, &path.repo, &path.revision, &file_path)
+        .execute(&path.owner, &path.repo, revision, &file_path)
         .await
     {
         Ok(result) => {
@@ -1411,19 +1588,30 @@ async fn explorer_tree_handler(
                 })
                 .collect();
 
+            // Phase D6-fix2 — Métadonnées du commit pointé par `revision` (lu depuis le VCS)
+            // pour que `/tree/<branche>` affiche le vrai commit de la branche même si aucune
+            // `Operation` n'existe encore en BDD pour ce SHA (ex. branche héritée d'un fork).
+            let head_commit = resolve_revision_head_commit(
+                state.vcs_engine.as_ref(),
+                &repository.id,
+                &result.revision,
+            )
+            .await;
+
             return Ok(Json(serde_json::json!({
                 "kind": "directory",
                 "revision": result.revision,
                 "path": result.path,
                 "entries": entries_json,
                 "count": entries_json.len(),
+                "head_commit": head_commit,
             })));
         }
         Err(DomainError::IsFile { .. }) => {
             // 2. C'est un fichier — lire le contenu
             let content = state
                 .get_blob
-                .execute(&path.owner, &path.repo, &path.revision, &file_path)
+                .execute(&path.owner, &path.repo, revision, &file_path)
                 .await?;
 
             let size = content.len() as u64;
@@ -1435,7 +1623,7 @@ async fn explorer_tree_handler(
 
             return Ok(Json(serde_json::json!({
                 "kind": "file",
-                "revision": path.revision,
+                "revision": revision,
                 "path": file_path,
                 "size": size,
                 "is_text": is_text,
@@ -1445,6 +1633,293 @@ async fn explorer_tree_handler(
         }
         Err(e) => return Err(AppError::from(e)),
     }
+}
+
+// ── Phase P5 — Route raw sécurisée (images relatives README & téléchargement) ──
+
+/// Plafond de lecture brute (10 Mio) appliqué en streaming via `.take(limit + 1)`.
+const MAX_RAW_BLOB_BYTES: u64 = 10 * 1024 * 1024;
+const RAW_CSP_STRICT: &str = "default-src 'none'; sandbox";
+/// Garde-fou #1 : autorise les `<style>` internes des SVG (Mermaid/Excalidraw/Draw.io)
+/// dans `<img>` tout en bloquant strictement scripts et ressources externes.
+const RAW_CSP_SVG: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+
+/// Politique d'en-têtes HTTP d'un blob servi par `GET …/raw/{*revision}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawResponsePolicy {
+    content_type: &'static str,
+    disposition: String,
+    csp: &'static str,
+}
+
+/// Décodage pourcent prudent d'une passe (UTF-8 strict ; rejette `%XX` invalide).
+fn percent_decode_once(input: &str) -> Result<String, DomainError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(DomainError::BusinessRule("Encodage URL invalide dans le chemin".into()));
+            }
+            let hex_str = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| DomainError::BusinessRule("Encodage URL invalide dans le chemin".into()))?;
+            let decoded = u8::from_str_radix(hex_str, 16)
+                .map_err(|_| DomainError::BusinessRule("Encodage URL invalide dans le chemin".into()))?;
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| DomainError::BusinessRule("Chemin UTF-8 invalide après décodage".into()))
+}
+
+/// Valide et normalise le paramètre `path` de la route `raw` (défense en profondeur P5).
+///
+/// Rejette :
+/// - chemin vide ;
+/// - caractères de contrôle / NUL / backslashes `\` (avant et après décodage pourcent) ;
+/// - path-traversal `..` (y compris `%2e%2e` ou double-encodé `%252e%252e`) ;
+/// - internals VCS `.jj` / `.git` (insensible à la casse).
+fn validate_raw_path(raw: &str) -> Result<String, DomainError> {
+    if raw.chars().any(|c| c.is_control() || c == '\\') {
+        return Err(DomainError::BusinessRule("Chemin de fichier invalide".into()));
+    }
+
+    // Décodage défensif (max 2 passes pour déjouer `%2e%2e` et `%252e%252e` tout en supportant `%20`).
+    let mut current = raw.to_string();
+    for _ in 0..2 {
+        if !current.contains('%') {
+            break;
+        }
+        let next = percent_decode_once(&current)?;
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+
+    if current.chars().any(|c| c.is_control() || c == '\\') {
+        return Err(DomainError::BusinessRule("Chemin de fichier invalide".into()));
+    }
+
+    let trimmed = current.trim_matches('/');
+    if trimmed.is_empty() {
+        return Err(DomainError::BusinessRule("Paramètre 'path' requis".into()));
+    }
+
+    let mut clean_segments: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(DomainError::BusinessRule(
+                "Traversée de répertoire ('..') interdite".into(),
+            ));
+        }
+        if seg.eq_ignore_ascii_case(".jj") || seg.eq_ignore_ascii_case(".git") {
+            return Err(DomainError::BusinessRule(
+                "Accès aux métadonnées VCS interdit".into(),
+            ));
+        }
+        clean_segments.push(seg);
+    }
+
+    if clean_segments.is_empty() {
+        return Err(DomainError::BusinessRule("Paramètre 'path' requis".into()));
+    }
+
+    Ok(clean_segments.join("/"))
+}
+
+/// Nettoie un nom de fichier pour `Content-Disposition` (anti header-injection / CRLF / quotes).
+fn sanitize_disposition_filename(path: &str) -> String {
+    let base = path.rsplit('/').next().unwrap_or("file");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        "file".to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
+/// Détermine `Content-Type`, `Content-Disposition` et `Content-Security-Policy`
+/// sûrs pour un fichier servi par `raw` (Option 1A + Garde-fou #1) :
+/// - Images raster (`png`/`jpg`/`gif`/`webp`/`avif`/`ico`) → `image/*`, `inline`, CSP strict.
+/// - `.svg` → `image/svg+xml`, `attachment` (téléchargement si ouvert en onglet, affiché dans `<img>`),
+///   CSP `default-src 'none'; style-src 'unsafe-inline'; sandbox`.
+/// - HTML / XHTML / XML / JS / CSS / PDF / autres → **jamais** inline exécutable :
+///   `application/octet-stream` (ou `text/plain` pour texte sûr hors HTML/XML/JS) + `attachment` + CSP strict.
+fn classify_raw_content(path: &str, content: &[u8]) -> RawResponsePolicy {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .filter(|_| path.contains('.'))
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let filename = sanitize_disposition_filename(path);
+
+    let raster_mime = match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "avif" => Some("image/avif"),
+        "ico" => Some("image/x-icon"),
+        _ => None,
+    };
+
+    if let Some(mime) = raster_mime {
+        return RawResponsePolicy {
+            content_type: mime,
+            disposition: format!("inline; filename=\"{filename}\""),
+            csp: RAW_CSP_STRICT,
+        };
+    }
+
+    if ext == "svg" {
+        return RawResponsePolicy {
+            content_type: "image/svg+xml",
+            disposition: format!("attachment; filename=\"{filename}\""),
+            csp: RAW_CSP_SVG,
+        };
+    }
+
+    // Tout format actif/navigable (HTML, XHTML, XML, JS, CSS, PDF, SWF, MHTML…) → octet-stream + attachment.
+    let active_or_binary_ext = matches!(
+        ext.as_str(),
+        "html" | "htm" | "xhtml" | "xml" | "xsl" | "xslt" | "svgz"
+            | "js" | "mjs" | "cjs" | "css" | "pdf" | "swf" | "mhtml" | "mht" | "wasm"
+    );
+
+    let is_plain_text = !active_or_binary_ext
+        && !content.contains(&0)
+        && std::str::from_utf8(content).is_ok();
+
+    RawResponsePolicy {
+        content_type: if is_plain_text {
+            "text/plain; charset=utf-8"
+        } else {
+            "application/octet-stream"
+        },
+        disposition: format!("attachment; filename=\"{filename}\""),
+        csp: RAW_CSP_STRICT,
+    }
+}
+
+/// Calcule `Cache-Control` : `private, no-store` sur dépôt privé, `immutable` sur SHA-1 public.
+fn raw_cache_control(is_public: bool, revision: &str) -> &'static str {
+    if !is_public {
+        return "private, no-store";
+    }
+    let is_sha = revision.len() == 40 && revision.chars().all(|c| c.is_ascii_hexdigit());
+    if is_sha {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=300"
+    }
+}
+
+/// Contenu brut sécurisé — `GET /api/v1/repos/{owner}/{repo}/raw/{*revision}?path=`
+///
+/// Sert les fichiers du dépôt (notamment les images relatives des `README.md`) avec :
+/// - contrôle d'accès dépôt privé (`404` aux tiers ; `MaybeAuth` lit désormais le cookie
+///   `HttpOnly` `shinobi_jwt` globalement en l'absence d'`Authorization`, Phase P6) ;
+/// - plafond streaming 10 Mio (`413`) et `404` sur fichier absent ;
+/// - en-têtes anti-XSS (`nosniff`, `CSP: sandbox`, `attachment` sur SVG/HTML/JS/binaires).
+async fn explorer_raw_handler(
+    State(state): State<SharedState>,
+    Path(path): Path<RepoRevPath>,
+    Query(params): Query<ExplorerPathQuery>,
+    auth: MaybeAuth,
+) -> Result<axum::response::Response, AppError> {
+    let revision = path.revision.trim_start_matches('/');
+
+    // Contrôle visibilité AVANT validation fine du chemin (un tiers sur dépôt privé obtient toujours 404).
+    let repository =
+        resolve_repo_with_access_check(&state, &path.owner, &path.repo, &auth).await?;
+
+    let clean_path = validate_raw_path(&params.path)?;
+
+    let content = state
+        .get_blob
+        .execute_for_repo_limited(&repository.id, revision, &clean_path, MAX_RAW_BLOB_BYTES)
+        .await?;
+
+    let policy = classify_raw_content(&clean_path, &content);
+    let cache_control = raw_cache_control(repository.is_public(), revision);
+
+    info!(
+        owner = %path.owner,
+        repo = %path.repo,
+        revision = %revision,
+        path = %clean_path,
+        bytes = content.len(),
+        content_type = %policy.content_type,
+        "🖼️ Phase P5: explorer_raw servi"
+    );
+
+    let mut builder = axum::response::Response::builder()
+        .status(axum::http::StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, policy.content_type)
+        .header(axum::http::header::CONTENT_DISPOSITION, policy.disposition)
+        .header(axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(axum::http::header::CONTENT_SECURITY_POLICY, policy.csp)
+        .header("cross-origin-resource-policy", "same-origin")
+        .header(axum::http::header::REFERRER_POLICY, "no-referrer")
+        .header(axum::http::header::CACHE_CONTROL, cache_control);
+
+    if !repository.is_public() {
+        builder = builder.header(axum::http::header::VARY, "Cookie, Authorization");
+    }
+
+    builder
+        .body(axum::body::Body::from(content))
+        .map_err(|e| AppError::from(DomainError::Internal(format!("raw response build error: {e}"))))
+}
+
+/// Phase D6-fix2 — Résout le SHA et la description du commit pointé par une
+/// révision (branche, tag ou SHA-1 40 hex) dans le store VCS (non-fatal).
+async fn resolve_revision_head_commit(
+    vcs: &dyn domain::ports::vcs_engine::VcsEngine,
+    repo_id: &Uuid,
+    revision: &str,
+) -> Option<serde_json::Value> {
+    let sha = if revision.len() == 40 && revision.chars().all(|c| c.is_ascii_hexdigit()) {
+        revision.to_string()
+    } else {
+        let refs = vcs.list_refs(repo_id).await.ok()?;
+        refs.into_iter()
+            .find(|r| r.name == revision)
+            .map(|r| r.target)?
+    };
+
+    let description = vcs
+        .commit_meta(repo_id, &sha)
+        .await
+        .ok()
+        .flatten()
+        .map(|m| m.description.trim().to_string())
+        .filter(|d| !d.is_empty());
+
+    Some(serde_json::json!({
+        "sha": sha,
+        "description": description.unwrap_or_default(),
+    }))
 }
 
 /// Références — `GET /api/v1/repos/{owner}/{repo}/refs`
@@ -1524,7 +1999,7 @@ struct SenseiHistoryMessage {
 ///
 /// ## Événements SSE émis
 ///
-/// 1. `data: {"type":"context","sources":[...],"oracle_score":85,"oracle_summary":"..."}`
+/// 1. `data: {"type":"context","sources":[...],"oracle_score":85,"oracle_summary":"...","llm_provider":"ollama","llm_model":"smollm2:1.7b","privacy_mode":"local_fallback"}`
 /// 2. `data: {"type":"token","content":"Cette"}`
 /// 3. `data: {"type":"token","content":" fonction"}`
 /// 4. ... (un événement par token)
@@ -1534,6 +2009,7 @@ struct SenseiHistoryMessage {
 /// Le client peut fermer la connexion à tout moment (bouton Stop).
 /// Le stream se termine proprement grâce au `mpsc::Sender::is_closed()`.
 async fn sensei_chat_handler(
+    auth: AuthUser,
     State(state): State<SharedState>,
     Json(body): Json<SenseiChatBody>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>>, AppError>
@@ -1543,6 +2019,7 @@ async fn sensei_chat_handler(
         file_path = %body.file_path,
         owner = %body.owner,
         repo = %body.repo,
+        actor_id = %auth.0.actor_id(),
         "Phase 15: sensei_chat SSE"
     );
 
@@ -1563,6 +2040,16 @@ async fn sensei_chat_handler(
         })
         .collect();
 
+    // Phase 42 / 42-pre V2 (3A) — Privacy Shield + garde dépôt privé :
+    // résout le dépôt en vérifiant les droits de lecture (404 si privé non autorisé).
+    let repository = resolve_repo_with_access_check(
+        &state,
+        &body.owner,
+        &body.repo,
+        &MaybeAuth(Some(auth.0)),
+    )
+    .await?;
+
     // Construire la requête Sensei.
     let request = SenseiChatRequest {
         query: body.query,
@@ -1572,6 +2059,11 @@ async fn sensei_chat_handler(
         owner: body.owner,
         repo: body.repo,
         history,
+        repository_id: repository.id,
+        allow_external_llm: repository.allow_external_llm,
+        llm_route_override: repository
+            .llm_routes
+            .for_task(domain::entities::llm_routing::LlmTask::Sensei),
     };
 
     // Exécuter le pipeline Sensei (RAG + Oracle + LLM streaming).
@@ -1584,6 +2076,9 @@ async fn sensei_chat_handler(
             "sources": context.sources,
             "oracle_score": context.oracle_score,
             "oracle_summary": context.oracle_summary,
+            "llm_provider": context.llm_provider,
+            "llm_model": context.llm_model,
+            "privacy_mode": context.privacy_mode,
         }))
         .unwrap_or_default(),
     );
@@ -1628,99 +2123,148 @@ async fn sensei_chat_handler(
 struct SenseiModelsResponse {
     models: Vec<SenseiModelInfo>,
     active: String,
+    /// Fournisseur actif (Phase 42-pre — ex: "ollama", "gemini").
+    provider: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct SenseiModelInfo {
     name: String,
+    /// Taille en octets (0 pour les modèles distants).
     size: u64,
+    provider: String,
 }
 
-/// GET /api/v1/sensei/models — Liste les modèles installés sur Ollama #2.
-async fn sensei_models_handler(
-    State(state): State<SharedState>,
-) -> Result<Json<SenseiModelsResponse>, AppError> {
-    let ollama_url = state.sensei_ollama_url.as_ref().ok_or_else(|| {
+/// Paramètres optionnels de dépôt pour `/api/v1/sensei/models` (Phase 42-pre V2).
+#[derive(Debug, Deserialize)]
+struct SenseiModelsQuery {
+    owner: Option<String>,
+    repo: Option<String>,
+}
+
+/// Résout le LLM effectif de Sensei : pour `(owner, repo)` si fournis (en
+/// appliquant visibilité dépôt privé, `llm_routes` et Privacy Shield), sinon
+/// le LLM global configuré sur le serveur.
+async fn resolve_sensei_llm_for_repo(
+    state: &SharedState,
+    auth: &AuthUser,
+    owner: Option<&str>,
+    repo: Option<&str>,
+) -> Result<Option<Arc<dyn domain::ports::llm_service::LlmService>>, AppError> {
+    let sensei = state.sensei_chat.as_ref().ok_or_else(|| {
         AppError::from(DomainError::Internal("Sensei non activé".to_string()))
     })?;
 
-    let active = state.sensei_chat.as_ref()
-        .map(|s| s.model_name().to_string())
-        .unwrap_or_default();
+    match (owner, repo) {
+        (Some(o), Some(r)) if !o.is_empty() && !r.is_empty() => {
+            let repository = resolve_repo_with_access_check(
+                state,
+                o,
+                r,
+                &MaybeAuth(Some(auth.0.clone())),
+            )
+            .await?;
+            let override_route = repository
+                .llm_routes
+                .for_task(domain::entities::llm_routing::LlmTask::Sensei);
+            match sensei.resolve_llm(repository.allow_external_llm, override_route) {
+                application::use_cases::llm_privacy::LlmChoice::Use { llm, .. } => Ok(Some(llm)),
+                application::use_cases::llm_privacy::LlmChoice::Denied => Ok(None),
+            }
+        }
+        _ => Ok(Some(sensei.llm().clone())),
+    }
+}
 
-    // Appeler l'API Ollama /api/tags pour lister les modèles.
-    let resp = reqwest::get(format!("{ollama_url}/api/tags"))
+/// GET /api/v1/sensei/models — Liste les modèles du fournisseur Sensei actif.
+///
+/// Phase 42-pre : passe par le port `LlmService::list_models()` (Ollama : `/api/tags`,
+/// API distantes : modèle configuré).
+/// Phase 42-pre V2 : accepte `?owner=&repo=` pour refléter le routage LLM et le
+/// Privacy Shield effectifs du dépôt courant (404 si dépôt privé non autorisé).
+async fn sensei_models_handler(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+    Query(params): Query<SenseiModelsQuery>,
+) -> Result<Json<SenseiModelsResponse>, AppError> {
+    let Some(llm) = resolve_sensei_llm_for_repo(
+        &state,
+        &auth,
+        params.owner.as_deref(),
+        params.repo.as_deref(),
+    )
+    .await?
+    else {
+        return Ok(Json(SenseiModelsResponse {
+            models: Vec::new(),
+            active: String::new(),
+            provider: "denied".to_string(),
+        }));
+    };
+
+    let models = llm
+        .list_models()
         .await
-        .map_err(|e| AppError::from(DomainError::Internal(format!("Ollama tags: {e}"))))?;
+        .map_err(AppError::from)?
+        .into_iter()
+        .map(|m| SenseiModelInfo {
+            name: m.name,
+            size: m.size.unwrap_or(0),
+            provider: m.provider,
+        })
+        .collect();
 
-    #[derive(Deserialize)]
-    struct OllamaTags { models: Vec<OllamaModel> }
-    #[derive(Deserialize)]
-    struct OllamaModel { name: String, size: u64 }
-
-    let tags: OllamaTags = resp.json().await
-        .map_err(|e| AppError::from(DomainError::Internal(format!("Ollama tags parse: {e}"))))?;
-
-    let models = tags.models.into_iter().map(|m| SenseiModelInfo {
-        name: m.name,
-        size: m.size,
-    }).collect();
-
-    Ok(Json(SenseiModelsResponse { models, active }))
+    Ok(Json(SenseiModelsResponse {
+        models,
+        active: llm.model_name().to_string(),
+        provider: llm.provider().to_string(),
+    }))
 }
 
 /// Corps de POST /api/v1/sensei/warmup.
 #[derive(Debug, Deserialize)]
 struct SenseiWarmupBody {
     model: String,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    repo: Option<String>,
 }
 
-/// POST /api/v1/sensei/warmup — Pré-charge un modèle dans la RAM d'Ollama.
+/// POST /api/v1/sensei/warmup — Pré-charge un modèle (Ollama) ; no-op pour les API distantes.
 ///
 /// Le frontend appelle cette route quand l'utilisateur sélectionne un modèle
 /// dans le dropdown. Cela force Ollama à charger le modèle en arrière-plan,
 /// éliminant le cold-start (~30s) lors du premier message chat.
 async fn sensei_warmup_handler(
+    auth: AuthUser,
     State(state): State<SharedState>,
     Json(body): Json<SenseiWarmupBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let ollama_url = state.sensei_ollama_url.as_ref().ok_or_else(|| {
-        AppError::from(DomainError::Internal("Sensei non activé".to_string()))
-    })?;
+    let Some(llm) = resolve_sensei_llm_for_repo(
+        &state,
+        &auth,
+        body.owner.as_deref(),
+        body.repo.as_deref(),
+    )
+    .await?
+    else {
+        return Err(AppError::from(DomainError::Forbidden(
+            application::use_cases::sensei_chat::SENSEI_PRIVACY_DENIED.to_string(),
+        )));
+    };
 
-    info!(model = %body.model, "🥷 Sensei — Warmup modèle demandé");
+    info!(model = %body.model, provider = %llm.provider(), "🥷 Sensei — Warmup modèle demandé");
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(|e| AppError::from(DomainError::Internal(format!("HTTP client: {e}"))))?;
+    llm.warmup(&body.model).await.map_err(AppError::from)?;
 
-    // Envoyer un prompt vide avec keep_alive pour forcer le chargement.
-    let resp = client
-        .post(format!("{ollama_url}/api/generate"))
-        .json(&serde_json::json!({
-            "model": body.model,
-            "prompt": "",
-            "keep_alive": "24h"
-        }))
-        .send()
-        .await
-        .map_err(|e| AppError::from(DomainError::Internal(format!("Warmup failed: {e}"))))?;
-
-    if resp.status().is_success() {
-        info!(model = %body.model, "🥷 Sensei — Modèle chargé en RAM ✅");
-        Ok(Json(serde_json::json!({
-            "status": "ok",
-            "model": body.model,
-            "message": "Modèle chargé en RAM"
-        })))
-    } else {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        Err(AppError::from(DomainError::Internal(
-            format!("Warmup error (HTTP {status}): {text}")
-        )))
-    }
+    info!(model = %body.model, "🥷 Sensei — Modèle prêt ✅");
+    Ok(Json(serde_json::json!({
+        "status": "ok",
+        "model": body.model,
+        "provider": llm.provider(),
+        "message": "Modèle chargé en RAM"
+    })))
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -2215,10 +2759,132 @@ struct ReviewMrBody {
 struct MergeMrBody {
     #[serde(default = "default_merge_strategy")]
     pub strategy: String,
+    /// Phase 43-D — « Merger quand même » (owner uniquement, tracé).
+    #[serde(default)]
+    pub bypass_guards: bool,
 }
 
 fn default_merge_strategy() -> String {
     "fast_forward".to_string()
+}
+
+/// Slug résolu `(owner_handle, repo_name)` d'un dépôt visible par l'appelant (Phase P3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RepoSlug {
+    owner: String,
+    name: String,
+}
+
+/// Résout en lot dédupliqué (`repo_id` et `owner_id -> handle`) les slugs `(owner, name)`
+/// des dépôts référencés par des Merge Requests (Phase P3) :
+/// - Le dépôt courant déjà autorisé et son propriétaire sont pré-remplis sans requête.
+/// - Un dépôt en corbeille (`find_by_id` → `None`) ou privé inaccessible est masqué (`None`).
+/// - Chaque `repo_id` et chaque `owner_id` distinct n'est interrogé qu'une seule fois.
+async fn resolve_visible_repo_slugs(
+    repo_repo: &dyn domain::ports::repo_repository::RepoRepository,
+    actor_repo: &dyn domain::ports::actor_repository::ActorRepository,
+    current_repo: &domain::entities::repository::Repository,
+    current_owner: &str,
+    repo_ids: impl IntoIterator<Item = Uuid>,
+    auth: &MaybeAuth,
+) -> std::collections::HashMap<Uuid, Option<RepoSlug>> {
+    let mut slug_cache = std::collections::HashMap::<Uuid, Option<RepoSlug>>::new();
+    let mut actor_handle_cache = std::collections::HashMap::<Uuid, Option<String>>::new();
+
+    // Le dépôt courant a déjà passé `resolve_repo_with_access_check` → 0 requête DB.
+    slug_cache.insert(
+        current_repo.id,
+        Some(RepoSlug {
+            owner: current_owner.to_string(),
+            name: current_repo.name.clone(),
+        }),
+    );
+    actor_handle_cache.insert(current_repo.owner_id, Some(current_owner.to_string()));
+
+    let mut distinct_repo_ids = std::collections::HashSet::<Uuid>::new();
+    for id in repo_ids {
+        if id != current_repo.id {
+            distinct_repo_ids.insert(id);
+        }
+    }
+
+    for repo_id in distinct_repo_ids {
+        let repo_opt = match repo_repo.find_by_id(&repo_id).await {
+            Ok(Some(r)) => Some(r),
+            Ok(None) => None, // Soft-deleted ou inexistant → masqué proprement
+            Err(e) => {
+                warn!(
+                    repo_id = %repo_id,
+                    error = %e,
+                    "⚠️ Résolution dépôt cross-repo échouée — slug masqué"
+                );
+                None
+            }
+        };
+
+        let resolved = match repo_opt {
+            Some(repo) if can_read_repository(repo_repo, actor_repo, &repo, auth).await => {
+                let owner_handle = if let Some(cached) = actor_handle_cache.get(&repo.owner_id) {
+                    cached.clone()
+                } else {
+                    let fetched = match actor_repo.find_by_id(&repo.owner_id).await {
+                        Ok(Some(actor)) => Some(actor.handle),
+                        Ok(None) => None,
+                        Err(e) => {
+                            warn!(
+                                actor_id = %repo.owner_id,
+                                error = %e,
+                                "⚠️ Résolution owner cross-repo échouée — slug masqué"
+                            );
+                            None
+                        }
+                    };
+                    actor_handle_cache.insert(repo.owner_id, fetched.clone());
+                    fetched
+                };
+                owner_handle.map(|owner| RepoSlug {
+                    owner,
+                    name: repo.name,
+                })
+            }
+            // Dépôt en corbeille ou privé inaccessible → null (aucune fuite)
+            _ => None,
+        };
+
+        slug_cache.insert(repo_id, resolved);
+    }
+
+    slug_cache
+}
+
+/// Sérialise un élément de la liste `/mrs` avec ses slugs cible & source résolus (Phase P3).
+fn serialize_mr_list_item(
+    mr: &domain::entities::merge_request::MergeRequest,
+    slugs: &std::collections::HashMap<Uuid, Option<RepoSlug>>,
+) -> serde_json::Value {
+    let target = slugs.get(&mr.repository_id).and_then(|s| s.as_ref());
+    let source = mr
+        .source_repository_id
+        .and_then(|id| slugs.get(&id).and_then(|s| s.as_ref()));
+
+    serde_json::json!({
+        "id": mr.id,
+        "repository_id": mr.repository_id,
+        "number": mr.number,
+        "title": mr.title,
+        "source_branch": mr.source_branch,
+        "target_branch": mr.target_branch,
+        "status": mr.status,
+        "author_id": mr.author_id,
+        "created_at": mr.created_at,
+        "updated_at": mr.updated_at,
+        "source_repository_id": mr.source_repository_id,
+        "cross_repo": mr.is_cross_repo(),
+        "target_owner": target.map(|s| s.owner.as_str()),
+        "target_repo": target.map(|s| s.name.as_str()),
+        "source_owner": source.map(|s| s.owner.as_str()),
+        "source_repo": source.map(|s| s.name.as_str()),
+    })
 }
 
 /// `POST /api/v1/repos/{owner}/{repo}/mrs` — Créer une MR (intra-repo ou cross-repo).
@@ -2228,7 +2894,8 @@ async fn create_mr_handler(
     Path((owner, repo)): Path<(String, String)>,
     Json(body): Json<CreateMrBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
 
     // Phase 37E — Dispatcher selon le type de MR
     let mr = if let Some(source) = body.source_repo {
@@ -2259,6 +2926,7 @@ async fn create_mr_handler(
 
     Ok(Json(serde_json::json!({
         "id": mr.id,
+        "repository_id": mr.repository_id,
         "number": mr.number,
         "title": mr.title,
         "description": mr.description,
@@ -2276,10 +2944,10 @@ async fn create_mr_handler(
 async fn list_mrs_handler(
     State(state): State<SharedState>,
     Path((owner, repo)): Path<(String, String)>,
-    _auth: MaybeAuth,
+    auth: MaybeAuth,
     Query(query): Query<ListMrsQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &auth).await?;
 
     let status = query.status.as_deref().and_then(domain::MrStatus::from_sql_str);
 
@@ -2288,26 +2956,27 @@ async fn list_mrs_handler(
         .execute(&repo_entity.id, status, query.limit, query.offset)
         .await?;
 
+    // Phase P3 — Résolution dédupliquée des slugs cible/source (visibilité & soft-delete sûrs)
+    let referenced_ids = mrs
+        .iter()
+        .flat_map(|mr| std::iter::once(mr.repository_id).chain(mr.source_repository_id));
+    let slugs = resolve_visible_repo_slugs(
+        state.repo_repo.as_ref(),
+        state.actor_repo.as_ref(),
+        &repo_entity,
+        &owner,
+        referenced_ids,
+        &auth,
+    )
+    .await;
+
     let items: Vec<serde_json::Value> = mrs
-        .into_iter()
-        .map(|mr| {
-            serde_json::json!({
-                "id": mr.id,
-                "number": mr.number,
-                "title": mr.title,
-                "source_branch": mr.source_branch,
-                "target_branch": mr.target_branch,
-                "status": mr.status,
-                "author_id": mr.author_id,
-                "created_at": mr.created_at,
-                "updated_at": mr.updated_at,
-                "source_repository_id": mr.source_repository_id,
-                "cross_repo": mr.is_cross_repo(),
-            })
-        })
+        .iter()
+        .map(|mr| serialize_mr_list_item(mr, &slugs))
         .collect();
 
     Ok(Json(serde_json::json!({
+        "repository_id": repo_entity.id,
         "items": items,
         "total": total,
     })))
@@ -2317,12 +2986,27 @@ async fn list_mrs_handler(
 async fn get_mr_handler(
     State(state): State<SharedState>,
     Path((owner, repo, number)): Path<(String, String, i32)>,
-    _auth: MaybeAuth,
+    auth: MaybeAuth,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &auth).await?;
 
     let detail = state.get_mr.execute(&repo_entity.id, number).await?;
     let mr = &detail.mr;
+
+    // Phase P3 — Résoudre les slugs cible/source (source masqué si fork privé inaccessible ou en corbeille)
+    let slugs = resolve_visible_repo_slugs(
+        state.repo_repo.as_ref(),
+        state.actor_repo.as_ref(),
+        &repo_entity,
+        &owner,
+        std::iter::once(mr.repository_id).chain(mr.source_repository_id),
+        &auth,
+    )
+    .await;
+    let target_slug = slugs.get(&mr.repository_id).and_then(|s| s.as_ref());
+    let source_slug = mr
+        .source_repository_id
+        .and_then(|id| slugs.get(&id).and_then(|s| s.as_ref()));
 
     // Résoudre les actor UUIDs en handles lisibles (cohérence avec get_issue_handler)
     let mut actor_ids = std::collections::HashSet::new();
@@ -2349,6 +3033,8 @@ async fn get_mr_handler(
                 "reviewer_handle": handle,
                 "verdict": r.verdict,
                 "body": r.body,
+                // Phase 43 — review signée par un juge du Swarm (badge bot)
+                "swarm_run_id": r.swarm_run_id,
                 "created_at": r.created_at,
             })
         })
@@ -2395,6 +3081,7 @@ async fn get_mr_handler(
 
     Ok(Json(serde_json::json!({
         "id": mr.id,
+        "repository_id": mr.repository_id,
         "number": mr.number,
         "title": mr.title,
         "description": mr.description,
@@ -2408,6 +3095,12 @@ async fn get_mr_handler(
         "closed_at": mr.closed_at,
         "created_at": mr.created_at,
         "updated_at": mr.updated_at,
+        "source_repository_id": mr.source_repository_id,
+        "cross_repo": mr.is_cross_repo(),
+        "target_owner": target_slug.map(|s| s.owner.as_str()),
+        "target_repo": target_slug.map(|s| s.name.as_str()),
+        "source_owner": source_slug.map(|s| s.owner.as_str()),
+        "source_repo": source_slug.map(|s| s.name.as_str()),
         "has_conflicts": detail.has_conflicts,
         "reviews": reviews,
         "events": events,
@@ -2422,14 +3115,18 @@ async fn review_mr_handler(
     Path((owner, repo, number)): Path<(String, String, i32)>,
     Json(body): Json<ReviewMrBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
 
-    let verdict = domain::MrVerdict::from_sql_str(&body.verdict).ok_or_else(|| {
-        DomainError::BusinessRule(format!(
-            "Verdict invalide: '{}'. Attendu: 'approve' ou 'changes_requested'",
-            body.verdict
-        ))
-    })?;
+    // Phase 43 — `comment` est réservé aux juges du Swarm.
+    let verdict = domain::MrVerdict::from_sql_str(&body.verdict)
+        .filter(|v| *v != domain::MrVerdict::Comment)
+        .ok_or_else(|| {
+            DomainError::BusinessRule(format!(
+                "Verdict invalide: '{}'. Attendu: 'approve' ou 'changes_requested'",
+                body.verdict
+            ))
+        })?;
 
     let cmd = application::use_cases::review_mr::ReviewMrCommand {
         reviewer_id: auth.0.actor_id(),
@@ -2515,7 +3212,8 @@ async fn merge_mr_handler(
     Path((owner, repo, number)): Path<(String, String, i32)>,
     Json(body): Json<MergeMrBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
 
     let strategy = match body.strategy.as_str() {
         "fast_forward" => domain::MergeStrategy::FastForward,
@@ -2533,6 +3231,7 @@ async fn merge_mr_handler(
         repository_id: repo_entity.id,
         mr_number: number,
         strategy,
+        bypass_guards: body.bypass_guards,
     };
 
     let result = state.merge_mr.execute(cmd).await?;
@@ -2598,7 +3297,8 @@ async fn close_mr_handler(
     State(state): State<SharedState>,
     Path((owner, repo, number)): Path<(String, String, i32)>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
     let actor_id = auth.0.actor_id();
 
     state
@@ -2615,9 +3315,9 @@ async fn close_mr_handler(
 async fn mr_diff_handler(
     State(state): State<SharedState>,
     Path((owner, repo, number)): Path<(String, String, i32)>,
-    _auth: MaybeAuth,
+    auth: MaybeAuth,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &auth).await?;
 
     let files = state.mr_diff.execute(&repo_entity.id, number).await?;
 
@@ -2655,10 +3355,10 @@ struct DiffBetweenQuery {
 async fn diff_between_handler(
     State(state): State<SharedState>,
     Path((owner, repo)): Path<(String, String)>,
-    _auth: MaybeAuth,
+    auth: MaybeAuth,
     Query(query): Query<DiffBetweenQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &auth).await?;
 
     let files = state
         .vcs_engine
@@ -2727,8 +3427,12 @@ async fn create_checkpoint_handler(
 ) -> Result<(axum::http::StatusCode, Json<serde_json::Value>), AppError> {
     let actor_id = auth.0.actor_id();
 
-    // Résoudre le repo en premier (fail fast)
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    // Fail-fast AVANT le tout premier `multipart.next_field().await` (Garde-fou #3, 250 Mo) :
+    // 1. Visibilité dépôt privé (404 si non autorisé)
+    // 2. Droit d'écriture effectif (403 si non-collaborateur ou viewer)
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
+    require_repo_write_access(&state, &auth, &repo_entity, "créer un checkpoint ANBU").await?;
 
     // 1. Parser le multipart : métadonnées d'abord, puis artifacts
     let mut metadata: Option<CheckpointMetadata> = None;
@@ -2864,18 +3568,14 @@ async fn get_checkpoint_handler(
         "REST: ANBU GetCheckpoint reçu"
     );
 
-    // Vérifier l'accès au repo
-    let _repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &auth).await?;
+    // Vérifier l'accès au repo puis l'appartenance du checkpoint à ce dépôt (anti-IDOR)
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &auth).await?;
 
-    let checkpoint = state
-        .list_checkpoints
-        .find(&checkpoint_id)
-        .await?
-        .ok_or_else(|| {
-            AppError::from(DomainError::BusinessRule(format!(
-                "Checkpoint {checkpoint_id} not found"
-            )))
-        })?;
+    let checkpoint = filter_checkpoint_for_repo(
+        state.list_checkpoints.find(&checkpoint_id).await?,
+        &repo_entity.id,
+        &checkpoint_id,
+    )?;
 
     Ok(Json(serde_json::json!({
         "id": checkpoint.id,
@@ -2909,9 +3609,9 @@ async fn list_issues_handler(
     State(state): State<SharedState>,
     Path((owner, repo)): Path<(String, String)>,
     Query(query): Query<ListIssuesQuery>,
-    _auth: MaybeAuth,
+    auth: MaybeAuth,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &auth).await?;
     let status = query.status.as_deref().and_then(domain::IssueStatus::from_sql_str);
     let (issues, total) = state.list_issues.execute(&repo_entity.id, status, query.limit, query.offset).await?;
     let items: Vec<serde_json::Value> = issues.into_iter().map(|i| {
@@ -2940,7 +3640,8 @@ async fn create_issue_handler(
     Path((owner, repo)): Path<(String, String)>,
     Json(body): Json<CreateIssueBody>,
 ) -> Result<(axum::http::StatusCode, Json<serde_json::Value>), AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
     let cmd = application::use_cases::create_issue::CreateIssueCommand {
         author_id: auth.0.actor_id(),
         repository_id: repo_entity.id,
@@ -2959,9 +3660,9 @@ async fn create_issue_handler(
 async fn get_issue_handler(
     State(state): State<SharedState>,
     Path((owner, repo, number)): Path<(String, String, i32)>,
-    _auth: MaybeAuth,
+    auth: MaybeAuth,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &auth).await?;
     let detail = state.get_issue.execute(&repo_entity.id, number).await?;
     let i = &detail.issue;
 
@@ -3052,7 +3753,8 @@ async fn close_issue_handler(
     auth: AuthUser, State(state): State<SharedState>,
     Path((owner, repo, number)): Path<(String, String, i32)>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
     state.close_issue.close(&auth.0.actor_id(), &repo_entity.id, number).await?;
     Ok(Json(serde_json::json!({ "status": "closed" })))
 }
@@ -3062,7 +3764,8 @@ async fn reopen_issue_handler(
     auth: AuthUser, State(state): State<SharedState>,
     Path((owner, repo, number)): Path<(String, String, i32)>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
     state.close_issue.reopen(&auth.0.actor_id(), &repo_entity.id, number).await?;
     Ok(Json(serde_json::json!({ "status": "open" })))
 }
@@ -3076,7 +3779,8 @@ async fn comment_issue_handler(
     Path((owner, repo, number)): Path<(String, String, i32)>,
     Json(body): Json<CommentIssueBody>,
 ) -> Result<(axum::http::StatusCode, Json<serde_json::Value>), AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
     let cmd = application::use_cases::comment_issue::CommentIssueCommand {
         author_id: auth.0.actor_id(),
         repository_id: repo_entity.id,
@@ -3102,7 +3806,8 @@ async fn update_issue_handler(
     Path((owner, repo, number)): Path<(String, String, i32)>,
     Json(body): Json<UpdateIssueBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
     let cmd = application::use_cases::update_issue::UpdateIssueCommand {
         actor_id: auth.0.actor_id(),
         repository_id: repo_entity.id,
@@ -3118,9 +3823,9 @@ async fn update_issue_handler(
 async fn list_labels_handler(
     State(state): State<SharedState>,
     Path((owner, repo)): Path<(String, String)>,
-    _auth: MaybeAuth,
+    auth: MaybeAuth,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &auth).await?;
     let labels = state.manage_labels.list_labels(&repo_entity.id).await?;
     let items: Vec<serde_json::Value> = labels.into_iter().map(|l| {
         serde_json::json!({ "id": l.id, "name": l.name, "color": l.color, "description": l.description })
@@ -3137,7 +3842,8 @@ async fn create_label_handler(
     Path((owner, repo)): Path<(String, String)>,
     Json(body): Json<CreateLabelBody>,
 ) -> Result<(axum::http::StatusCode, Json<serde_json::Value>), AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
     let label = state.manage_labels.create_label(&auth.0.actor_id(), &repo_entity.id, body.name, body.color, body.description).await?;
     Ok((axum::http::StatusCode::CREATED, Json(serde_json::json!({
         "id": label.id, "name": label.name, "color": label.color,
@@ -3149,7 +3855,8 @@ async fn delete_label_handler(
     auth: AuthUser, State(state): State<SharedState>,
     Path((owner, repo, label_id)): Path<(String, String, Uuid)>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
     state.manage_labels.delete_label(&auth.0.actor_id(), &repo_entity.id, &label_id).await?;
     Ok(Json(serde_json::json!({ "status": "deleted" })))
 }
@@ -3163,7 +3870,8 @@ async fn add_issue_label_handler(
     Path((owner, repo, number)): Path<(String, String, i32)>,
     Json(body): Json<AddLabelBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
     state.manage_labels.add_label(&auth.0.actor_id(), &repo_entity.id, number, &body.label_id).await?;
     Ok(Json(serde_json::json!({ "status": "label_added" })))
 }
@@ -3173,7 +3881,8 @@ async fn remove_issue_label_handler(
     auth: AuthUser, State(state): State<SharedState>,
     Path((owner, repo, number, label_id)): Path<(String, String, i32, Uuid)>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let repo_entity = state.resolve_repo.execute(&owner, &repo).await?;
+    let maybe_auth = MaybeAuth(Some(auth.0.clone()));
+    let repo_entity = resolve_repo_with_access_check(&state, &owner, &repo, &maybe_auth).await?;
     state.manage_labels.remove_label(&auth.0.actor_id(), &repo_entity.id, number, &label_id).await?;
     Ok(Json(serde_json::json!({ "status": "label_removed" })))
 }
@@ -3274,4 +3983,442 @@ async fn mark_all_read_handler(
         .await?;
 
     Ok(Json(serde_json::json!({ "status": "all_read", "updated": updated })))
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// Tests unitaires — Phase P3 (résolution slugs cross-repo & visibilité)
+// ══════════════════════════════════════════════════════════════════════
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use domain::entities::actor::{Actor, ActorType};
+    use domain::entities::merge_request::MergeRequest;
+    use domain::entities::repository::Repository;
+    use domain::entities::session::AuthClaims;
+    use domain::ports::actor_repository::{ActorRepository, PatInfo};
+    use domain::ports::repo_repository::RepoRepository;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StubRepoRepo {
+        repos: HashMap<Uuid, Repository>,
+        collaborators: HashSet<(Uuid, Uuid)>,
+        find_by_id_calls: AtomicUsize,
+    }
+
+    impl StubRepoRepo {
+        fn new(repos: Vec<Repository>, collaborators: Vec<(Uuid, Uuid)>) -> Self {
+            Self {
+                repos: repos.into_iter().map(|r| (r.id, r)).collect(),
+                collaborators: collaborators.into_iter().collect(),
+                find_by_id_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl RepoRepository for StubRepoRepo {
+        async fn save(&self, _repo: &Repository) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn find_by_id(&self, id: &Uuid) -> Result<Option<Repository>, DomainError> {
+            self.find_by_id_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.repos.get(id).cloned())
+        }
+        async fn find_by_owner_and_name(&self, _o: &Uuid, _n: &str) -> Result<Option<Repository>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_by_owner(&self, _o: &Uuid) -> Result<Vec<Repository>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_public(&self, _limit: usize) -> Result<Vec<Repository>, DomainError> {
+            unimplemented!()
+        }
+        async fn add_collaborator(&self, _a: &Uuid, _r: &Uuid, _role: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn is_collaborator(&self, actor_id: &Uuid, repo_id: &Uuid) -> Result<bool, DomainError> {
+            Ok(self.collaborators.contains(&(*actor_id, *repo_id)))
+        }
+        async fn get_role(&self, _a: &Uuid, _r: &Uuid) -> Result<Option<String>, DomainError> {
+            Ok(None)
+        }
+        async fn update_mirror_synced_at(&self, _r: &Uuid) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn soft_delete(&self, _r: &Uuid) -> Result<bool, DomainError> {
+            unimplemented!()
+        }
+        async fn restore(&self, _r: &Uuid) -> Result<bool, DomainError> {
+            unimplemented!()
+        }
+        async fn hard_delete(&self, _r: &Uuid) -> Result<bool, DomainError> {
+            unimplemented!()
+        }
+        async fn list_deleted_by_owner(&self, _o: &Uuid) -> Result<Vec<Repository>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_expired_trash(&self, _s: i64) -> Result<Vec<Repository>, DomainError> {
+            unimplemented!()
+        }
+        async fn count_forks(&self, _r: &Uuid) -> Result<u64, DomainError> {
+            unimplemented!()
+        }
+        async fn find_fork_by_owner(&self, _o: &Uuid, _s: &Uuid) -> Result<Option<Repository>, DomainError> {
+            unimplemented!()
+        }
+    }
+
+    struct StubActorRepo {
+        actors: HashMap<Uuid, Actor>,
+        find_by_id_calls: AtomicUsize,
+    }
+
+    impl StubActorRepo {
+        fn new(actors: Vec<Actor>) -> Self {
+            Self {
+                actors: actors.into_iter().map(|a| (a.id, a)).collect(),
+                find_by_id_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ActorRepository for StubActorRepo {
+        async fn save(&self, _actor: &Actor) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn find_by_id(&self, id: &Uuid) -> Result<Option<Actor>, DomainError> {
+            self.find_by_id_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.actors.get(id).cloned())
+        }
+        async fn find_by_handle(&self, _h: &str) -> Result<Option<Actor>, DomainError> {
+            unimplemented!()
+        }
+        async fn find_by_email(&self, _e: &str) -> Result<Option<Actor>, DomainError> {
+            unimplemented!()
+        }
+        async fn save_credential(&self, _a: &Uuid, _t: &str, _h: &str, _e: Option<&str>, _l: Option<&str>) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn find_credential_hash(&self, _a: &Uuid, _t: &str) -> Result<Option<String>, DomainError> {
+            unimplemented!()
+        }
+        async fn find_all_credential_hashes(&self, _a: &Uuid, _t: &str) -> Result<Vec<String>, DomainError> {
+            unimplemented!()
+        }
+        async fn find_actor_by_credential_hash(&self, _h: &str, _t: &str) -> Result<Option<Actor>, DomainError> {
+            unimplemented!()
+        }
+        async fn find_by_github_id(&self, _g: i64) -> Result<Option<Actor>, DomainError> {
+            unimplemented!()
+        }
+        async fn update_github_id(&self, _a: &Uuid, _g: i64) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn update_github_token(&self, _a: &Uuid, _t: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn get_github_token(&self, _a: &Uuid) -> Result<Option<String>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_pats(&self, _a: &Uuid) -> Result<Vec<PatInfo>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_service_accounts(&self, _p: &Uuid) -> Result<Vec<Actor>, DomainError> {
+            unimplemented!()
+        }
+        async fn delete_service_account(&self, _b: &Uuid) -> Result<bool, DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_visible_repo_slugs_deduplicates_repos_and_owners_without_n_plus_one() {
+        let naruto = Actor::new("naruto", "Naruto", ActorType::Human);
+        let ymclash = Actor::new("ymclash", "YmClash", ActorType::Human);
+
+        let parent = Repository::new(naruto.id, "kunai-calc", "Kunai Calc");
+        let mut fork_a = Repository::new(ymclash.id, "kunai-calc", "Kunai Calc Fork A");
+        fork_a.forked_from_id = Some(parent.id);
+        let mut fork_b = Repository::new(ymclash.id, "kunai-calc-2", "Kunai Calc Fork B");
+        fork_b.forked_from_id = Some(parent.id);
+
+        let repo_repo = StubRepoRepo::new(vec![parent.clone(), fork_a.clone(), fork_b.clone()], vec![]);
+        let actor_repo = StubActorRepo::new(vec![naruto.clone(), ymclash.clone()]);
+
+        // 5 références (doublons de parent + 2 forks du même owner ymclash)
+        let ids = vec![parent.id, fork_a.id, fork_a.id, fork_b.id, parent.id, fork_a.id];
+        let slugs = resolve_visible_repo_slugs(
+            &repo_repo,
+            &actor_repo,
+            &parent,
+            "naruto",
+            ids,
+            &MaybeAuth(None),
+        )
+        .await;
+
+        assert_eq!(
+            slugs.get(&parent.id).and_then(|s| s.as_ref()),
+            Some(&RepoSlug { owner: "naruto".into(), name: "kunai-calc".into() })
+        );
+        assert_eq!(
+            slugs.get(&fork_a.id).and_then(|s| s.as_ref()),
+            Some(&RepoSlug { owner: "ymclash".into(), name: "kunai-calc".into() })
+        );
+        assert_eq!(
+            slugs.get(&fork_b.id).and_then(|s| s.as_ref()),
+            Some(&RepoSlug { owner: "ymclash".into(), name: "kunai-calc-2".into() })
+        );
+        // 0 requête pour le dépôt courant ; 1 seule requête par repo externe distinct (fork_a, fork_b)
+        assert_eq!(repo_repo.find_by_id_calls.load(Ordering::SeqCst), 2);
+        // 0 requête pour naruto (pré-rempli) ; 1 seule requête pour ymclash malgré 2 forks
+        assert_eq!(actor_repo.find_by_id_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_visible_repo_slugs_masks_soft_deleted_and_inaccessible_private_repos() {
+        let naruto = Actor::new("naruto", "Naruto", ActorType::Human);
+        let ymclash = Actor::new("ymclash", "YmClash", ActorType::Human);
+        let naruto_bot = Actor::new_service_account("naruto-ci", "Naruto CI", naruto.id);
+
+        let mut private_parent = Repository::new(naruto.id, "bankai", "Bankai");
+        private_parent.visibility = Visibility::Private;
+
+        let mut public_fork = Repository::new(ymclash.id, "bankai", "Bankai Fork");
+        public_fork.forked_from_id = Some(private_parent.id);
+
+        let deleted_repo_id = Uuid::new_v4();
+
+        let repo_repo = StubRepoRepo::new(
+            vec![private_parent.clone(), public_fork.clone()],
+            vec![],
+        );
+        let actor_repo = StubActorRepo::new(vec![naruto.clone(), ymclash.clone(), naruto_bot.clone()]);
+
+        // 1. Anonyme ou tiers (ymclash) sur le fork public → parent privé + repo soft-deleted masqués (None)
+        for viewer in [
+            MaybeAuth(None),
+            MaybeAuth(Some(AuthClaims::new(ymclash.id, "ymclash".into(), ActorType::Human, 3600))),
+        ] {
+            let slugs = resolve_visible_repo_slugs(
+                &repo_repo,
+                &actor_repo,
+                &public_fork,
+                "ymclash",
+                [private_parent.id, deleted_repo_id],
+                &viewer,
+            )
+            .await;
+
+            assert_eq!(slugs.get(&private_parent.id), Some(&None));
+            assert_eq!(slugs.get(&deleted_repo_id), Some(&None));
+            assert_eq!(
+                slugs.get(&public_fork.id).and_then(|s| s.as_ref()),
+                Some(&RepoSlug { owner: "ymclash".into(), name: "bankai".into() })
+            );
+        }
+
+        // 2. Owner du parent privé (naruto) et son Service Account (héritage Phase 25) → parent résolu
+        for viewer in [
+            MaybeAuth(Some(AuthClaims::new(naruto.id, "naruto".into(), ActorType::Human, 3600))),
+            MaybeAuth(Some(AuthClaims::new(naruto_bot.id, "naruto-ci".into(), ActorType::AiAgent, 3600))),
+        ] {
+            let slugs = resolve_visible_repo_slugs(
+                &repo_repo,
+                &actor_repo,
+                &public_fork,
+                "ymclash",
+                [private_parent.id, deleted_repo_id],
+                &viewer,
+            )
+            .await;
+
+            assert_eq!(
+                slugs.get(&private_parent.id).and_then(|s| s.as_ref()),
+                Some(&RepoSlug { owner: "naruto".into(), name: "bankai".into() })
+            );
+            assert_eq!(slugs.get(&deleted_repo_id), Some(&None));
+        }
+    }
+
+    #[test]
+    fn serialize_mr_list_item_includes_cross_repo_slugs_and_null_when_masked() {
+        let parent_id = Uuid::new_v4();
+        let fork_id = Uuid::new_v4();
+        let author_id = Uuid::new_v4();
+
+        let mr = MergeRequest::new_cross_repo(
+            parent_id,
+            fork_id,
+            author_id,
+            16,
+            "Cross-repo MR".into(),
+            None,
+            "feat/d6".into(),
+            "main".into(),
+        );
+
+        let mut slugs = HashMap::new();
+        slugs.insert(parent_id, Some(RepoSlug { owner: "naruto".into(), name: "kunai-calc".into() }));
+        slugs.insert(fork_id, None); // fork en corbeille ou privé inaccessible
+
+        let json = serialize_mr_list_item(&mr, &slugs);
+        assert_eq!(json["repository_id"], serde_json::json!(parent_id));
+        assert_eq!(json["source_repository_id"], serde_json::json!(fork_id));
+        assert_eq!(json["cross_repo"], serde_json::json!(true));
+        assert_eq!(json["target_owner"], serde_json::json!("naruto"));
+        assert_eq!(json["target_repo"], serde_json::json!("kunai-calc"));
+        assert!(json["source_owner"].is_null());
+        assert!(json["source_repo"].is_null());
+    }
+
+    // ── Tests Phase P5 — Route raw sécurisée ─────────────────────────
+
+    #[test]
+    fn validate_raw_path_blocks_traversal_percent_encoding_backslashes_and_vcs_internals() {
+        assert_eq!(validate_raw_path("docs/schema.png").unwrap(), "docs/schema.png");
+        assert_eq!(validate_raw_path("/docs/./my%20logo.png").unwrap(), "docs/my logo.png");
+        assert_eq!(validate_raw_path("README.md").unwrap(), "README.md");
+
+        for bad in [
+            "",
+            "/",
+            "../secret.txt",
+            "docs/../../secret.txt",
+            "%2e%2e/secret.txt",
+            "docs/%2e%2e/secret.txt",
+            "%252e%252e/secret.txt",
+            "docs\\logo.png",
+            "docs%5clogo.png",
+            ".jj/repo/store/git/config",
+            "sub/.JJ/op_heads",
+            ".git/HEAD",
+            "docs/a%00b.png",
+            "docs/a\nb.png",
+            "docs/%ZZinvalid.png",
+        ] {
+            assert!(
+                validate_raw_path(bad).is_err(),
+                "path '{bad}' should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_raw_content_enforces_anti_xss_headers_for_raster_svg_html_and_text() {
+        // Images raster → inline + CSP strict
+        let png = classify_raw_content("docs/arch.png", b"\x89PNG\r\n\x1a\n");
+        assert_eq!(png.content_type, "image/png");
+        assert_eq!(png.disposition, "inline; filename=\"arch.png\"");
+        assert_eq!(png.csp, RAW_CSP_STRICT);
+
+        // SVG (Option 1A + Garde-fou #1) → image/svg+xml + attachment + style-src 'unsafe-inline'; sandbox
+        let svg = classify_raw_content("docs/diagram.svg", b"<svg><style>.a{fill:red}</style></svg>");
+        assert_eq!(svg.content_type, "image/svg+xml");
+        assert_eq!(svg.disposition, "attachment; filename=\"diagram.svg\"");
+        assert_eq!(svg.csp, RAW_CSP_SVG);
+        assert!(svg.csp.contains("style-src 'unsafe-inline'"));
+        assert!(svg.csp.contains("sandbox"));
+
+        // HTML & JS → JAMAIS inline exécutable
+        for (path, body) in [
+            ("evil.html", b"<script>alert(1)</script>".as_slice()),
+            ("page.htm", b"<html></html>".as_slice()),
+            ("payload.js", b"alert(1)".as_slice()),
+            ("doc.xml", b"<?xml version='1.0'?>".as_slice()),
+            ("file.pdf", b"%PDF-1.7".as_slice()),
+        ] {
+            let policy = classify_raw_content(path, body);
+            assert_eq!(policy.content_type, "application/octet-stream", "{path}");
+            assert!(policy.disposition.starts_with("attachment;"), "{path}");
+            assert_eq!(policy.csp, RAW_CSP_STRICT, "{path}");
+        }
+
+        // Texte simple UTF-8 → text/plain + attachment + CSP strict
+        let txt = classify_raw_content("notes/readme.txt", b"hello shinobi");
+        assert_eq!(txt.content_type, "text/plain; charset=utf-8");
+        assert_eq!(txt.disposition, "attachment; filename=\"readme.txt\"");
+        assert_eq!(txt.csp, RAW_CSP_STRICT);
+
+        // Sanitisation anti CRLF / quotes dans filename
+        let tricky = classify_raw_content("a/my \"weird\";name.png", b"data");
+        assert!(!tricky.disposition.contains('\r'));
+        assert!(!tricky.disposition.contains('\n'));
+        assert_eq!(tricky.disposition, "inline; filename=\"my__weird__name.png\"");
+    }
+
+    #[test]
+    fn raw_cache_control_distinguishes_private_branch_and_sha() {
+        assert_eq!(raw_cache_control(false, "main"), "private, no-store");
+        assert_eq!(
+            raw_cache_control(false, "0123456789abcdef0123456789abcdef01234567"),
+            "private, no-store"
+        );
+        assert_eq!(raw_cache_control(true, "main"), "public, max-age=300");
+        assert_eq!(
+            raw_cache_control(true, "0123456789abcdef0123456789abcdef01234567"),
+            "public, max-age=31536000, immutable"
+        );
+    }
+
+    // ── Tests Session 8 Ch1 — CreateOperationBody & anti-IDOR Checkpoints ──
+
+    #[test]
+    fn create_operation_body_does_not_require_or_expose_author_id() {
+        // 1. Payload propre sans `author_id` (nouveau contrat)
+        let clean: CreateOperationBody = serde_json::from_str(
+            r#"{"description":"feat: init","parent_ids":[],"files":[]}"#,
+        )
+        .expect("clean payload without author_id must deserialize");
+        assert_eq!(clean.description, "feat: init");
+
+        // 2. Payload legacy contenant un `author_id` arbitraire : accepté sans erreur, ignoré côté serveur
+        let legacy: CreateOperationBody = serde_json::from_str(
+            r#"{"author_id":"a1a2a3a4-b1b2-c1c2-d1d2-e1e2e3e4e5e6","description":"legacy","files":[]}"#,
+        )
+        .expect("legacy payload with author_id must still deserialize");
+        assert_eq!(legacy.description, "legacy");
+    }
+
+    #[test]
+    fn filter_checkpoint_for_repo_blocks_cross_repo_idor_with_not_found() {
+        let repo_a = Uuid::new_v4();
+        let repo_b = Uuid::new_v4();
+        let cp_id = Uuid::new_v4();
+        let cp = domain::entities::anbu_checkpoint::AnbuCheckpoint {
+            id: cp_id,
+            repository_id: repo_b,
+            actor_id: Uuid::new_v4(),
+            agent: "antigravity".into(),
+            session_id: "s1".into(),
+            message: None,
+            commit_id: None,
+            ipfs_cid: "bafy...".into(),
+            artifact_count: 1,
+            total_size: 42,
+            created_at: Utc::now(),
+        };
+
+        // Même dépôt → Ok
+        assert_eq!(
+            filter_checkpoint_for_repo(Some(cp.clone()), &repo_b, &cp_id)
+                .unwrap()
+                .id,
+            cp_id
+        );
+        // Autre dépôt → 404 NotFound (anti-IDOR)
+        assert!(matches!(
+            filter_checkpoint_for_repo(Some(cp), &repo_a, &cp_id),
+            Err(DomainError::NotFound { entity_type: "Checkpoint", id }) if id == cp_id
+        ));
+        // Absent → 404 NotFound (au lieu de 422 BusinessRule)
+        assert!(matches!(
+            filter_checkpoint_for_repo(None, &repo_a, &cp_id),
+            Err(DomainError::NotFound { entity_type: "Checkpoint", id }) if id == cp_id
+        ));
+    }
 }

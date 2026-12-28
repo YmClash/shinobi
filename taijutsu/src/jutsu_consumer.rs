@@ -16,6 +16,14 @@
 //! - Chaque worker : parse jutsu.yml → valide → exécute le pipeline
 //! - Workspace éphémère via `tempfile::TempDir` (Vegapunk Tweak #1)
 //! - Graceful shutdown via `CancellationToken`
+//!
+//! ## Idempotence (Phase 42-pre-Fix)
+//! `auto.offset.reset = earliest` + garde avant exécution :
+//! - message avec `pipeline_id` → ignoré si le pipeline n'est plus `queued` ;
+//! - message auto (push…) → ignoré si `EXISTS` un pipeline pour le triplet
+//!   exact (dépôt, commit, trigger) — sans fenêtre ni limite —, doublé par
+//!   l'index unique partiel `uq_pipelines_repo_commit_trigger_auto` (032)
+//!   qui ferme la course entre deux workers.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,6 +38,13 @@ use uuid::Uuid;
 
 use application::use_cases::parse_jutsu_config::ParseJutsuConfigUseCase;
 use application::use_cases::run_pipeline::RunPipelineUseCase;
+use domain::entities::pipeline::{PipelineStatus, TriggerEvent};
+use domain::entities::poll_interval::{
+    channel_buffer_size, clamp_poll_interval_ms, effective_worker_count,
+    DEFAULT_SESSION_TIMEOUT_MS,
+};
+use domain::errors::DomainError;
+use domain::ports::pipeline_repository::PipelineRepository;
 use domain::ports::repo_repository::RepoRepository;
 use domain::ports::vcs_engine::VcsEngine;
 
@@ -42,6 +57,8 @@ struct PipelineRequest {
     /// Phase 40-E-Fix : UUID du pipeline pré-créé par le trigger endpoint.
     /// Some pour les manual triggers, None pour les git push auto-triggers.
     pipeline_id: Option<Uuid>,
+    /// Phase D1 — branche déclenchante, normalisée (sans `refs/heads/`).
+    ref_name: Option<String>,
 }
 
 /// Consumer Kafka pour le Jutsu Runner.
@@ -60,18 +77,26 @@ impl JutsuConsumer {
     /// - `brokers` : liste de brokers Kafka
     /// - `topic` : topic à écouter (ex: "shinobi.jutsu.pipeline")
     /// - `group` : consumer group (ex: "shinobi-jutsu-runner")
+    /// - `max_poll_interval_ms` : budget Kafka avant rebalance (Phase D7)
     /// - `cancel_token` : token de shutdown gracieux
     pub fn new(
         brokers: &str,
         topic: &str,
         group: &str,
+        max_poll_interval_ms: u64,
         cancel_token: CancellationToken,
     ) -> Result<Self, domain::errors::DomainError> {
+        let max_poll_interval_ms = clamp_poll_interval_ms(max_poll_interval_ms);
         let consumer: StreamConsumer = ClientConfig::new()
             .set("bootstrap.servers", brokers)
             .set("group.id", group)
-            .set("auto.offset.reset", "latest")
+            // Phase 42-pre-Fix : `earliest` (sans offset commité uniquement) —
+            // les replays sont neutralisés par la garde d'idempotence.
+            .set("auto.offset.reset", "earliest")
             .set("enable.auto.commit", "false")
+            // Phase D7 — éviter PollExceeded (300 s par défaut) sur les pipelines longs.
+            .set("session.timeout.ms", DEFAULT_SESSION_TIMEOUT_MS.to_string())
+            .set("max.poll.interval.ms", max_poll_interval_ms.to_string())
             .create()
             .map_err(|e| {
                 domain::errors::DomainError::Internal(format!(
@@ -79,18 +104,15 @@ impl JutsuConsumer {
                 ))
             })?;
 
-        consumer
-            .subscribe(&[topic])
-            .map_err(|e| {
-                domain::errors::DomainError::Internal(format!(
-                    "Jutsu Kafka subscribe failed: {e}"
-                ))
-            })?;
+        consumer.subscribe(&[topic]).map_err(|e| {
+            domain::errors::DomainError::Internal(format!("Jutsu Kafka subscribe failed: {e}"))
+        })?;
 
         info!(
             brokers = %brokers,
             topic = %topic,
             group = %group,
+            max_poll_interval_ms,
             "🥷 JutsuConsumer initialisé"
         );
 
@@ -111,19 +133,23 @@ impl JutsuConsumer {
         parse_config: Arc<ParseJutsuConfigUseCase>,
         vcs_engine: Arc<dyn VcsEngine>,
         repo_repo: Arc<dyn RepoRepository>,
+        pipeline_repo: Arc<dyn PipelineRepository>,
         workspace_root: PathBuf,
         worker_count: usize,
     ) {
-        let (tx, rx) = mpsc::channel::<PipelineRequest>(16);
+        let workers = effective_worker_count(worker_count);
+        let buffer_size = channel_buffer_size(16, workers);
+        let (tx, rx) = mpsc::channel::<PipelineRequest>(buffer_size);
         let rx = Arc::new(tokio::sync::Mutex::new(rx));
 
         // Spawner les workers
-        for worker_id in 0..worker_count {
+        for worker_id in 0..workers {
             let rx = rx.clone();
             let run_pipeline = run_pipeline.clone();
             let parse_config = parse_config.clone();
             let vcs_engine = vcs_engine.clone();
             let repo_repo = repo_repo.clone();
+            let pipeline_repo = pipeline_repo.clone();
             let workspace_root = workspace_root.clone();
 
             tokio::spawn(async move {
@@ -148,6 +174,7 @@ impl JutsuConsumer {
                         &parse_config,
                         &*vcs_engine,
                         &*repo_repo,
+                        &*pipeline_repo,
                         &workspace_root,
                     )
                     .await;
@@ -155,7 +182,7 @@ impl JutsuConsumer {
             });
         }
 
-        info!(workers = worker_count, "🥷 Jutsu Worker Pool démarré");
+        info!(workers, buffer_size, "🥷 Jutsu Worker Pool démarré");
 
         // Boucle de consommation Kafka
         use futures::StreamExt;
@@ -182,12 +209,19 @@ impl JutsuConsumer {
                                             .as_str()
                                             .and_then(|s| Uuid::parse_str(s).ok());
 
+                                        // Phase D1 — branche déclenchante (format canonique).
+                                        let ref_name = json["ref_name"]
+                                            .as_str()
+                                            .map(|r| domain::entities::pipeline::normalize_branch(r).to_string())
+                                            .filter(|r| !r.is_empty());
+
                                         if let Ok(repo_id) = Uuid::parse_str(repo_id_str) {
                                             let request = PipelineRequest {
                                                 repository_id: repo_id,
                                                 commit_id,
                                                 trigger_event: trigger,
                                                 pipeline_id,
+                                                ref_name,
                                             };
 
                                             if tx.send(request).await.is_err() {
@@ -226,6 +260,7 @@ impl JutsuConsumer {
     }
 
     /// Traite une demande de pipeline individuelle.
+    #[allow(clippy::too_many_arguments)]
     async fn process_request(
         worker_id: usize,
         request: &PipelineRequest,
@@ -233,6 +268,7 @@ impl JutsuConsumer {
         parse_config: &ParseJutsuConfigUseCase,
         vcs_engine: &dyn VcsEngine,
         repo_repo: &dyn RepoRepository,
+        pipeline_repo: &dyn PipelineRepository,
         workspace_root: &PathBuf,
     ) {
         info!(
@@ -242,6 +278,11 @@ impl JutsuConsumer {
             trigger = %request.trigger_event,
             "🥷 Jutsu Worker — traitement pipeline"
         );
+
+        // ── Phase 42-pre-Fix — Garde d'idempotence (replays Kafka) ──
+        if Self::is_duplicate(request, pipeline_repo).await {
+            return;
+        }
 
         // 0. Résoudre owner_id et initialiser le workspace VCS
         //    init_workspace est idempotent — si déjà chargé, c'est un no-op.
@@ -264,13 +305,17 @@ impl JutsuConsumer {
             }
         };
 
-        if let Err(e) = vcs_engine.init_workspace(&repository.owner_id, &request.repository_id).await {
+        if let Err(e) = vcs_engine
+            .init_workspace(&repository.owner_id, &request.repository_id)
+            .await
+        {
             warn!(
                 repo_id = %request.repository_id,
                 owner_id = %repository.owner_id,
                 error = %e,
                 "⚠️ Impossible d'initialiser le workspace VCS — pipeline ignoré"
             );
+            Self::abort_if_precreated(request, run_pipeline, "workspace VCS indisponible").await;
             return;
         }
 
@@ -287,6 +332,7 @@ impl JutsuConsumer {
                         error = %e,
                         "⚠️ jutsu.yml contient des octets non-UTF8 — ignoré"
                     );
+                    Self::abort_if_precreated(request, run_pipeline, "jutsu.yml non UTF-8").await;
                     return;
                 }
             },
@@ -296,6 +342,7 @@ impl JutsuConsumer {
                     error = %e,
                     "⚠️ jutsu.yml introuvable ou illisible — pipeline ignoré"
                 );
+                Self::abort_if_precreated(request, run_pipeline, "jutsu.yml introuvable").await;
                 return;
             }
         };
@@ -309,6 +356,7 @@ impl JutsuConsumer {
                     error = %e,
                     "⚠️ jutsu.yml invalide — pipeline ignoré"
                 );
+                Self::abort_if_precreated(request, run_pipeline, "jutsu.yml invalide").await;
                 return;
             }
         };
@@ -316,13 +364,18 @@ impl JutsuConsumer {
         // 3. Vérifier que le trigger correspond
         // Le trigger "manual" bypasse toujours le filtre — c'est l'intérêt
         // du déclenchement CLI (`anbu jutsu trigger`) ou du bouton UI Makimono.
-        if request.trigger_event != "manual" && !config.on.contains(&request.trigger_event) {
+        // Phase D1 — idem pour `kage_bunshin` (règle portée par le domaine).
+        let bypass_on_filter =
+            TriggerEvent::from_sql(&request.trigger_event).is_some_and(|t| t.bypasses_on_filter());
+        if !bypass_on_filter && !config.on.contains(&request.trigger_event) {
             info!(
                 repo_id = %request.repository_id,
                 trigger = %request.trigger_event,
                 allowed = ?config.on,
                 "ℹ️ Trigger non listé dans 'on:' — pipeline ignoré"
             );
+            Self::abort_if_precreated(request, run_pipeline, "déclencheur non listé dans on:")
+                .await;
             return;
         }
 
@@ -335,6 +388,12 @@ impl JutsuConsumer {
                     error = %e,
                     "❌ Impossible de créer le répertoire temporaire pour le workspace CI"
                 );
+                Self::abort_if_precreated(
+                    request,
+                    run_pipeline,
+                    "workspace temporaire indisponible",
+                )
+                .await;
                 return;
             }
         };
@@ -346,25 +405,24 @@ impl JutsuConsumer {
         let bare_git_path = find_bare_git_path(workspace_root, &request.repository_id);
         let temp_path = temp_dir.path().to_path_buf();
 
-        if let Err(e) = checkout_code_to_tempdir(&bare_git_path, &request.commit_id, &temp_path).await {
+        if let Err(e) =
+            checkout_code_to_tempdir(&bare_git_path, &request.commit_id, &temp_path).await
+        {
             error!(
                 repo_id = %request.repository_id,
                 commit_id = %request.commit_id,
                 error = %e,
                 "❌ Impossible de matérialiser le code dans le workspace éphémère"
             );
+            Self::abort_if_precreated(request, run_pipeline, "checkout du commit impossible").await;
             return;
         }
 
         // 5. Exécuter le pipeline
-        // TODO: résoudre owner/repo_name depuis le repo_id (pour le commit status context)
-        let owner = "system";
-        let repo_name = &request.repository_id.to_string()[..8];
-
+        // Phase 42-pre-Fix : le commit status est reporté par repository_id
+        // (fin du TODO owner="system" / repo_name=repo_id[..8]).
         match run_pipeline
             .execute(
-                owner,
-                repo_name,
                 request.repository_id,
                 &request.commit_id,
                 &request.trigger_event,
@@ -372,6 +430,7 @@ impl JutsuConsumer {
                 None,
                 &temp_path,
                 request.pipeline_id, // Phase 40-E-Fix : reprendre le pipeline pré-créé
+                request.ref_name.as_deref(), // Phase D1 — garde anti-boucle
             )
             .await
         {
@@ -380,7 +439,16 @@ impl JutsuConsumer {
                     worker_id,
                     pipeline_id = %pipeline.id,
                     status = %pipeline.status,
-                    "🏁 Pipeline terminé avec succès"
+                    "🏁 Pipeline traité par le worker"
+                );
+            }
+            Err(DomainError::Duplicate(msg)) => {
+                // Course entre deux workers : l'index unique a tranché.
+                info!(
+                    worker_id,
+                    repo_id = %request.repository_id,
+                    reason = %msg,
+                    "⏭️ Pipeline doublon rejeté par l'index unique — ignoré"
                 );
             }
             Err(e) => {
@@ -397,6 +465,86 @@ impl JutsuConsumer {
         //    Vegapunk Tweak #3 : `jj workspace forget` n'est pas nécessaire ici
         //    car on utilise un git clone local, pas un jj workspace add.
         drop(temp_dir);
+    }
+
+    /// Phase D1 — Si la demande porte un pipeline pré-créé (manuel ou Kage
+    /// Bunshin), le finalise en `error` au lieu de le laisser `queued` :
+    /// sinon son commit status `pending` bloquerait la MR indéfiniment.
+    async fn abort_if_precreated(
+        request: &PipelineRequest,
+        run_pipeline: &RunPipelineUseCase,
+        reason: &str,
+    ) {
+        if let Some(pid) = request.pipeline_id {
+            run_pipeline.abort_precreated(&pid, reason).await;
+        }
+    }
+
+    /// Phase 42-pre-Fix — `true` si la demande a déjà été traitée.
+    ///
+    /// - Avec `pipeline_id` (trigger REST) : le pipeline doit encore être `queued`.
+    /// - Sans `pipeline_id` (push/tag/mr auto) : `EXISTS` exact sur
+    ///   (dépôt, commit, trigger), sans fenêtre temporelle.
+    /// - `manual` sans `pipeline_id` : jamais doublon (relance légitime).
+    ///
+    /// En cas d'erreur BDD, on laisse passer (l'index unique reste le filet).
+    async fn is_duplicate(
+        request: &PipelineRequest,
+        pipeline_repo: &dyn PipelineRepository,
+    ) -> bool {
+        if let Some(pid) = request.pipeline_id {
+            return match pipeline_repo.find_by_id(&pid).await {
+                Ok(Some(p)) if p.status == PipelineStatus::Queued => false,
+                Ok(Some(p)) => {
+                    info!(
+                        pipeline_id = %pid,
+                        status = %p.status,
+                        "⏭️ Replay ignoré — pipeline déjà démarré/terminé"
+                    );
+                    true
+                }
+                Ok(None) => {
+                    warn!(pipeline_id = %pid, "⚠️ Pipeline pré-créé introuvable — demande ignorée");
+                    true
+                }
+                Err(e) => {
+                    warn!(error = %e, "⚠️ Garde d'idempotence indisponible — exécution autorisée");
+                    false
+                }
+            };
+        }
+
+        let trigger = match TriggerEvent::from_sql(&request.trigger_event) {
+            Some(t) => t,
+            None => {
+                // Phase D1 — repli conservé, mais jamais silencieux.
+                warn!(trigger = %request.trigger_event, "⚠️ Déclencheur inconnu — traité comme `manual`");
+                TriggerEvent::Manual
+            }
+        };
+        if trigger == TriggerEvent::Manual {
+            return false;
+        }
+
+        match pipeline_repo
+            .exists_for_commit(&request.repository_id, &request.commit_id, &trigger)
+            .await
+        {
+            Ok(true) => {
+                info!(
+                    repo_id = %request.repository_id,
+                    commit_id = %request.commit_id,
+                    trigger = %trigger,
+                    "⏭️ Replay ignoré — pipeline déjà existant pour ce commit"
+                );
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                warn!(error = %e, "⚠️ Garde d'idempotence indisponible — l'index unique fera foi");
+                false
+            }
+        }
     }
 }
 
@@ -418,9 +566,7 @@ fn find_bare_git_path(workspace_root: &PathBuf, repo_id: &Uuid) -> PathBuf {
     }
 
     // Fallback : chemin plat (legacy)
-    workspace_root
-        .join(&repo_id_str)
-        .join(".jj/repo/store/git")
+    workspace_root.join(&repo_id_str).join(".jj/repo/store/git")
 }
 
 /// Clone le code depuis le bare Git repo vers un dossier temporaire.

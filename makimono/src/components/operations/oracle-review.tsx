@@ -1,11 +1,24 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { SafeMarkdown, type SafeMarkdownClassNames } from "@/components/ui/safe-markdown";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useOperationReviews } from "@/hooks/use-api";
-import type { Review } from "@/lib/api";
+
+// ── Markdown (Phase D8) — classes oracle-md-* conservées, politique de sécurité fixe ──
+
+const ORACLE_MD_CLASSES: SafeMarkdownClassNames = {
+  h2: "oracle-md-h2",
+  h3: "oracle-md-h3",
+  ul: "oracle-md-ul",
+  ol: "oracle-md-ol",
+  li: "oracle-md-li",
+  code: "oracle-md-code-inline",
+  codeBlock: "oracle-md-code-block",
+  pre: "oracle-md-pre",
+  strong: "oracle-md-strong",
+  p: "oracle-md-p",
+};
 
 // ── Types ───────────────────────────────────────────────────
 
@@ -93,47 +106,7 @@ export function OracleReview({ operationId, repoPrefix }: OracleReviewProps) {
 
       {/* ── Content (Markdown) ──────────────── */}
       <div className="oracle-content">
-        <ReactMarkdown
-          remarkPlugins={[remarkGfm]}
-          components={{
-            h2: ({ children }) => (
-              <h3 className="oracle-md-h2">{children}</h3>
-            ),
-            h3: ({ children }) => (
-              <h4 className="oracle-md-h3">{children}</h4>
-            ),
-            ul: ({ children }) => (
-              <ul className="oracle-md-ul">{children}</ul>
-            ),
-            ol: ({ children }) => (
-              <ol className="oracle-md-ol">{children}</ol>
-            ),
-            li: ({ children }) => (
-              <li className="oracle-md-li">{children}</li>
-            ),
-            code: ({ children, className }) => {
-              const isInline = !className;
-              return isInline ? (
-                <code className="oracle-md-code-inline">{children}</code>
-              ) : (
-                <code className={`oracle-md-code-block ${className ?? ""}`}>
-                  {children}
-                </code>
-              );
-            },
-            pre: ({ children }) => (
-              <pre className="oracle-md-pre">{children}</pre>
-            ),
-            strong: ({ children }) => (
-              <strong className="oracle-md-strong">{children}</strong>
-            ),
-            p: ({ children }) => (
-              <p className="oracle-md-p">{children}</p>
-            ),
-          }}
-        >
-          {review.content}
-        </ReactMarkdown>
+        <SafeMarkdown text={review.content} classNames={ORACLE_MD_CLASSES} />
       </div>
 
       {/* ── Footer (timestamp) ──────────────── */}

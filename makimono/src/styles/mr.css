@@ -116,9 +116,33 @@
   text-decoration: none; color: inherit; transition: all 0.3s ease;
 }
 .mr-list-item:hover { border-color: var(--primary); box-shadow: 0 2px 8px oklch(0 0 0 / 8%); transform: translateY(-1px); }
+.mr-list-item-disabled { opacity: 0.65; cursor: not-allowed; }
+.mr-list-item-disabled:hover { border-color: var(--border); box-shadow: none; transform: none; }
 .mr-item-title-row { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
 .mr-item-title { font-size: 0.85rem; font-weight: 600; color: var(--foreground); }
 .mr-item-number { font-size: 0.75rem; color: var(--muted-foreground); font-family: var(--font-mono); }
+
+/* ── Cross-Repo Badges (Phase P3) ──────────────────────────── */
+.mr-crossrepo-pill {
+  display: inline-flex; align-items: center; gap: 0.25rem;
+  padding: 0.12rem 0.5rem; border-radius: 9999px;
+  font-size: 0.68rem; font-weight: 600; font-family: var(--font-mono);
+  white-space: nowrap;
+}
+.mr-crossrepo-pill-outgoing {
+  background: oklch(0.55 0.18 280 / 15%); color: oklch(0.78 0.18 280);
+  border: 1px solid oklch(0.55 0.18 280 / 30%);
+}
+.mr-crossrepo-pill-incoming {
+  background: oklch(0.55 0.18 150 / 14%); color: oklch(0.76 0.18 150);
+  border: 1px solid oklch(0.55 0.18 150 / 28%);
+}
+.mr-crossrepo-pill-unavailable {
+  background: var(--muted); color: var(--muted-foreground);
+  border: 1px dashed var(--border);
+}
+.mr-crossrepo-pill-link { text-decoration: none; transition: opacity 0.2s ease, border-color 0.2s ease; }
+.mr-crossrepo-pill-link:hover { opacity: 0.85; border-color: currentColor; }
 .mr-item-meta { display: flex; align-items: center; gap: 0.4rem; margin-top: 0.35rem; font-size: 0.7rem; color: var(--muted-foreground); flex-wrap: wrap; }
 .mr-item-dot { opacity: 0.4; }
 
@@ -188,6 +212,11 @@
   transition: background 0.2s;
 }
 .mr-dropdown-item:hover { background: var(--muted); }
+/* Anti-spam (post-E2E 43) — verdict déjà soumis par l'utilisateur courant */
+.mr-dropdown-item:disabled {
+  cursor: not-allowed; opacity: 0.55; background: none;
+  color: var(--muted-foreground);
+}
 
 .mr-action-error {
   display: flex; align-items: center; gap: 0.4rem; margin-bottom: 0.5rem;
@@ -460,3 +489,86 @@
 [data-theme="scroll"] .mr-status-open { background: oklch(0.75 0.12 150 / 20%); color: oklch(0.40 0.15 150); }
 [data-theme="scroll"] .mr-status-merged { background: oklch(0.65 0.12 280 / 20%); color: oklch(0.40 0.15 280); }
 [data-theme="scroll"] .mr-action-merge { background: linear-gradient(135deg, oklch(0.50 0.12 280), oklch(0.45 0.14 310)); }
+[data-theme="scroll"] .mr-crossrepo-pill-outgoing {
+  background: oklch(0.55 0.12 280 / 15%); color: oklch(0.36 0.14 280);
+  border-color: oklch(0.50 0.12 280 / 35%);
+}
+[data-theme="scroll"] .mr-crossrepo-pill-incoming {
+  background: oklch(0.55 0.12 150 / 15%); color: oklch(0.34 0.14 150);
+  border-color: oklch(0.50 0.12 150 / 35%);
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Phase 43-D — Merge Guards 🛡️ (panneau + contournement owner)
+   ═══════════════════════════════════════════════════════════════ */
+.mg-panel {
+  --mg-tone: oklch(0.68 0.17 150);
+  margin-top: 0.75rem; padding: 0.75rem 0.9rem; border-radius: 10px;
+  border: 1px solid oklch(from var(--mg-tone) l c h / 35%);
+  background: linear-gradient(135deg, oklch(from var(--mg-tone) l c h / 10%), transparent 70%);
+  box-shadow: inset 3px 0 0 var(--mg-tone);
+  transition: border-color 0.3s, background 0.3s;
+}
+.mg-panel-pending { --mg-tone: oklch(0.78 0.15 80); }
+.mg-panel-blocked { --mg-tone: oklch(0.63 0.22 25); }
+.mg-panel-pending { animation: mg-breathe 2.4s ease-in-out infinite; }
+@keyframes mg-breathe {
+  0%, 100% { box-shadow: inset 3px 0 0 var(--mg-tone), 0 0 0 0 oklch(from var(--mg-tone) l c h / 0%); }
+  50% { box-shadow: inset 3px 0 0 var(--mg-tone), 0 0 14px 0 oklch(from var(--mg-tone) l c h / 22%); }
+}
+.mg-head { display: flex; align-items: center; gap: 0.5rem; font-size: 0.82rem; font-weight: 650; }
+.mg-shield { font-size: 1rem; filter: drop-shadow(0 0 6px oklch(from var(--mg-tone) l c h / 45%)); }
+.mg-title { color: var(--foreground); }
+.mg-sha {
+  margin-left: auto; font-family: var(--font-mono); font-size: 0.68rem; padding: 0.1rem 0.4rem;
+  border-radius: 4px; background: var(--muted); color: var(--muted-foreground);
+}
+.mg-checks { list-style: none; margin: 0.55rem 0 0; padding: 0; display: grid; gap: 0.3rem; }
+.mg-check {
+  display: flex; align-items: center; gap: 0.5rem; font-size: 0.76rem;
+  padding: 0.35rem 0.5rem; border-radius: 6px; background: oklch(from var(--foreground) l c h / 3%);
+}
+.mg-check-blocking { background: oklch(0.63 0.22 25 / 8%); }
+.mg-check-pending.mg-check-blocking { background: oklch(0.78 0.15 80 / 9%); }
+.mg-check-icon { width: 1.1rem; text-align: center; }
+.mg-spin { display: inline-block; animation: mg-spin 1.6s linear infinite; }
+@keyframes mg-spin { to { transform: rotate(360deg); } }
+.mg-check-kind { font-weight: 650; min-width: 4.5rem; }
+.mg-check-reason { color: var(--muted-foreground); flex: 1; }
+.mg-check-tag {
+  font-size: 0.62rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
+  padding: 0.05rem 0.4rem; border-radius: 9999px;
+  color: oklch(0.70 0.20 25); border: 1px solid oklch(0.63 0.22 25 / 35%);
+}
+.mg-foot { margin: 0.55rem 0 0; font-size: 0.72rem; color: var(--muted-foreground); }
+
+/* Bouton Merge protégé */
+.mr-action-merge.mr-action-merge-guarded {
+  background: linear-gradient(135deg, oklch(0.42 0.06 260), oklch(0.36 0.05 280));
+  border-color: oklch(0.63 0.22 25 / 40%);
+}
+.mr-action-merge.mr-action-merge-guarded:hover:not(:disabled) {
+  box-shadow: 0 2px 10px oklch(0.63 0.22 25 / 30%);
+  background: linear-gradient(135deg, oklch(0.45 0.07 260), oklch(0.39 0.06 280));
+}
+
+/* Menu de contournement */
+.mg-bypass-dropdown { min-width: 280px; }
+.mg-bypass-reasons { padding: 0.4rem 0.6rem 0.5rem; display: grid; gap: 0.25rem; border-bottom: 1px solid var(--border); margin-bottom: 0.25rem; }
+.mg-bypass-reason { font-size: 0.72rem; color: var(--muted-foreground); }
+.mg-bypass-reason strong { color: var(--foreground); }
+.mg-bypass-item { color: oklch(0.75 0.15 70); font-weight: 600; }
+.mg-bypass-item:hover { background: oklch(0.78 0.15 80 / 12%); }
+.mg-bypass-warning {
+  margin: 0.25rem 0.4rem 0.4rem; padding: 0.5rem 0.6rem; border-radius: 6px; font-size: 0.72rem; line-height: 1.45;
+  background: oklch(0.63 0.22 25 / 10%); border: 1px solid oklch(0.63 0.22 25 / 30%);
+}
+.mg-bypass-confirm { color: oklch(0.72 0.20 25); font-weight: 600; }
+.mg-bypass-confirm:hover { background: oklch(0.63 0.22 25 / 14%); }
+
+/* Timeline : contournement tracé */
+.mr-timeline-bypass {
+  display: inline-flex; align-items: center; gap: 0.3rem; margin-top: 0.3rem;
+  font-size: 0.68rem; font-weight: 600; padding: 0.1rem 0.5rem; border-radius: 9999px;
+  color: oklch(0.75 0.15 70); background: oklch(0.78 0.15 80 / 12%); border: 1px solid oklch(0.78 0.15 80 / 30%);
+}

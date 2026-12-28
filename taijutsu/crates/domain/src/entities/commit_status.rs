@@ -20,6 +20,49 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::errors::DomainError;
+
+/// Longueur maximale autorisée pour `target_url` (Phase D9).
+pub const MAX_TARGET_URL_LEN: usize = 2048;
+
+/// Phase D9 — Valide une `target_url` de statut de commit.
+///
+/// Seules les URLs `http://` ou `https://` avec hôte non vide et sans
+/// caractères de contrôle/espaces sont acceptées (bloque `javascript:`,
+/// `data:`, `vbscript:`, injection CRLF…).
+pub fn validate_target_url(url: &str) -> Result<(), DomainError> {
+    if url.is_empty() {
+        return Err(DomainError::BusinessRule(
+            "target_url ne peut pas être vide".to_string(),
+        ));
+    }
+    if url.len() > MAX_TARGET_URL_LEN {
+        return Err(DomainError::BusinessRule(format!(
+            "target_url ne peut pas dépasser {MAX_TARGET_URL_LEN} caractères"
+        )));
+    }
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err(DomainError::BusinessRule(
+            "target_url ne peut pas contenir d'espaces ou de caractères de contrôle".to_string(),
+        ));
+    }
+    let lower = url.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .ok_or_else(|| {
+            DomainError::BusinessRule(
+                "target_url doit commencer par http:// ou https://".to_string(),
+            )
+        })?;
+    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#') {
+        return Err(DomainError::BusinessRule(
+            "target_url doit contenir un nom d'hôte valide".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 // ── CommitStatusState ─────────────────────────────────────────────────
 
 /// État d'un statut de commit CI/CD.
@@ -164,5 +207,45 @@ impl CombinedStatus {
             total_count,
             statuses,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_url_accepts_http_and_https() {
+        assert!(validate_target_url("https://ci.example.com/builds/42?tab=logs#end").is_ok());
+        assert!(validate_target_url("http://localhost:8080/job/1").is_ok());
+        assert!(validate_target_url("HTTPS://CI.EXAMPLE.COM/run/1").is_ok());
+    }
+
+    #[test]
+    fn target_url_rejects_unsafe_schemes_and_malformed_inputs() {
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "file:///etc/passwd",
+            "//evil.example/path",
+            "https://",
+            "https:///no-host",
+            "https://ci.example.com/a b",
+            "https://ci.example.com/a\nb",
+            "java\tscript:alert(1)",
+        ] {
+            assert!(
+                matches!(validate_target_url(bad), Err(DomainError::BusinessRule(_))),
+                "devrait rejeter: {bad:?}"
+            );
+        }
+        let too_long = format!("https://ci.example.com/{}", "a".repeat(MAX_TARGET_URL_LEN));
+        assert!(matches!(
+            validate_target_url(&too_long),
+            Err(DomainError::BusinessRule(_))
+        ));
     }
 }

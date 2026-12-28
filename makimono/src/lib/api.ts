@@ -3,6 +3,8 @@
 // Typed wrappers for the Taijutsu REST API
 // ═══════════════════════════════════════════════════════════════
 
+import { EventStreamContentType, fetchEventSource } from "@microsoft/fetch-event-source";
+
 // ── Repo Prefix Helper (Phase 5C — URL-Driven) ──────────────
 // Le prefix est désormais calculé à partir de l'URL (params.owner, params.repo).
 // Plus de constante hardcodée — chaque page passe son propre prefix.
@@ -34,21 +36,11 @@ export function buildRepoPrefix(owner: string, repo: string): string {
 }
 
 /**
- * Retourne l'URL de base pour les opérations Git (clone, push).
- *
- * Pointe vers le backend Taijutsu (qui sert le Git Smart HTTP).
- * Configurable via `NEXT_PUBLIC_GIT_URL` pour les différents environnements :
- * - Prod (Cloudflare Tunnel) : `https://api.jjshinobi.dev`
- * - Dev local : `http://localhost:3000`
- *
- * @example
- * getGitCloneUrl("naruto", "kunai-calc")
- * // → "https://api.jjshinobi.dev/naruto/kunai-calc.git"
+ * Helpers centralisés d'URL Git Smart HTTP (voir `git-url.ts`).
+ * Défaut (Option 1B) : `https://api.jjshinobi.dev/{owner}/{repo}.git`,
+ * surchargeable par `NEXT_PUBLIC_GIT_URL` (ex. `https://jjshinobi.dev`).
  */
-export function getGitCloneUrl(owner: string, repo: string): string {
-  const base = process.env.NEXT_PUBLIC_GIT_URL || "https://api.jjshinobi.dev";
-  return `${base}/${owner}/${repo}.git`;
-}
+export { getGitCloneUrl, getGitCloneUrlWithAuth } from "./git-url";
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -205,6 +197,22 @@ export interface ScoreHistoryResponse {
 
 // ── Repository Types (Phase 5 — Forge Sociale) ───────────────
 
+/** Route LLM logique par tâche ou par dépôt (Phase 42-pre V2). */
+export type LlmRoute = "ollama" | "gemini" | "openai" | "deepseek" | "vllm" | "auto";
+
+/** Tâches IA surchargeables sur un dépôt (Phase 42-pre V2). */
+export type LlmTaskKey = "oracle" | "sensei" | "kage_bunshin" | "sannin" | "ronin";
+
+/** Surcharges de routage LLM stockées par dépôt (`repositories.llm_routes`). */
+export interface RepoLlmRoutes {
+  default?: LlmRoute;
+  oracle?: LlmRoute;
+  sensei?: LlmRoute;
+  kage_bunshin?: LlmRoute;
+  sannin?: LlmRoute;
+  ronin?: LlmRoute;
+}
+
 export interface Repository {
   id: string;
   owner_id: string;
@@ -226,6 +234,21 @@ export interface Repository {
   forked_from_owner?: string | null;
   /** Nom (slug) du repo parent (Phase 37B). */
   forked_from_name?: string | null;
+  /** Opt-in confidentialité IA : envoi du code à un LLM externe autorisé (Phase 42-pre-Fix). */
+  allow_external_llm?: boolean;
+  /** Merge Guard : CI verte exigée pour merger (Phase 43-D).
+   *  @deprecated Phase D1 — utiliser `ci_guard_mode` (`true` ⇔ mode ≠ "off"). */
+  require_ci_green?: boolean;
+  /** Merge Guard : mode de la protection CI (Phase D1). */
+  ci_guard_mode?: "off" | "green_if_present" | "green_required";
+  /** Phase D2 — branches protégées contre le push direct (`main`, `release/*`). */
+  protected_branches?: string[];
+  /** Phase D2 — l'owner peut pousser directement (contournement tracé). */
+  protected_owner_can_push?: boolean;
+  /** Merge Guard : le veto du Swarm bloque le merge (Phase 43-D). */
+  swarm_veto_blocks?: boolean;
+  /** Phase 42-pre V2 — surcharges de routage LLM par tâche (`{}` = routes serveur). */
+  llm_routes?: RepoLlmRoutes;
 }
 
 export interface RepositoriesResponse {
@@ -254,17 +277,31 @@ export class ApiError extends Error {
   }
 }
 
+/** Nom du cookie `HttpOnly` de session JWT (lu uniquement côté serveur Next.js via `cookies()`). */
+export const SHINOBI_JWT_KEY = "shinobi_jwt";
+
 // ── Fetch helper ─────────────────────────────────────────────
 
-async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
+async function apiFetch<T>(
+  path: string,
+  options?: RequestInit,
+  serverToken?: string | null,
+): Promise<T> {
   // Préfixe l'URL avec le base URL si on est côté serveur
   const url = `${getBaseUrl()}${path}`;
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(options?.headers as Record<string, string> | undefined),
+  };
+  // Phase P6 : le navigateur s'authentifie exclusivement via le cookie HttpOnly same-origin.
+  // Seuls les appels SSR (Node.js) peuvent relayer le JWT lu depuis `cookies()`.
+  if (typeof window === "undefined" && serverToken && !headers["Authorization"] && !headers["authorization"]) {
+    headers["Authorization"] = `Bearer ${serverToken}`;
+  }
   const res = await fetch(url, {
+    credentials: "same-origin",
     ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...options?.headers,
-    },
+    headers,
   });
 
   if (!res.ok) {
@@ -285,8 +322,21 @@ export async function getStatus(): Promise<SystemStatus> {
   return apiFetch<SystemStatus>("/api/v1/status");
 }
 
-export async function listOperations(repoPrefix: string, limit = 50): Promise<OperationsResponse> {
-  return apiFetch<OperationsResponse>(`${repoPrefix}/operations?limit=${limit}`);
+export async function listOperations(
+  repoPrefix: string,
+  limit = 50,
+  contentId?: string,
+  token?: string | null,
+): Promise<OperationsResponse> {
+  const query = new URLSearchParams({ limit: String(limit) });
+  if (contentId) {
+    query.set("content_id", contentId);
+  }
+  return apiFetch<OperationsResponse>(
+    `${repoPrefix}/operations?${query.toString()}`,
+    { cache: "no-store" },
+    token,
+  );
 }
 
 export async function getOperation(repoPrefix: string, id: string): Promise<Operation> {
@@ -349,7 +399,6 @@ export interface FileEntry {
 }
 
 export interface CreateOperationRequest {
-  author_id: string;
   description: string;
   parent_ids?: string[];
   files: FileEntry[];
@@ -361,18 +410,10 @@ export async function createOperation(
   repoPrefix: string,
   body: CreateOperationRequest,
 ): Promise<Operation> {
-  const res = await fetch(`${repoPrefix}/operations`, {
+  return apiFetch<Operation>(`${repoPrefix}/operations`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-
-  if (!res.ok) {
-    const text = await res.text().catch(() => "Unknown error");
-    throw new ApiError(res.status, text);
-  }
-
-  return res.json() as Promise<Operation>;
 }
 
 // ── Oracle Reviews (Phase 9) ─────────────────────────────────
@@ -380,8 +421,9 @@ export async function createOperation(
 export async function getOperationReviews(
   repoPrefix: string,
   id: string,
+  token?: string | null,
 ): Promise<ReviewsResponse> {
-  return apiFetch<ReviewsResponse>(`${repoPrefix}/operations/${id}/reviews`);
+  return apiFetch<ReviewsResponse>(`${repoPrefix}/operations/${id}/reviews`, undefined, token);
 }
 
 // ── Score History (Phase 9.2 — Sparkline) ────────────────────
@@ -392,19 +434,29 @@ export async function getScoreHistory(limit = 10): Promise<ScoreHistoryResponse>
 
 // ── Repository API (Phase 5 — Forge Sociale) ─────────────────
 
-/** Liste les dépôts d'un acteur par handle. */
+/** Liste les dépôts d'un acteur par handle (inclut les privés si propriétaire/collaborateur). */
 export async function listRepositories(
   handle: string,
+  token?: string | null,
 ): Promise<RepositoriesResponse> {
-  return apiFetch<RepositoriesResponse>(`/api/v1/actors/${encodeURIComponent(handle)}/repos`);
+  return apiFetch<RepositoriesResponse>(
+    `/api/v1/actors/${encodeURIComponent(handle)}/repos`,
+    { cache: "no-store" },
+    token,
+  );
 }
 
 /** Récupère les métadonnées d'un dépôt par owner/name. */
 export async function getRepository(
   owner: string,
   repo: string,
+  token?: string | null,
 ): Promise<Repository> {
-  return apiFetch<Repository>(`/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`);
+  return apiFetch<Repository>(
+    `/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+    { cache: "no-store" },
+    token,
+  );
 }
 
 /** Crée un nouveau dépôt. Retourne 201 Created ou 409 Conflict. */
@@ -436,20 +488,19 @@ export interface TrashResponse {
   retention_seconds: number;
 }
 
-/** Met un dépôt en corbeille (soft delete). Requiert un JWT valide. */
+/** Met un dépôt en corbeille (soft delete). Authentifié par cookie HttpOnly. */
 export async function archiveRepository(
   owner: string,
   repo: string,
   confirmationWord: string,
   expectedWord: string,
-  token: string,
 ): Promise<void> {
   const url = `${getBaseUrl()}/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/archive`;
   const res = await fetch(url, {
     method: "POST",
+    credentials: "same-origin",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify({
       confirmation_word: confirmationWord,
@@ -462,18 +513,17 @@ export async function archiveRepository(
   }
 }
 
-/** Restaure un dépôt depuis la corbeille. Requiert un JWT valide. */
+/** Restaure un dépôt depuis la corbeille. Authentifié par cookie HttpOnly. */
 export async function restoreRepository(
   owner: string,
   repo: string,
-  token: string,
 ): Promise<Repository> {
   const url = `${getBaseUrl()}/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/restore`;
   const res = await fetch(url, {
     method: "POST",
+    credentials: "same-origin",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
     },
   });
   if (!res.ok) {
@@ -483,16 +533,13 @@ export async function restoreRepository(
   return res.json() as Promise<Repository>;
 }
 
-/** Liste les dépôts en corbeille d'un utilisateur. Requiert un JWT valide. */
+/** Liste les dépôts en corbeille d'un utilisateur. Authentifié par cookie HttpOnly. */
 export async function listTrashRepositories(
   handle: string,
-  token: string,
 ): Promise<TrashResponse> {
   const url = `${getBaseUrl()}/api/v1/actors/${encodeURIComponent(handle)}/trash`;
   const res = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
+    credentials: "same-origin",
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "Unknown error");
@@ -511,35 +558,50 @@ export interface SenseiMessage {
 
 // ── Sensei Models & Warmup ──────────────────────────────────────────
 
-/** Modèle installé sur Ollama Sensei. */
+/** Modèle disponible chez le fournisseur Sensei (Ollama, Gemini, OpenAI-compatible…). */
 export interface SenseiModelInfo {
   name: string;
+  /** Taille en octets (0 pour les modèles distants). */
   size: number;
+  /** Fournisseur du modèle (Phase 42-pre). */
+  provider?: string;
 }
 
 /** Réponse de GET /api/v1/sensei/models. */
 export interface SenseiModelsResponse {
   models: SenseiModelInfo[];
   active: string;
+  /** Fournisseur actif de Sensei (Phase 42-pre — ex: "ollama", "gemini"). */
+  provider?: string;
 }
 
-/** Récupère la liste des modèles installés sur Ollama #2 (Sensei). 🔒 Auth requise. */
-export async function getSenseiModels(token?: string | null): Promise<SenseiModelsResponse> {
-  const headers: Record<string, string> = {};
-  if (token) headers["Authorization"] = `Bearer ${token}`;
-  const res = await fetch(`${getBaseUrl()}/api/v1/sensei/models`, { headers });
+/** Récupère les modèles du fournisseur Sensei effectif (pour le dépôt si fourni). 🔒 Auth requise. */
+export async function getSenseiModels(
+  repoCtx?: { owner: string; repo: string },
+): Promise<SenseiModelsResponse> {
+  const qs = repoCtx
+    ? `?owner=${encodeURIComponent(repoCtx.owner)}&repo=${encodeURIComponent(repoCtx.repo)}`
+    : "";
+  const res = await fetch(`${getBaseUrl()}/api/v1/sensei/models${qs}`, {
+    credentials: "same-origin",
+    cache: "no-store",
+  });
   if (!res.ok) throw new Error(`Models fetch failed: ${res.status}`);
   return res.json();
 }
 
 /** Pré-charge un modèle dans la RAM d'Ollama (élimine le cold-start ~30s). 🔒 Auth requise. */
-export async function warmupSenseiModel(model: string, token?: string | null): Promise<void> {
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (token) headers["Authorization"] = `Bearer ${token}`;
+export async function warmupSenseiModel(
+  model: string,
+  repoCtx?: { owner: string; repo: string },
+): Promise<void> {
   const res = await fetch(`${getBaseUrl()}/api/v1/sensei/warmup`, {
     method: "POST",
-    headers,
-    body: JSON.stringify({ model }),
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(
+      repoCtx ? { model, owner: repoCtx.owner, repo: repoCtx.repo } : { model },
+    ),
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "");
@@ -568,26 +630,77 @@ export interface SenseiSource {
   end_line: number;
 }
 
+/** Mode de confidentialité effectif d'une réponse Sensei (Phase 42 — Privacy Shield). */
+export type SenseiPrivacyMode = "local" | "external_allowed" | "local_fallback";
+
+/** LLM réellement utilisé pour une réponse (Phase 42). */
+export interface SenseiLlmInfo {
+  provider: string;
+  model: string;
+  privacyMode: SenseiPrivacyMode;
+}
+
 /** Événement SSE reçu du stream Sensei. */
 export type SenseiStreamEvent =
-  | { type: "context"; sources: SenseiSource[]; oracle_score: number | null; oracle_summary: string | null }
+  | {
+      type: "context";
+      sources: SenseiSource[];
+      oracle_score: number | null;
+      oracle_summary: string | null;
+      llm_provider?: string;
+      llm_model?: string;
+      privacy_mode?: SenseiPrivacyMode;
+    }
   | { type: "token"; content: string }
   | { type: "done"; model: string; duration_ms: number }
   | { type: "error"; message: string };
 
 /** Callbacks pour le stream SSE Sensei. */
 export interface SenseiStreamCallbacks {
-  onContext: (sources: SenseiSource[], oracleScore: number | null, oracleSummary: string | null) => void;
+  onContext: (
+    sources: SenseiSource[],
+    oracleScore: number | null,
+    oracleSummary: string | null,
+    llm: SenseiLlmInfo | null,
+  ) => void;
   onToken: (token: string) => void;
   onDone: (model: string, durationMs: number) => void;
   onError: (error: string) => void;
 }
 
+/** Extrait le message lisible d'un corps d'erreur `{ error: { message } }` (AppError). */
+function extractErrorMessage(status: number, text: string): string {
+  try {
+    const parsed = JSON.parse(text) as { error?: { message?: string } };
+    const message = parsed.error?.message;
+    if (message) return message.replace(/^Accès refusé:\s*/, "");
+  } catch {
+    // Corps non-JSON : on garde le texte brut.
+  }
+  return `HTTP ${status}: ${text}`;
+}
+
+/** Erreur non récupérable : stoppe `fetchEventSource` (aucune reconnexion). */
+class SenseiStreamFatalError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SenseiStreamFatalError";
+  }
+}
+
 /**
  * Ouvre un stream SSE vers l'agent Sensei (先生).
  *
- * Utilise fetch + ReadableStream (pas EventSource, car POST avec body).
- * Retourne un AbortController pour permettre l'annulation (bouton Stop).
+ * Phase 42-pre / P6 : utilise `@microsoft/fetch-event-source` (POST + body JSON +
+ * cookie `HttpOnly` same-origin, parsing SSE conforme à la spec, tolérant à la
+ * fragmentation réseau). Retourne un AbortController pour l'annulation (bouton Stop).
+ *
+ * ⚠️ **Aucune reconnexion automatique** : rejouer le POST relancerait une
+ * génération LLM complète (doublon + coût API). Toute erreur est remontée
+ * via `onError` et le flux s'arrête.
+ *
+ * `openWhenHidden: true` : sans cela, la lib ferme puis rouvre le flux quand
+ * l'onglet passe en arrière-plan (→ nouvelle génération).
  *
  * @example
  * ```ts
@@ -605,83 +718,68 @@ export interface SenseiStreamCallbacks {
 export function senseiChatStream(
   body: SenseiChatRequest,
   callbacks: SenseiStreamCallbacks,
-  token?: string | null,
 ): AbortController {
   const controller = new AbortController();
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (token) headers["Authorization"] = `Bearer ${token}`;
 
-  fetch(`${getBaseUrl()}/api/v1/sensei/chat`, {
+  fetchEventSource(`${getBaseUrl()}/api/v1/sensei/chat`, {
     method: "POST",
-    headers,
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
     signal: controller.signal,
-  })
-    .then(async (response) => {
-      if (!response.ok) {
-        const text = await response.text().catch(() => "Unknown error");
-        callbacks.onError(`HTTP ${response.status}: ${text}`);
-        return;
+    openWhenHidden: true,
+
+    async onopen(response) {
+      const contentType = response.headers.get("content-type") ?? "";
+      if (response.ok && contentType.includes(EventStreamContentType)) return;
+      const text = await response.text().catch(() => "Unknown error");
+      throw new SenseiStreamFatalError(extractErrorMessage(response.status, text));
+    },
+
+    onmessage(message) {
+      if (!message.data) return; // keep-alive / événement vide
+      let event: SenseiStreamEvent;
+      try {
+        event = JSON.parse(message.data) as SenseiStreamEvent;
+      } catch {
+        return; // Payload non-JSON ignoré
       }
-
-      const reader = response.body?.getReader();
-      if (!reader) {
-        callbacks.onError("No readable stream available");
-        return;
+      switch (event.type) {
+        case "context":
+          callbacks.onContext(
+            event.sources,
+            event.oracle_score,
+            event.oracle_summary,
+            event.llm_provider && event.llm_model && event.privacy_mode
+              ? {
+                  provider: event.llm_provider,
+                  model: event.llm_model,
+                  privacyMode: event.privacy_mode,
+                }
+              : null,
+          );
+          break;
+        case "token":
+          callbacks.onToken(event.content);
+          break;
+        case "done":
+          callbacks.onDone(event.model, event.duration_ms);
+          break;
+        case "error":
+          callbacks.onError(event.message);
+          break;
       }
+    },
 
-      const decoder = new TextDecoder();
-      let buffer = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-
-        // Parse SSE events (format: "data: {...}\n\n")
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? ""; // Keep incomplete line in buffer
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed || trimmed === ":") continue; // SSE comment / keep-alive
-
-          if (trimmed.startsWith("data:")) {
-            const jsonStr = trimmed.slice(5).trim();
-            if (!jsonStr) continue;
-
-            try {
-              const event = JSON.parse(jsonStr) as SenseiStreamEvent;
-
-              switch (event.type) {
-                case "context":
-                  callbacks.onContext(event.sources, event.oracle_score, event.oracle_summary);
-                  break;
-                case "token":
-                  callbacks.onToken(event.content);
-                  break;
-                case "done":
-                  callbacks.onDone(event.model, event.duration_ms);
-                  break;
-                case "error":
-                  callbacks.onError(event.message);
-                  break;
-              }
-            } catch {
-              // Skip unparseable lines (keep-alive, etc.)
-            }
-          }
-        }
-      }
-    })
-    .catch((err) => {
-      if (err instanceof DOMException && err.name === "AbortError") {
-        // User cancelled — normal behavior
-        return;
-      }
-      callbacks.onError(String(err));
-    });
+    onerror(err) {
+      // Relancer l'erreur = pas de retry (voir doc ci-dessus).
+      throw err;
+    },
+  }).catch((err: unknown) => {
+    if (controller.signal.aborted) return; // Annulation utilisateur — normal
+    if (err instanceof DOMException && err.name === "AbortError") return;
+    callbacks.onError(err instanceof Error ? err.message : String(err));
+  });
 
   return controller;
 }
@@ -768,13 +866,9 @@ export interface ActorProfile {
 /** Récupère le profil public d'un acteur par handle. */
 export async function getActorProfile(
   handle: string,
-  token?: string | null,
 ): Promise<ActorProfile> {
-  const headers: Record<string, string> = {};
-  if (token) headers["Authorization"] = `Bearer ${token}`;
   return apiFetch<ActorProfile>(
     `/api/v1/actors/${encodeURIComponent(handle)}/profile`,
-    { headers },
   );
 }
 
@@ -784,13 +878,11 @@ export async function getActorProfile(
 export async function forkRepository(
   owner: string,
   repo: string,
-  token: string,
 ): Promise<Repository> {
   return apiFetch<Repository>(
     `/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/fork`,
     {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
     },
   );
 }
